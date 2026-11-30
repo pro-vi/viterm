@@ -303,6 +303,23 @@ impl TabLook {
 /// cells of the tab bar font.
 const STACK_STEP: f32 = 0.3;
 
+/// The two layers drawn past a folded tab group's trailing edge. Uses
+/// `inactive_tab_edge` unless it blends into the bar or inactive tab fill,
+/// where themes that hide tab dividers set them equal; in that case it falls
+/// back to `inactive_tab_hover.bg_color`, matching the group popup's border.
+fn stack_layer_colors(colors: &TabBarColors, bar_bg: LinearRgba) -> [LinearRgba; 2] {
+    let edge = colors.inactive_tab_edge().to_linear();
+    let hidden = edge == bar_bg
+        || edge == colors.background().to_linear()
+        || edge == colors.inactive_tab().bg_color.to_linear();
+    let layer = if hidden {
+        colors.inactive_tab_hover().bg_color.to_linear()
+    } else {
+        edge
+    };
+    [layer, layer.mul_alpha(0.55)]
+}
+
 impl TabLook {
     /// The corners of the popup a folded group opens, a box `height` pixels
     /// tall: the tab's own shape, on all four corners where a rounded tab
@@ -392,15 +409,15 @@ impl crate::TermWindow {
         let mut left_status = vec![];
         let mut left_eles = vec![];
         let mut right_eles = vec![];
+        let bar_bg = if self.focused.is_some() {
+            self.config.window_frame.active_titlebar_bg
+        } else {
+            self.config.window_frame.inactive_titlebar_bg
+        }
+        .to_linear();
         let bar_colors = ElementColors {
             border: BorderColor::default(),
-            bg: if self.focused.is_some() {
-                self.config.window_frame.active_titlebar_bg
-            } else {
-                self.config.window_frame.inactive_titlebar_bg
-            }
-            .to_linear()
-            .into(),
+            bg: bar_bg.into(),
             text: if self.focused.is_some() {
                 self.config.window_frame.active_titlebar_fg
             } else {
@@ -622,10 +639,7 @@ impl crate::TermWindow {
             );
         }
 
-        let stack_layers = {
-            let edge = colors.inactive_tab_edge().to_linear();
-            [edge, edge.mul_alpha(0.55)]
-        };
+        let stack_layers = stack_layer_colors(&colors, bar_bg);
 
         for item in items {
             match item.item {
@@ -1195,5 +1209,32 @@ mod test {
             paint_title(&plain, TitleBackgroundPaint::Text, true),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn stack_layers_fall_back_when_tab_edge_blends_into_bar_or_tab() {
+        let mut colors = TabBarColors::default();
+        let edge = colors.inactive_tab_edge().to_linear();
+        let bar_bg = colors.background().to_linear();
+        assert_eq!(
+            stack_layer_colors(&colors, bar_bg),
+            [edge, edge.mul_alpha(0.55)]
+        );
+
+        let hover = colors.inactive_tab_hover().bg_color.to_linear();
+        // Matching the tab bar background hides the stack edge, so hover bg takes over.
+        colors.inactive_tab_edge = Some(colors.background());
+        assert_eq!(
+            stack_layer_colors(&colors, bar_bg),
+            [hover, hover.mul_alpha(0.55)]
+        );
+
+        // Matching an unfocused titlebar background or inactive tab fill does the same.
+        let unfocused = config::RgbaColor::from((0x10, 0x10, 0x18));
+        colors.inactive_tab_edge = Some(unfocused);
+        assert_eq!(
+            stack_layer_colors(&colors, unfocused.to_linear()),
+            [hover, hover.mul_alpha(0.55)]
+        );
     }
 }
