@@ -64,6 +64,10 @@ pub struct TabGroupSpec {
     /// Optional title background color for the folded group item, painted as
     /// tab fill or title text according to `fancy_tab_bar_style`.
     pub background: Option<SrgbaTuple>,
+    /// Optional colors for the trailing deck layers behind the group item, in
+    /// priority order (index 0 is the primary status painted on the front face
+    /// when `background` is shown).
+    pub strips: Vec<SrgbaTuple>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -159,6 +163,9 @@ pub struct FoldedTabGroup {
     pub titles: Vec<Line>,
     /// The parts of the item's own text, for cutting it to a width.
     pub text: GroupTitle,
+    /// Colors for the trailing deck layers behind the group item, copied from
+    /// the spec that folded it.
+    pub strips: Vec<SrgbaTuple>,
 }
 
 impl FoldedTabGroup {
@@ -908,6 +915,7 @@ impl TabBarState {
                     ids: tab_ids[range.clone()].to_vec(),
                     titles,
                     text: group_text,
+                    strips: groups[group_idx].strips.clone(),
                 });
                 line.append_line(group_line, SEQ_ZERO);
                 x += width;
@@ -1229,6 +1237,7 @@ mod test {
             marks: vec![],
             busy: None,
             background: None,
+            strips: vec![],
         }
     }
 
@@ -1494,5 +1503,31 @@ mod test {
             .title
             .visible_cells()
             .all(|cell| cell.attrs().background() == ColorAttribute::Default));
+    }
+
+    #[test]
+    fn a_group_strips_are_carried_onto_its_folded_group() {
+        config::designate_this_as_the_main_thread();
+        let config = ConfigHandle::default_config();
+        let tabs: Vec<TabInformation> = (0..4).map(|i| tab(10 + i, i as usize, false)).collect();
+        let green: SrgbaTuple = "#289171".parse().unwrap();
+        let purple: SrgbaTuple = "#8552D6".parse().unwrap();
+        let mut mixed = spec(&[10, 11], "club");
+        mixed.strips = vec![green, purple];
+        let idle = spec(&[12, 13], "idle");
+        let bar = TabBarState::new(
+            200,
+            None,
+            &tabs,
+            &[],
+            None,
+            &config,
+            &[],
+            &[],
+            &[mixed, idle],
+        );
+        assert_eq!(bar.folded().len(), 2);
+        assert_eq!(bar.folded()[0].strips, vec![green, purple]);
+        assert!(bar.folded()[1].strips.is_empty());
     }
 }

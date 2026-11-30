@@ -535,12 +535,39 @@ fn parse_tab_groups(groups: mlua::Value) -> mlua::Result<Vec<crate::tabbar::TabG
                 )))
             }
         };
+        let strips = match entry.get::<_, mlua::Value>("strips")? {
+            mlua::Value::Nil => vec![],
+            mlua::Value::Table(list) => {
+                let mut colors = vec![];
+                for (j, item) in list.sequence_values::<mlua::Value>().enumerate() {
+                    let m = j + 1;
+                    let bad = || fail(format!("entry {n}: strips[{m}] must be a color string"));
+                    match item? {
+                        mlua::Value::String(s) => {
+                            let text = s.to_str()?;
+                            let color = text
+                                .parse::<termwiz::color::SrgbaTuple>()
+                                .map_err(|_| bad())?;
+                            colors.push(color);
+                        }
+                        _ => return Err(bad()),
+                    }
+                }
+                colors
+            }
+            _ => {
+                return Err(fail(format!(
+                    "entry {n}: strips must be a list of color strings"
+                )))
+            }
+        };
         specs.push(crate::tabbar::TabGroupSpec {
             tabs,
             label,
             marks,
             busy,
             background,
+            strips,
         });
     }
     Ok(specs)
@@ -590,7 +617,7 @@ mod test {
     #[test]
     fn marks_and_busy_parse_with_their_group() {
         let groups = parse(
-            r##"{ { tabs = { 3, 4 }, label = "p", marks = { { tab = 4, glyph = "!" } }, busy = "o", background = "#241b3d" } }"##,
+            r##"{ { tabs = { 3, 4 }, label = "p", marks = { { tab = 4, glyph = "!" } }, busy = "o", background = "#241b3d", strips = { "#289171", "#8552D6" } } }"##,
         )
         .unwrap();
         assert_eq!(groups[0].marks.len(), 1);
@@ -601,6 +628,15 @@ mod test {
             groups[0].background,
             Some("#241b3d".parse::<termwiz::color::SrgbaTuple>().unwrap())
         );
+        assert_eq!(
+            groups[0].strips,
+            vec![
+                "#289171".parse::<termwiz::color::SrgbaTuple>().unwrap(),
+                "#8552D6".parse::<termwiz::color::SrgbaTuple>().unwrap(),
+            ]
+        );
+        let empty_strips = parse(r#"{ { tabs = { 3, 4 }, label = "p", strips = {} } }"#).unwrap();
+        assert!(empty_strips[0].strips.is_empty());
     }
 
     #[test]
@@ -613,10 +649,27 @@ mod test {
             r#"{ { tabs = { 3, 4 }, label = "p", busy = 1 } }"#,
             r#"{ { tabs = { 3, 4 }, label = "p", background = "not-a-color" } }"#,
             r#"{ { tabs = { 3, 4 }, label = "p", background = 42 } }"#,
+            r##"{ { tabs = { 3, 4 }, label = "p", strips = "#289171" } }"##,
+            r##"{ { tabs = { 3, 4 }, label = "p", strips = { "#289171", "not-a-color" } } }"##,
+            r##"{ { tabs = { 3, 4 }, label = "p", strips = { 42 } } }"##,
         ] {
             let err = parse(src).unwrap_err().to_string();
             assert!(err.contains("entry 1"), "{src}: {err}");
         }
+        let item_err = parse(
+            r##"{ { tabs = { 3, 4 }, label = "p", strips = { "#289171", "not-a-color" } } }"##,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(item_err.contains("strips[2]"), "{}", item_err);
+        let type_err = parse(r##"{ { tabs = { 3, 4 }, label = "p", strips = "#289171" } }"##)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            type_err.contains("strips must be a list of color strings"),
+            "{}",
+            type_err
+        );
     }
 
     #[test]
