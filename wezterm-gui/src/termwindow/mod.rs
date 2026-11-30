@@ -1950,15 +1950,16 @@ impl TermWindow {
     }
 
     /// What window:show_tab_group_hints does: shows a hint on each folded
-    /// group, in place of an open group popup. False, with nothing changed,
-    /// when the hints are already shown, when no group is folded or the
-    /// alphabet gives no hint, or when another kind of modal is open.
+    /// group. False, with nothing changed, when any modal is already open
+    /// (including hints or a tab group popup), when no group is folded, or
+    /// when the alphabet gives no hint.
     fn show_tab_group_hints(&mut self) -> bool {
-        if self.tab_group_hints_open() || self.other_modal_open() {
-            return false;
-        }
         let count = self.tab_bar.folded().len();
-        if tabgrouppopup::hints(&self.config.quick_select_alphabet, count).is_empty() {
+        if !tabgrouphints::can_open(
+            self.get_modal().is_some(),
+            count,
+            &self.config.quick_select_alphabet,
+        ) {
             return false;
         }
         let opened_on = self.active_tab_id();

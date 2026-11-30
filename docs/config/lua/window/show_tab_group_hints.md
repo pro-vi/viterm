@@ -33,13 +33,15 @@ While the hints are shown:
 * a mouse press closes the hints and then does what it would have done;
 * activating another tab closes them.
 
-Returns `true` when it drew the hints, replacing an open tab group popup.
-Returns `false`, changing nothing, when the hints are already shown, when no
-group is drawn as one item (the retro tab bar draws none), when the alphabet
-gives no hint, or when another modal, such as the command palette, is open.
+Returns `true` when it drew the hints.
+Returns `false`, changing nothing, when the hints are already shown, when a
+tab group popup is open, when no group is drawn as one item (the retro tab
+bar draws none), when the alphabet gives no hint, or when another modal,
+such as the command palette, is open.
 
-The `false` from a second press makes one key do both: the first press shows
-the hints, and the second opens the popup of the active tab's own group.
+The `false` when hints or a popup are already open makes one key cycle all
+three states: the first press shows the hints, the second opens the popup of
+the active tab's own group, and the third closes the popup.
 
 ```lua
 config.keys = {
