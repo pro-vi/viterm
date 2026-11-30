@@ -438,15 +438,7 @@ impl RenderableInner {
     }
 
     pub fn make_all_stale(&mut self) {
-        let mut lines = LruCache::unbounded();
-        while let Some((stable_row, entry)) = self.lines.pop_lru() {
-            let entry = match entry {
-                LineEntry::Stale(old) | LineEntry::Line(old) => LineEntry::Stale(old),
-                entry => entry,
-            };
-            lines.put(stable_row, entry);
-        }
-        self.lines = lines;
+        stale_all_entries(&mut self.lines);
         self.layout_generation = self.layout_generation.wrapping_add(1);
     }
 
@@ -560,41 +552,20 @@ impl RenderableInner {
             .ok_or_else(|| anyhow!("no such tab {}", local_pane_id))?;
         if let Some(client_tab) = pane.downcast_ref::<ClientPane>() {
             let renderable = client_tab.renderable.lock();
-            let mut inner = renderable.inner.borrow_mut();
-
-            match result {
-                Ok(lines) => {
-                    let config = configuration();
-
-                    log::trace!("fetch complete for {:?} at {:?}", to_fetch, now);
-                    for (stable_row, line) in lines.into_iter() {
-                        inner.put_line(stable_row, line, &config, Some(now));
-                    }
-                    if inner.layout_generation == generation {
-                        inner.hydrated_generation = Some(generation);
-                    }
-                }
-                Err(err) => {
-                    log::error!("get_lines failed: {}", err);
-                    for r in to_fetch.iter() {
-                        for stable_row in r.clone() {
-                            let entry = match inner.lines.pop(&stable_row) {
-                                Some(LineEntry::Fetching(then)) if then == now => {
-                                    // leave it popped
-                                    continue;
-                                }
-                                Some(LineEntry::LineAndFetching(line, then)) if then == now => {
-                                    // revert to just a line
-                                    LineEntry::Line(line)
-                                }
-                                Some(entry) => entry,
-                                None => continue,
-                            };
-                            inner.lines.put(stable_row, entry);
-                        }
-                    }
-                }
-            }
+            let mut inner_guard = renderable.inner.borrow_mut();
+            let inner = &mut *inner_guard;
+            let config = configuration();
+            apply_fetch_batch(
+                &mut inner.lines,
+                inner.seqno,
+                inner.layout_generation,
+                &mut inner.hydrated_generation,
+                result,
+                &to_fetch,
+                now,
+                generation,
+                &config.hyperlink_rules,
+            );
         }
         log::trace!(
             "Generate PaneOutput event for local_pane_id={}",
@@ -877,5 +848,181 @@ impl RenderableState {
 
     pub fn get_dimensions(&self) -> RenderableDimensions {
         self.inner.borrow().dimensions
+    }
+}
+
+fn stale_all_entries(cache: &mut LruCache<StableRowIndex, LineEntry>) {
+    let mut lines = LruCache::new(cache.cap());
+    while let Some((stable_row, entry)) = cache.pop_lru() {
+        let entry = match entry {
+            LineEntry::Stale(old) | LineEntry::Line(old) | LineEntry::LineAndFetching(old, _) => {
+                LineEntry::Stale(old)
+            }
+            LineEntry::Fetching(_) => continue,
+        };
+        lines.put(stable_row, entry);
+    }
+    *cache = lines;
+}
+
+fn revert_in_flight(
+    cache: &mut LruCache<StableRowIndex, LineEntry>,
+    to_fetch: &RangeSet<StableRowIndex>,
+    now: Instant,
+) {
+    for r in to_fetch.iter() {
+        for stable_row in r.clone() {
+            let entry = match cache.pop(&stable_row) {
+                Some(LineEntry::Fetching(then)) if then == now => continue,
+                Some(LineEntry::LineAndFetching(line, then)) if then == now => {
+                    LineEntry::Stale(line)
+                }
+                Some(entry) => entry,
+                None => continue,
+            };
+            cache.put(stable_row, entry);
+        }
+    }
+}
+
+fn apply_fetch_batch(
+    cache: &mut LruCache<StableRowIndex, LineEntry>,
+    seqno: SequenceNo,
+    layout_generation: u64,
+    hydrated_generation: &mut Option<u64>,
+    result: anyhow::Result<Vec<(StableRowIndex, Line)>>,
+    to_fetch: &RangeSet<StableRowIndex>,
+    now: Instant,
+    generation: u64,
+    hyperlink_rules: &[termwiz::hyperlink::Rule],
+) {
+    match result {
+        Ok(lines) => {
+            if layout_generation != generation {
+                log::trace!(
+                    "discarding stale fetch for {:?} (gen {} != current {})",
+                    to_fetch,
+                    generation,
+                    layout_generation
+                );
+                revert_in_flight(cache, to_fetch, now);
+                return;
+            }
+            log::trace!("fetch complete for {:?} at {:?}", to_fetch, now);
+            for (stable_row, mut line) in lines.into_iter() {
+                line.scan_and_create_hyperlinks(hyperlink_rules);
+                let entry = match cache.pop(&stable_row) {
+                    Some(LineEntry::LineAndFetching(_, then)) | Some(LineEntry::Fetching(then))
+                        if now == then =>
+                    {
+                        line.update_last_change_seqno(seqno);
+                        LineEntry::Line(line)
+                    }
+                    Some(e) => {
+                        cache.put(stable_row, e);
+                        continue;
+                    }
+                    None => continue,
+                };
+                cache.put(stable_row, entry);
+            }
+            *hydrated_generation = Some(generation);
+        }
+        Err(err) => {
+            log::error!("get_lines failed: {}", err);
+            revert_in_flight(cache, to_fetch, now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn test_line(text: &str) -> Line {
+        Line::from_text(text, &CellAttributes::default(), SEQ_ZERO, None)
+    }
+
+    #[test]
+    fn stale_in_flight_fetch_does_not_strand_viewport_ready() {
+        let mut cache = LruCache::new(NonZeroUsize::new(16).unwrap());
+        let t0 = Instant::now();
+        cache.put(0, LineEntry::Fetching(t0));
+        cache.put(1, LineEntry::LineAndFetching(test_line("old"), t0));
+
+        // Resize invalidates cache while generation-0 fetch is in flight.
+        stale_all_entries(&mut cache);
+        let layout_generation = 1;
+        let mut hydrated_generation = None;
+
+        assert!(cache.get(&0).is_none(), "Fetching entry must be cleared");
+        assert!(
+            matches!(cache.get(&1), Some(LineEntry::Stale(_))),
+            "LineAndFetching entry must revert to Stale"
+        );
+
+        let mut to_fetch = RangeSet::new();
+        to_fetch.add_range(0..2);
+
+        // Generation-0 fetch finishes late: must not promote rows to Line or mark hydrated.
+        apply_fetch_batch(
+            &mut cache,
+            SEQ_ZERO,
+            layout_generation,
+            &mut hydrated_generation,
+            Ok(vec![(0, test_line("gen0-0")), (1, test_line("gen0-1"))]),
+            &to_fetch,
+            t0,
+            0,
+            &[],
+        );
+        assert_eq!(hydrated_generation, None);
+        assert!(cache.get(&0).is_none());
+        assert!(matches!(cache.get(&1), Some(LineEntry::Stale(_))));
+
+        // Generation-1 fetch starts and completes cleanly.
+        let t1 = t0 + Duration::from_millis(5);
+        cache.put(0, LineEntry::Fetching(t1));
+        cache.put(1, LineEntry::LineAndFetching(test_line("old"), t1));
+        apply_fetch_batch(
+            &mut cache,
+            SEQ_ZERO,
+            layout_generation,
+            &mut hydrated_generation,
+            Ok(vec![(0, test_line("gen1-0")), (1, test_line("gen1-1"))]),
+            &to_fetch,
+            t1,
+            1,
+            &[],
+        );
+        assert_eq!(hydrated_generation, Some(1));
+        assert!(matches!(cache.get(&0), Some(LineEntry::Line(_))));
+        assert!(matches!(cache.get(&1), Some(LineEntry::Line(_))));
+    }
+
+    #[test]
+    fn failed_fetch_reverts_in_flight_entries_so_next_render_retries() {
+        let mut cache = LruCache::new(NonZeroUsize::new(16).unwrap());
+        let t0 = Instant::now();
+        cache.put(0, LineEntry::Fetching(t0));
+        cache.put(1, LineEntry::LineAndFetching(test_line("old"), t0));
+        let mut to_fetch = RangeSet::new();
+        to_fetch.add_range(0..2);
+        let mut hydrated_generation = None;
+
+        apply_fetch_batch(
+            &mut cache,
+            SEQ_ZERO,
+            0,
+            &mut hydrated_generation,
+            Err(anyhow!("transient get_lines failure")),
+            &to_fetch,
+            t0,
+            0,
+            &[],
+        );
+        assert_eq!(hydrated_generation, None);
+        assert!(cache.get(&0).is_none());
+        assert!(matches!(cache.get(&1), Some(LineEntry::Stale(_))));
     }
 }
