@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use termwiz::cell::{unicode_column_width, Cell, CellAttributes};
-use termwiz::color::{AnsiColor, ColorSpec};
+use termwiz::color::{AnsiColor, ColorAttribute, ColorSpec, SrgbaTuple};
 use termwiz::escape::csi::Sgr;
 use termwiz::escape::parser::Parser;
 use termwiz::escape::{Action, ControlCode, CSI};
@@ -59,6 +59,9 @@ pub struct TabGroupSpec {
     pub marks: Vec<TabGroupMark>,
     /// Text after the marks, such as a sign that some tab is busy.
     pub busy: Option<String>,
+    /// Optional title background color for the folded group item, painted as
+    /// tab fill or title text according to `fancy_tab_bar_style`.
+    pub background: Option<SrgbaTuple>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -804,11 +807,14 @@ impl TabBarState {
                 } else {
                     &inactive_cell_attrs
                 };
-                let base_attrs = if config.use_fancy_tab_bar {
+                let mut base_attrs = if config.use_fancy_tab_bar {
                     CellAttributes::default()
                 } else {
                     cell_attrs.clone()
                 };
+                if let Some(bg) = groups[group_idx].background {
+                    base_attrs.set_background(ColorAttribute::TrueColorWithDefaultFallback(bg));
+                }
                 let mut group_line = parse_status_text(&text, base_attrs.clone());
                 let title = group_line.clone();
                 if group_line.len() > tab_width_max {
@@ -1132,6 +1138,7 @@ mod test {
             label: label.to_string(),
             marks: vec![],
             busy: None,
+            background: None,
         }
     }
 
@@ -1366,5 +1373,42 @@ mod test {
             .count();
         assert_eq!(tabs_drawn, 4);
         assert!(bar.folded().is_empty());
+    }
+
+    #[test]
+    fn a_group_background_paints_every_cell_of_its_title() {
+        config::designate_this_as_the_main_thread();
+        let config = ConfigHandle::default_config();
+        let tabs: Vec<TabInformation> = (0..4).map(|i| tab(10 + i, i as usize, false)).collect();
+        let tint: SrgbaTuple = "#241b3d".parse().unwrap();
+        let mut tinted = spec(&[10, 11], "busy");
+        tinted.background = Some(tint);
+        let plain = spec(&[12, 13], "idle");
+        let bar = TabBarState::new(
+            200,
+            None,
+            &tabs,
+            &[],
+            None,
+            &config,
+            "",
+            "",
+            &[tinted, plain],
+        );
+        let groups: Vec<&TabEntry> = bar
+            .items()
+            .iter()
+            .filter(|e| matches!(e.item, TabBarItem::TabGroup { .. }))
+            .collect();
+        assert_eq!(groups.len(), 2);
+        let expected = ColorAttribute::TrueColorWithDefaultFallback(tint);
+        assert!(groups[0]
+            .title
+            .visible_cells()
+            .all(|cell| cell.attrs().background() == expected));
+        assert!(groups[1]
+            .title
+            .visible_cells()
+            .all(|cell| cell.attrs().background() == ColorAttribute::Default));
     }
 }

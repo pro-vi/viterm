@@ -432,11 +432,27 @@ fn parse_tab_groups(groups: mlua::Value) -> mlua::Result<Vec<crate::tabbar::TabG
             mlua::Value::String(b) => Some(b.to_str()?.to_string()),
             _ => return Err(fail(format!("entry {n}: busy must be a string"))),
         };
+        let background = match entry.get::<_, mlua::Value>("background")? {
+            mlua::Value::Nil => None,
+            mlua::Value::String(s) => {
+                let text = s.to_str()?;
+                let color = text
+                    .parse::<termwiz::color::SrgbaTuple>()
+                    .map_err(|_| fail(format!("entry {n}: background must be a color string")))?;
+                Some(color)
+            }
+            _ => {
+                return Err(fail(format!(
+                    "entry {n}: background must be a color string"
+                )))
+            }
+        };
         specs.push(crate::tabbar::TabGroupSpec {
             tabs,
             label,
             marks,
             busy,
+            background,
         });
     }
     Ok(specs)
@@ -465,13 +481,17 @@ mod test {
     #[test]
     fn marks_and_busy_parse_with_their_group() {
         let groups = parse(
-            r#"{ { tabs = { 3, 4 }, label = "p", marks = { { tab = 4, glyph = "!" } }, busy = "o" } }"#,
+            r##"{ { tabs = { 3, 4 }, label = "p", marks = { { tab = 4, glyph = "!" } }, busy = "o", background = "#241b3d" } }"##,
         )
         .unwrap();
         assert_eq!(groups[0].marks.len(), 1);
         assert_eq!(groups[0].marks[0].tab, 4);
         assert_eq!(groups[0].marks[0].glyph, "!");
         assert_eq!(groups[0].busy.as_deref(), Some("o"));
+        assert_eq!(
+            groups[0].background,
+            Some("#241b3d".parse::<termwiz::color::SrgbaTuple>().unwrap())
+        );
     }
 
     #[test]
@@ -482,6 +502,8 @@ mod test {
             r#"{ { tabs = { 3, 4 }, label = "p", marks = { { tab = 4, glyph = "" } } } }"#,
             r#"{ { tabs = { 3, 4 }, label = "p", marks = "!" } }"#,
             r#"{ { tabs = { 3, 4 }, label = "p", busy = 1 } }"#,
+            r#"{ { tabs = { 3, 4 }, label = "p", background = "not-a-color" } }"#,
+            r#"{ { tabs = { 3, 4 }, label = "p", background = 42 } }"#,
         ] {
             let err = parse(src).unwrap_err().to_string();
             assert!(err.contains("entry 1"), "{src}: {err}");
