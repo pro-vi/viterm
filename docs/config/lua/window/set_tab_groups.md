@@ -16,9 +16,16 @@ Asks the fancy tab bar to draw runs of adjacent tabs as one item each.
   group item's title background, painted as tab fill or title text according
   to `fancy_tab_bar_style.title_background_paints` and
   `active_tab_title_background`.
+* `strips` - optional: a list of color strings in priority order (first entry
+  matching `background`) painted onto the trailing stack layers behind the
+  group item. When the front face already displays `background`, the layers
+  start at `strips[2]` so secondary statuses surface without repeating the
+  primary tint; when an active style drops `background` (or `background` is
+  omitted), the layers start at `strips[1]`. Two layers are drawn by default,
+  expanding to three when three or more strip colors need to show.
 
 A mark naming a tab that is not in `tabs`, or with no glyph, or a `background`
-that is not a valid color string, is an error.
+or `strips` entry that is not a valid color string, is an error.
 
 A group is drawn as one item when two or more of its tabs are in this window
 and they sit next to each other in its tab order; otherwise its tabs are drawn
