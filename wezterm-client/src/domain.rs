@@ -267,6 +267,9 @@ async fn update_remote_workspace(
 }
 
 fn mux_notify_client_domain(local_domain_id: DomainId, notif: MuxNotification) -> bool {
+    if crate::passive::is_passive() {
+        return true;
+    }
     let mux = Mux::get();
     let domain = match mux.get_domain(local_domain_id) {
         Some(domain) => domain,
@@ -443,20 +446,27 @@ impl ClientDomain {
         inner.local_to_remote_tab(local_tab_id)
     }
 
-    /// Leave passive attach mode and explicitly reconcile every pane belonging
-    /// to this domain against its server-observed size. Returns `true` only to
-    /// the single caller that won the promotion transition.
+    /// Leave passive attach mode and explicitly reconcile every active layout
+    /// pane belonging to this domain against its server-observed size. Returns
+    /// `true` only to the single caller that won the promotion transition.
     pub fn promote_from_passive(&self) -> bool {
         if !crate::passive::begin_promote() {
             return false;
         }
+        struct PromoteGuard;
+        impl Drop for PromoteGuard {
+            fn drop(&mut self) {
+                crate::passive::finish_promote();
+            }
+        }
+        let _guard = PromoteGuard;
         let mut panes_to_reconcile = vec![];
         if let Some(mux) = Mux::try_get() {
             let domain_id = self.domain_id();
             for window_id in mux.iter_windows() {
                 if let Some(window) = mux.get_window(window_id) {
                     for tab in window.iter_tabs() {
-                        for pos in tab.iter_panes_ignoring_zoom() {
+                        for pos in tab.iter_panes() {
                             if pos.pane.domain_id() == domain_id {
                                 panes_to_reconcile.push(Arc::clone(&pos.pane));
                             }
@@ -470,7 +480,6 @@ impl ClientDomain {
                 client_pane.reconcile_after_promotion();
             }
         }
-        crate::passive::finish_promote();
         true
     }
 
