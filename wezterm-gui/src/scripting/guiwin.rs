@@ -10,6 +10,7 @@ use mux::window::WindowId as MuxWindowId;
 use mux::Mux;
 use mux_lua::MuxPane;
 use termwiz_funcs::lines_to_escapes;
+use wezterm_client::domain::ClientDomain;
 use wezterm_dynamic::{FromDynamic, ToDynamic};
 use wezterm_toast_notification::ToastNotification;
 use window::{Connection, ConnectionOps, DeadKeyStatus, WindowOps, WindowState};
@@ -29,6 +30,20 @@ impl GuiWin {
             mux_window_id,
         }
     }
+
+    fn client_domain_arc(&self, mux: &Mux) -> Option<std::sync::Arc<dyn mux::domain::Domain>> {
+        let window = mux.get_window(self.mux_window_id)?;
+        for tab in window.iter_tabs() {
+            for pos in tab.iter_panes_ignoring_zoom() {
+                if let Some(domain) = mux.get_domain(pos.pane.domain_id()) {
+                    if domain.downcast_ref::<ClientDomain>().is_some() {
+                        return Some(domain);
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 impl UserData for GuiWin {
@@ -42,6 +57,44 @@ impl UserData for GuiWin {
         });
 
         methods.add_method("window_id", |_, this, _: ()| Ok(this.mux_window_id));
+        methods.add_method("remote_window_id", |_, this, _: ()| {
+            let mux = Mux::try_get().ok_or_else(|| mlua::Error::external("cannot get Mux!?"))?;
+            let domain = this.client_domain_arc(&mux);
+            Ok(domain
+                .as_ref()
+                .and_then(|d| d.downcast_ref::<ClientDomain>())
+                .and_then(|d| d.local_to_remote_window_id(this.mux_window_id)))
+        });
+        methods.add_method("remote_tab_ids", |_, this, _: ()| {
+            let mux = Mux::try_get().ok_or_else(|| mlua::Error::external("cannot get Mux!?"))?;
+            let window = mux.get_window(this.mux_window_id).ok_or_else(|| {
+                mlua::Error::external(format!("invalid window {}", this.mux_window_id))
+            })?;
+            let domain = this.client_domain_arc(&mux);
+            let client_domain = domain
+                .as_ref()
+                .and_then(|d| d.downcast_ref::<ClientDomain>());
+            let ids: Vec<Option<usize>> = window
+                .iter_tabs()
+                .map(|tab| client_domain.and_then(|d| d.local_to_remote_tab_id(tab.tab_id())))
+                .collect();
+            Ok(ids)
+        });
+        methods.add_method("is_passive_attach", |_, _, _: ()| {
+            Ok(wezterm_client::passive::is_passive())
+        });
+        methods.add_method("arm_passive_commit", |_, _, _: ()| {
+            Ok(wezterm_client::passive::arm_commit())
+        });
+        methods.add_method("promote_passive_attach", |_, this, _: ()| {
+            let mux = Mux::try_get().ok_or_else(|| mlua::Error::external("cannot get Mux!?"))?;
+            if let Some(domain) = this.client_domain_arc(&mux) {
+                if let Some(client_domain) = domain.downcast_ref::<ClientDomain>() {
+                    return Ok(client_domain.promote_from_passive());
+                }
+            }
+            Ok(false)
+        });
         methods.add_method("mux_window", |_, this, _: ()| {
             Ok(mux_lua::MuxWindow(this.mux_window_id))
         });

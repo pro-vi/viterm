@@ -443,6 +443,37 @@ impl ClientDomain {
         inner.local_to_remote_tab(local_tab_id)
     }
 
+    /// Leave passive attach mode and explicitly reconcile every pane belonging
+    /// to this domain against its server-observed size. Returns `true` only to
+    /// the single caller that won the promotion transition.
+    pub fn promote_from_passive(&self) -> bool {
+        if !crate::passive::begin_promote() {
+            return false;
+        }
+        let mut panes_to_reconcile = vec![];
+        if let Some(mux) = Mux::try_get() {
+            let domain_id = self.domain_id();
+            for window_id in mux.iter_windows() {
+                if let Some(window) = mux.get_window(window_id) {
+                    for tab in window.iter_tabs() {
+                        for pos in tab.iter_panes_ignoring_zoom() {
+                            if pos.pane.domain_id() == domain_id {
+                                panes_to_reconcile.push(Arc::clone(&pos.pane));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for pane in panes_to_reconcile {
+            if let Some(client_pane) = pane.downcast_ref::<ClientPane>() {
+                client_pane.reconcile_after_promotion();
+            }
+        }
+        crate::passive::finish_promote();
+        true
+    }
+
     pub fn get_client_inner_for_domain(domain_id: DomainId) -> anyhow::Result<Arc<ClientInner>> {
         let mux = Mux::get();
         let domain = mux

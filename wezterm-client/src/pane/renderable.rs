@@ -78,6 +78,8 @@ pub struct RenderableInner {
     last_input_rtt: u64,
 
     pub input_serial: InputSerial,
+    layout_generation: u64,
+    hydrated_generation: Option<u64>,
 }
 
 pub struct RenderableState {
@@ -117,7 +119,17 @@ impl RenderableInner {
             last_input_rtt: 0,
             input_serial: InputSerial::empty(),
             seqno: SEQ_ZERO,
+            layout_generation: 0,
+            hydrated_generation: None,
         }
+    }
+
+    pub fn layout_generation(&self) -> u64 {
+        self.layout_generation
+    }
+
+    pub fn viewport_ready(&self) -> bool {
+        self.dead || self.hydrated_generation == Some(self.layout_generation)
     }
 
     /// Returns true if we think we should display the laggy connection
@@ -360,6 +372,7 @@ impl RenderableInner {
         );
         self.seqno = delta.seqno;
 
+        let had_bonus = !bonus_lines.is_empty();
         let config = configuration();
         for (stable_row, line) in bonus_lines {
             log::trace!("bonus line {} seqno={}", stable_row, line.current_seqno());
@@ -419,6 +432,8 @@ impl RenderableInner {
                     }
                 }
             }
+        } else if had_bonus || self.seqno != SEQ_ZERO {
+            self.hydrated_generation = Some(self.layout_generation);
         }
     }
 
@@ -432,6 +447,7 @@ impl RenderableInner {
             lines.put(stable_row, entry);
         }
         self.lines = lines;
+        self.layout_generation = self.layout_generation.wrapping_add(1);
     }
 
     fn make_stale(&mut self, stable_row: StableRowIndex) {
@@ -498,6 +514,7 @@ impl RenderableInner {
         }
 
         let local_pane_id = self.local_pane_id;
+        let generation = self.layout_generation;
         log::trace!(
             "will fetch lines {:?} for remote tab id {} at {:?}",
             to_fetch,
@@ -525,7 +542,7 @@ impl RenderableInner {
                 }
                 Err(err) => Err(err),
             };
-            Self::apply_lines(local_pane_id, result, to_fetch, now)
+            Self::apply_lines(local_pane_id, result, to_fetch, now, generation)
         })
         .detach();
     }
@@ -535,6 +552,7 @@ impl RenderableInner {
         result: anyhow::Result<Vec<(StableRowIndex, Line)>>,
         to_fetch: RangeSet<StableRowIndex>,
         now: Instant,
+        generation: u64,
     ) -> anyhow::Result<()> {
         let mux = Mux::get();
         let pane = mux
@@ -551,6 +569,9 @@ impl RenderableInner {
                     log::trace!("fetch complete for {:?} at {:?}", to_fetch, now);
                     for (stable_row, line) in lines.into_iter() {
                         inner.put_line(stable_row, line, &config, Some(now));
+                    }
+                    if inner.layout_generation == generation {
+                        inner.hydrated_generation = Some(generation);
                     }
                 }
                 Err(err) => {

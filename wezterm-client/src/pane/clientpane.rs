@@ -55,6 +55,10 @@ pub struct ClientPane {
     /// server's render updates overwrite them, so they can hold a size the
     /// server reported after this client had already asked for another.
     requested_size: Arc<Mutex<RequestedSize>>,
+    /// Latest layout size applied locally while passive attach suppressed
+    /// outgoing `Resize` RPCs. Reconciled against `requested_size` once on
+    /// promotion.
+    desired_passive_size: Mutex<Option<TerminalSize>>,
     progress: Mutex<Progress>,
 }
 
@@ -215,21 +219,23 @@ impl ClientPane {
         let config = configuration();
         let palette: ColorPalette = config.resolved_palette.clone().into();
 
-        // Advise the server of our palette preference
-        promise::spawn::spawn({
-            let palette = palette.clone();
-            let client = Arc::clone(client);
-            async move {
-                client
-                    .client
-                    .set_configured_palette_for_pane(SetPalette {
-                        pane_id: remote_pane_id,
-                        palette,
-                    })
-                    .await
-            }
-        })
-        .detach();
+        // Advise the server of our palette preference unless attaching passively
+        if !crate::passive::is_passive() {
+            promise::spawn::spawn({
+                let palette = palette.clone();
+                let client = Arc::clone(client);
+                async move {
+                    client
+                        .client
+                        .set_configured_palette_for_pane(SetPalette {
+                            pane_id: remote_pane_id,
+                            palette,
+                        })
+                        .await
+                }
+            })
+            .detach();
+        }
 
         Self {
             client: Arc::clone(client),
@@ -248,6 +254,7 @@ impl ClientPane {
             unseen_output: Mutex::new(false),
             applying_server_focus: Mutex::new(false),
             requested_size: Arc::new(Mutex::new(RequestedSize::new(size))),
+            desired_passive_size: Mutex::new(None),
             user_vars: Mutex::new(HashMap::new()),
             config: Mutex::new(None),
             progress: Mutex::new(Progress::default()),
@@ -301,12 +308,31 @@ impl ClientPane {
     /// this client's layout gives it, when the two differ and no request
     /// for this pane is still unanswered. Only the layout size is sent.
     pub fn reconcile_server_size(&self, reported: TerminalSize, size: TerminalSize) {
+        if crate::passive::is_passive() {
+            self.requested_size.lock().adopt(reported);
+            *self.desired_passive_size.lock() = Some(size);
+            return;
+        }
         let to_send = self
             .requested_size
             .lock()
             .reconcile_server_size(reported, size);
         if let Some(size) = to_send {
             self.dispatch_resize(size);
+        }
+    }
+
+    /// Explicitly reconcile any deferred local layout size against the
+    /// authoritative server-observed size when leaving passive attach.
+    /// Sends nothing if the final layout already matches the server, or
+    /// exactly one final `Resize` RPC if it differs.
+    pub fn reconcile_after_promotion(&self) {
+        let desired = self.desired_passive_size.lock().take();
+        if let Some(size) = desired {
+            let to_send = self.requested_size.lock().size_to_send(size);
+            if let Some(size) = to_send {
+                self.dispatch_resize(size);
+            }
         }
     }
 
@@ -484,6 +510,14 @@ impl Pane for ClientPane {
             Value::String("since_last_response_ms".to_string()),
             Value::U64(inner.last_recv_time.elapsed().as_millis() as u64),
         );
+        map.insert(
+            Value::String("viewport_ready".to_string()),
+            Value::Bool(inner.viewport_ready()),
+        );
+        map.insert(
+            Value::String("layout_generation".to_string()),
+            Value::U64(inner.layout_generation()),
+        );
 
         Value::Object(map.into())
     }
@@ -600,6 +634,23 @@ impl Pane for ClientPane {
     }
 
     fn resize(&self, size: TerminalSize) -> anyhow::Result<()> {
+        if crate::passive::is_passive() {
+            *self.desired_passive_size.lock() = Some(size);
+            let render = self.renderable.lock();
+            let mut inner = render.inner.borrow_mut();
+            if inner.dimensions.cols != size.cols as usize
+                || inner.dimensions.viewport_rows != size.rows as usize
+                || inner.dimensions.pixel_width != size.pixel_width
+                || inner.dimensions.pixel_height != size.pixel_height
+            {
+                inner.dimensions.cols = size.cols as usize;
+                inner.dimensions.viewport_rows = size.rows as usize;
+                inner.dimensions.pixel_width = size.pixel_width;
+                inner.dimensions.pixel_height = size.pixel_height;
+                inner.make_all_stale();
+            }
+            return Ok(());
+        }
         // Released before the render lock in `dispatch_resize` is taken.
         let to_send = self.requested_size.lock().size_to_send(size);
         if let Some(size) = to_send {
@@ -738,6 +789,9 @@ impl Pane for ClientPane {
     }
 
     fn focus_changed(&self, focused: bool) {
+        if crate::passive::is_passive() {
+            return;
+        }
         if focused {
             self.advise_focus();
             *self.unseen_output.lock() = false;
@@ -948,6 +1002,34 @@ mod test {
             size.reconcile_server_size(term_size(49, 30), own),
             Some(own),
             "the layout size, not the reported one"
+        );
+    }
+
+    #[test]
+    fn passive_promotion_sends_nothing_when_final_layout_matches_server() {
+        let server_fs = term_size(244, 65);
+        let mut size = RequestedSize::new(server_fs);
+        // Intermediate non-fullscreen sizes were recorded locally only and
+        // never mutated `RequestedSize`; promotion checks only the final size.
+        let desired = Some(server_fs);
+        assert_eq!(
+            desired.and_then(|d| size.size_to_send(d)),
+            None,
+            "final layout matches server size so promotion sends zero resizes"
+        );
+    }
+
+    #[test]
+    fn passive_promotion_sends_single_resize_when_final_layout_differs() {
+        let server_initial = term_size(120, 40);
+        let mut size = RequestedSize::new(server_initial);
+        let final_fs = term_size(244, 65);
+        // Server reported another size while candidate was passive.
+        size.adopt(term_size(200, 50));
+        assert_eq!(
+            size.size_to_send(final_fs),
+            Some(final_fs),
+            "promotion must send the single final desired size when it differs from server"
         );
     }
 }

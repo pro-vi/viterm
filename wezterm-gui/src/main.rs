@@ -776,6 +776,7 @@ fn run_terminal_gui(opts: StartCommand, default_domain_name: Option<String>) -> 
     }
 
     let gui = crate::frontend::try_new()?;
+    wezterm_client::passive::spawn_deadline_watchdog();
     let activity = Activity::new();
 
     promise::spawn::spawn(async move {
