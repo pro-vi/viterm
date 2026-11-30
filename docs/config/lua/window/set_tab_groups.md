@@ -12,8 +12,13 @@ Asks the fancy tab bar to draw runs of adjacent tabs as one item each.
   followed by its glyph, in the order given, such as `7!` for a tab whose
   program is waiting for an answer.
 * `busy` - optional: text the item shows after its marks.
+* `background` - optional: a color string (such as `"#241b3d"`) applied as the
+  group item's title background, painted as tab fill or title text according
+  to `fancy_tab_bar_style.title_background_paints` and
+  `active_tab_title_background`.
 
-A mark naming a tab that is not in `tabs`, or with no glyph, is an error.
+A mark naming a tab that is not in `tabs`, or with no glyph, or a `background`
+that is not a valid color string, is an error.
 
 A group is drawn as one item when two or more of its tabs are in this window
 and they sit next to each other in its tab order; otherwise its tabs are drawn
