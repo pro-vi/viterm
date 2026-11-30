@@ -282,11 +282,12 @@ impl ClientInner {
     /// behind all of them on the wire. A move with none stops counting as
     /// made.
     async fn send_tab_orders(&self, local_window_id: WindowId, remote_windows: Vec<WindowId>) {
-        let requests = if self.tab_order_support() == TabOrderSupport::No {
-            vec![]
-        } else {
-            self.tab_order_requests(local_window_id, &remote_windows)
-        };
+        let requests =
+            if crate::passive::is_passive() || self.tab_order_support() == TabOrderSupport::No {
+                vec![]
+            } else {
+                self.tab_order_requests(local_window_id, &remote_windows)
+            };
         {
             let mut moves = self.tab_moves.lock().unwrap();
             debug_assert!(
@@ -789,6 +790,37 @@ impl ClientDomain {
     pub fn local_to_remote_tab_id(&self, local_tab_id: TabId) -> Option<TabId> {
         let inner = self.inner()?;
         inner.local_to_remote_tab(local_tab_id)
+    }
+
+    /// Leave passive attach mode and explicitly reconcile every pane belonging
+    /// to this domain against its server-observed size. Returns `true` only to
+    /// the single caller that won the promotion transition.
+    pub fn promote_from_passive(&self) -> bool {
+        if !crate::passive::begin_promote() {
+            return false;
+        }
+        let mut panes_to_reconcile = vec![];
+        if let Some(mux) = Mux::try_get() {
+            let domain_id = self.domain_id();
+            for window_id in mux.iter_windows() {
+                if let Some(window) = mux.get_window(window_id) {
+                    for tab in window.iter_tabs() {
+                        for pos in tab.iter_panes_ignoring_zoom() {
+                            if pos.pane.domain_id() == domain_id {
+                                panes_to_reconcile.push(Arc::clone(&pos.pane));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for pane in panes_to_reconcile {
+            if let Some(client_pane) = pane.downcast_ref::<ClientPane>() {
+                client_pane.reconcile_after_promotion();
+            }
+        }
+        crate::passive::finish_promote();
+        true
     }
 
     pub fn get_client_inner_for_domain(domain_id: DomainId) -> anyhow::Result<Arc<ClientInner>> {
@@ -2260,8 +2292,7 @@ mod test {
         f.inner.set_tab_order_support(TabOrderSupport::Yes);
         f.resync(pane_list(&[(1, &[10]), (2, &[20])]));
         let inner = Arc::clone(&f.inner);
-        promise::spawn::spawn(async move { ClientDomain::sync_with_server(inner).await })
-            .detach();
+        promise::spawn::spawn(async move { ClientDomain::sync_with_server(inner).await }).detach();
         f.run_queued();
 
         domain.perform_detach();
