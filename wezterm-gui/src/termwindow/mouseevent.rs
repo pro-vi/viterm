@@ -509,7 +509,7 @@ impl super::TermWindow {
                     self.activate_tab(tab_idx as isize).ok();
                 }
                 TabBarItem::TabGroup { group_idx, .. } => {
-                    self.toggle_tab_group_popup(group_idx);
+                    self.click_tab_group(group_idx);
                 }
                 TabBarItem::NewTabButton { .. } => {
                     self.do_new_tab_button_click(MousePress::Left);

@@ -7,11 +7,15 @@ that holds the active tab, or closes the popup when one is open. Returns
 `false` when no popup was open and the active tab is in no group drawn as one
 item, and `true` otherwise.
 
-The popup is what clicking a group's item in the fancy tab bar opens: the
-group's tabs, drawn as the tab bar draws tabs and with the titles they would
-have there, in a box of the tab bar's color with the corners of the tab bar's
-tab shape, next to the item and over the bottom (or top) lines of the panes,
-with a point aimed at the item. The tab bar and the panes do not move.
+The popup is also what clicking a group's item in the fancy tab bar opens:
+clicking the group switches to its most recently active tab (or its first tab
+if unvisited) and opens the popup while keeping the pane visually unfocused and
+blocking stray typing until you pick a sibling tab, press Escape, or click the
+pane. The popup lists the group's tabs, drawn as the tab bar draws tabs and
+with the titles they would have there, in a box of the tab bar's color with the
+corners of the tab bar's tab shape, next to the item and over the bottom (or
+top) lines of the panes, with a point aimed at the item. The tab bar and the
+panes do not move.
 
 Clicking one of its tabs activates that tab and closes the popup. Escape, a
 click outside it, or a second click on the group's item closes it; a click in

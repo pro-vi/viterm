@@ -128,6 +128,7 @@ pub enum TermWindowNotif {
     SetRightStatus(String),
     SetTabGroups(Vec<crate::tabbar::TabGroupSpec>),
     ToggleTabGroupPopup(Sender<bool>),
+    TabGroupLastActive(usize, Sender<usize>),
     GetDimensions(Sender<(Dimensions, WindowState)>),
     GetSelectionForPane {
         pane_id: PaneId,
@@ -405,6 +406,11 @@ pub struct TermWindow {
     pub left_status: String,
     /// The groups `window:set_tab_groups` asked the tab bar to fold.
     tab_groups: Vec<crate::tabbar::TabGroupSpec>,
+    /// Monotonic activation stamp per tab id, so clicking or stepping into a
+    /// folded group returns to whichever tab in that group was active last.
+    tab_last_active: HashMap<TabId, u64>,
+    tab_activation_seq: u64,
+    last_observed_active_tab: Option<TabId>,
     /// The press that closed a tab group popup, whose release is dropped too.
     popup_dismiss_press: Option<MousePress>,
     last_ui_item: Option<UIItem>,
@@ -731,6 +737,9 @@ impl TermWindow {
             right_status: String::new(),
             left_status: String::new(),
             tab_groups: vec![],
+            tab_last_active: HashMap::new(),
+            tab_activation_seq: 0,
+            last_observed_active_tab: None,
             popup_dismiss_press: None,
             last_mouse_coords: (0, -1),
             window_drag_position: None,
@@ -1193,6 +1202,12 @@ impl TermWindow {
                 tx.try_send(done)
                     .map_err(chan_err)
                     .context("send ToggleTabGroupPopup response")?;
+            }
+            TermWindowNotif::TabGroupLastActive(tab_idx, tx) => {
+                let target = self.tab_group_last_active(tab_idx);
+                tx.try_send(target)
+                    .map_err(chan_err)
+                    .context("send TabGroupLastActive response")?;
             }
             TermWindowNotif::GetDimensions(tx) => {
                 tx.try_send((self.dimensions, self.window_state))
@@ -1892,6 +1907,88 @@ impl TermWindow {
         })
     }
 
+    /// True while a tab group popup holds focus away from the active pane so
+    /// the pane renders dimmed with an unfocused cursor and receives no typing.
+    pub fn pane_unfocused_by_modal(&self) -> bool {
+        self.get_modal()
+            .and_then(|modal| {
+                modal
+                    .downcast_ref::<tabgrouppopup::TabGroupPopup>()
+                    .map(|popup| popup.unfocus_pane)
+            })
+            .unwrap_or(false)
+    }
+
+    fn note_tab_active(&mut self, tab_id: TabId) {
+        if self.last_observed_active_tab == Some(tab_id) {
+            return;
+        }
+        self.last_observed_active_tab = Some(tab_id);
+        self.tab_activation_seq = self.tab_activation_seq.saturating_add(1);
+        self.tab_last_active.insert(tab_id, self.tab_activation_seq);
+        if self.tab_last_active.len() > 256 {
+            if let Some(window) = Mux::get().get_window(self.mux_window_id) {
+                let live: std::collections::HashSet<TabId> =
+                    window.iter_tabs().map(|t| t.tab_id()).collect();
+                self.tab_last_active.retain(|id, _| live.contains(id));
+            }
+        }
+    }
+
+    fn last_active_tab_in_group(&self, group_idx: usize) -> Option<usize> {
+        let group = self.tab_bar.folded().get(group_idx)?;
+        Some(tabgrouppopup::last_active_in_group(
+            &group.tabs,
+            &group.ids,
+            &self.tab_last_active,
+        ))
+    }
+
+    /// The 0-based tab index of the most recently active tab in the folded
+    /// group containing `tab_idx`, or `tab_idx` itself when not in a folded
+    /// group.
+    fn tab_group_last_active(&self, tab_idx: usize) -> usize {
+        self.tab_bar
+            .folded()
+            .iter()
+            .find(|group| group.tabs.contains(&tab_idx))
+            .map(|group| {
+                tabgrouppopup::last_active_in_group(&group.tabs, &group.ids, &self.tab_last_active)
+            })
+            .unwrap_or(tab_idx)
+    }
+
+    /// Clicking a folded group in the tab bar: closes the popup when this
+    /// group's popup is already open; otherwise switches to the group's last
+    /// active tab and opens its popup with the pane visually unfocused until
+    /// clicked (or closed with Escape).
+    pub fn click_tab_group(&mut self, group_idx: usize) {
+        let (ids, target_idx) = match (
+            self.tab_bar.folded().get(group_idx),
+            self.last_active_tab_in_group(group_idx),
+        ) {
+            (Some(group), Some(idx)) => (group.ids.clone(), idx),
+            _ => return,
+        };
+        if self
+            .open_popup_tab()
+            .map_or(false, |open| ids.contains(&open))
+        {
+            self.close_tab_group_popup();
+            return;
+        }
+        self.activate_tab(target_idx as isize).ok();
+        if let Some(pane) = self.get_active_pane_or_overlay() {
+            pane.focus_changed(false);
+        }
+        if let Some(&tab_id) = ids.first() {
+            self.set_modal(Rc::new(
+                tabgrouppopup::TabGroupPopup::new(tab_id).with_unfocused_pane(true),
+            ));
+            self.invalidate_fancy_tab_bar();
+        }
+    }
+
     /// Opens the popup of folded group `group_idx`, or closes it when it is
     /// the one open; another group's popup is replaced.
     pub fn toggle_tab_group_popup(&mut self, group_idx: usize) {
@@ -1913,8 +2010,19 @@ impl TermWindow {
     }
 
     pub fn close_tab_group_popup(&mut self) {
+        let restore_focus = self.pane_unfocused_by_modal();
         if self.open_popup_tab().is_some() {
             self.cancel_modal();
+        }
+        if restore_focus {
+            if self.focused.is_some() {
+                if let Some(pane) = self.get_active_pane_or_overlay() {
+                    pane.focus_changed(true);
+                }
+            }
+            if let Some(window) = self.window.as_ref() {
+                window.invalidate();
+            }
         }
     }
 
@@ -2070,6 +2178,7 @@ impl TermWindow {
         let panes = self.get_pane_information();
         let active_tab = tabs.iter().find(|t| t.is_active).cloned();
         let active_pane = panes.iter().find(|p| p.is_active).cloned();
+        let active_tab_id = active_tab.as_ref().map(|t| t.tab_id);
 
         let border = self.get_os_border();
         let tab_bar_height = self.tab_bar_pixel_height().unwrap_or(0.);
@@ -2132,6 +2241,9 @@ impl TermWindow {
             return;
         }
         drop(window);
+        if let Some(id) = active_tab_id {
+            self.note_tab_active(id);
+        }
 
         let title = match config::run_immediate_with_lua_config(|lua| {
             if let Some(lua) = lua {
@@ -2310,8 +2422,13 @@ impl TermWindow {
 
         if tab_idx < max {
             window.remember_and_set_active_tab_idx(tab_idx);
+            let active_id = window.get_active_tab().map(|tab| tab.tab_id());
 
             drop(window);
+
+            if let Some(id) = active_id {
+                self.note_tab_active(id);
+            }
 
             if let Some(pane) = self.get_active_pane_or_overlay() {
                 pane.focus_changed(true);

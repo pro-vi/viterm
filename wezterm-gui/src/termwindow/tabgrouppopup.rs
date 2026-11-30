@@ -12,12 +12,19 @@ use crate::termwindow::UIItemType;
 use crate::TermWindow;
 use mux::tab::TabId;
 use std::cell::{Ref, RefCell};
+use std::collections::HashMap;
+use std::ops::Range;
 use wezterm_term::{KeyCode, KeyModifiers, MouseEvent};
 
 pub struct TabGroupPopup {
     /// A tab of the group the popup lists. Tab indices change when tabs
     /// move; the id names the group for as long as the tab is in it.
     pub tab_id: TabId,
+    /// When true (opened by clicking a folded group in the tab bar after
+    /// activating its last-active tab), the active pane renders unfocused and
+    /// plain typing keys are swallowed until the user picks a sibling, presses
+    /// Escape, or clicks the pane.
+    pub unfocus_pane: bool,
     elements: RefCell<Vec<ComputedElement>>,
 }
 
@@ -25,13 +32,48 @@ impl TabGroupPopup {
     pub fn new(tab_id: TabId) -> Self {
         Self {
             tab_id,
+            unfocus_pane: false,
             elements: RefCell::new(vec![]),
         }
+    }
+
+    pub fn with_unfocused_pane(mut self, unfocus_pane: bool) -> Self {
+        self.unfocus_pane = unfocus_pane;
+        self
     }
 
     pub fn set_elements(&self, elements: Vec<ComputedElement>) {
         *self.elements.borrow_mut() = elements;
     }
+}
+
+/// Whether a key press should be swallowed while the popup holds focus away
+/// from the active pane. Escape closes the popup, and Cmd/Ctrl/Alt keys pass
+/// on to key bindings; plain typing keys stay out of the unfocused pane.
+pub fn should_swallow_key(unfocus_pane: bool, key: &KeyCode, mods: KeyModifiers) -> bool {
+    if !unfocus_pane {
+        return false;
+    }
+    if matches!((key, mods), (KeyCode::Escape, KeyModifiers::NONE)) {
+        return false;
+    }
+    !mods.intersects(KeyModifiers::SUPER | KeyModifiers::CTRL | KeyModifiers::ALT)
+}
+
+/// The 0-based tab index to land on in a folded group: whichever member tab
+/// was activated most recently according to `recency`, or the group's first
+/// tab when none of its members have been visited yet in this window.
+pub fn last_active_in_group(
+    tabs: &Range<usize>,
+    ids: &[TabId],
+    recency: &HashMap<TabId, u64>,
+) -> usize {
+    ids.iter()
+        .enumerate()
+        .filter_map(|(offset, id)| recency.get(id).map(|&seq| (seq, offset)))
+        .max_by_key(|&(seq, _)| seq)
+        .map(|(_, offset)| tabs.start + offset)
+        .unwrap_or(tabs.start)
 }
 
 impl Modal for TabGroupPopup {
@@ -40,8 +82,9 @@ impl Modal for TabGroupPopup {
         Ok(())
     }
 
-    /// Escape closes the popup. Any other key goes on to the key bindings,
-    /// so a binding such as ActivateTab still works while it is open.
+    /// Escape closes the popup. When `unfocus_pane` is set, plain keys are
+    /// swallowed so typing cannot reach the unfocused preview pane; Cmd/Ctrl/Alt
+    /// keys still pass on to key bindings.
     fn key_down(
         &self,
         key: KeyCode,
@@ -50,9 +93,10 @@ impl Modal for TabGroupPopup {
     ) -> anyhow::Result<bool> {
         match (key, mods) {
             (KeyCode::Escape, KeyModifiers::NONE) => {
-                term_window.cancel_modal();
+                term_window.close_tab_group_popup();
                 Ok(true)
             }
+            (ref k, m) if should_swallow_key(self.unfocus_pane, k, m) => Ok(true),
             _ => Ok(false),
         }
     }
@@ -256,5 +300,53 @@ mod test {
             1414.
         );
         assert_eq!(point_x(rect(0., 900., 40., 30.), 4., 300., 12., 10.), 14.);
+    }
+
+    #[test]
+    fn last_active_in_group_picks_most_recently_visited_or_first_tab() {
+        let mut recency = HashMap::new();
+        assert_eq!(last_active_in_group(&(5..8), &[50, 51, 52], &recency), 5);
+
+        recency.insert(52, 10);
+        recency.insert(51, 25);
+        recency.insert(50, 12);
+        assert_eq!(last_active_in_group(&(5..8), &[50, 51, 52], &recency), 6);
+
+        // If the most recent tab closed and left the group, falls back to the next most recent.
+        assert_eq!(last_active_in_group(&(5..7), &[50, 52], &recency), 5);
+    }
+
+    #[test]
+    fn unfocused_popup_swallows_plain_keys_but_passes_escape_and_shortcuts() {
+        assert!(!should_swallow_key(
+            false,
+            &KeyCode::Char('x'),
+            KeyModifiers::NONE
+        ));
+        assert!(should_swallow_key(
+            true,
+            &KeyCode::Char('x'),
+            KeyModifiers::NONE
+        ));
+        assert!(should_swallow_key(
+            true,
+            &KeyCode::Enter,
+            KeyModifiers::NONE
+        ));
+        assert!(!should_swallow_key(
+            true,
+            &KeyCode::Escape,
+            KeyModifiers::NONE
+        ));
+        assert!(!should_swallow_key(
+            true,
+            &KeyCode::Char('f'),
+            KeyModifiers::ALT | KeyModifiers::SHIFT
+        ));
+        assert!(!should_swallow_key(
+            true,
+            &KeyCode::Char('1'),
+            KeyModifiers::SUPER
+        ));
     }
 }

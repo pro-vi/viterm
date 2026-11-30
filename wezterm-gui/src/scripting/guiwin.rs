@@ -110,6 +110,19 @@ impl UserData for GuiWin {
                 .map_err(|e| anyhow::anyhow!("{:#}", e))
                 .map_err(luaerr)
         });
+        methods.add_async_method(
+            "tab_group_last_active",
+            |_, this, tab_index: mlua::Value| async move {
+                let tab_index = parse_group_tab_index("tab_group_last_active", tab_index)?;
+                let (tx, rx) = smol::channel::bounded(1);
+                this.window
+                    .notify(TermWindowNotif::TabGroupLastActive(tab_index, tx));
+                rx.recv()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{:#}", e))
+                    .map_err(luaerr)
+            },
+        );
         methods.add_method("set_tab_groups", |_, this, groups: mlua::Value| {
             let groups = parse_tab_groups(groups)?;
             this.window.notify(TermWindowNotif::SetTabGroups(groups));
@@ -353,6 +366,16 @@ impl UserData for GuiWin {
     }
 }
 
+fn parse_group_tab_index(method: &str, value: mlua::Value) -> mlua::Result<usize> {
+    match value {
+        mlua::Value::Integer(id) if id >= 0 => Ok(id as usize),
+        mlua::Value::Number(id) if id >= 0. && id.fract() == 0. => Ok(id as usize),
+        _ => Err(mlua::Error::external(format!(
+            "{method}: tab_index must be a whole number, 0 or more"
+        ))),
+    }
+}
+
 /// The groups `window:set_tab_groups` was given: a list of
 /// `{ tabs = {tab_id, ...}, label = "..." }`. Anything else is an error that
 /// names the entry, so a mistake shows in the log instead of as a tab bar
@@ -433,5 +456,20 @@ mod test {
         );
         assert!(err(r#"{ 7 }"#).contains("entry 1 is not a table"));
         assert!(err(r#""groups""#).contains("expected a list of groups"));
+    }
+
+    #[test]
+    fn tab_group_last_active_index_accepts_non_negative_whole_numbers() {
+        let lua = mlua::Lua::new();
+        let idx = |src: &str| {
+            let v: mlua::Value = lua.load(src).eval().unwrap();
+            parse_group_tab_index("tab_group_last_active", v)
+        };
+        assert_eq!(idx("0").unwrap(), 0);
+        assert_eq!(idx("4").unwrap(), 4);
+        assert_eq!(idx("4.0").unwrap(), 4);
+        assert!(idx("-1").is_err());
+        assert!(idx("1.5").is_err());
+        assert!(idx(r#""4""#).is_err());
     }
 }
