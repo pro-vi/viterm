@@ -75,6 +75,7 @@ struct TabLook {
     /// The border box height of an unmarked tab.
     height: f32,
     marker_width: f32,
+    tab_gap_px: f32,
 }
 
 impl TabLook {
@@ -93,6 +94,7 @@ impl TabLook {
             corner_x: style.tab_corner_size.evaluate_as_pixels(width),
             height: height.pixel_cell + 2. * (padding_y + TAB_BORDER),
             marker_width: style.active_tab_marker_width.evaluate_as_pixels(height),
+            tab_gap_px: style.tab_gap.evaluate_as_pixels(width),
         }
     }
 
@@ -133,6 +135,17 @@ impl TabLook {
                 Dimension::Cells(0.)
             },
         }
+    }
+
+    /// Margin for a folded tab group: clamps a negative `tab_gap` (such as
+    /// overlapping slanted blades) so the following tab does not cover the
+    /// group's trailing stack layers.
+    fn group_margin(&self) -> BoxDimension {
+        let mut margin = self.margin();
+        if self.tab_gap_px < 0. {
+            margin.right = Dimension::Pixels(1.);
+        }
+        margin
     }
 
     /// The corners of a tab whose border box is `height` pixels tall.
@@ -297,19 +310,39 @@ impl TabLook {
         marked
     }
 
-    /// A folded tab group: its item with two layers showing past its trailing
-    /// edge, the nearest first, so it reads as a stack of tabs. The layers take
-    /// the tab's own corners, so they follow the shape the style draws.
+    /// A folded tab group: its item with layers showing past its trailing
+    /// edge, the nearest first, each separated from the card in front by a
+    /// narrow bar-colored seam so adjacent cards read distinctly in every tab
+    /// shape. The layers take the tab's own corners, so they follow the shape
+    /// the style draws.
     fn stack(
         &self,
         mut tab: Element,
         font: &Rc<LoadedFont>,
         active: bool,
-        layers: [LinearRgba; 2],
+        layers: &[LinearRgba],
+        seam_color: LinearRgba,
     ) -> Element {
         let item_type = tab.item_type.take();
         let mut stacked = tab.margin(BoxDimension::new(Dimension::Pixels(0.)));
-        for color in layers {
+        let corners = self.corners(active, self.height);
+        for &color in layers {
+            // A narrow spacer wrapper in the bar background carves a crisp
+            // seam following the tab's own corners (slant, pill, or square).
+            stacked = Element::new(font, ElementContent::Children(vec![stacked]))
+                .vertical_align(VerticalAlign::Top)
+                .padding(BoxDimension {
+                    left: Dimension::Pixels(0.),
+                    right: Dimension::Pixels(STACK_SEAM_PX),
+                    top: Dimension::Pixels(0.),
+                    bottom: Dimension::Pixels(0.),
+                })
+                .border_corners(corners.clone())
+                .colors(ElementColors {
+                    border: BorderColor::new(seam_color),
+                    bg: seam_color.into(),
+                    text: InheritableColor::Inherited,
+                });
             stacked = Element::new(font, ElementContent::Children(vec![stacked]))
                 .vertical_align(VerticalAlign::Top)
                 .padding(BoxDimension {
@@ -318,7 +351,7 @@ impl TabLook {
                     top: Dimension::Pixels(0.),
                     bottom: Dimension::Pixels(0.),
                 })
-                .border_corners(self.corners(active, self.height))
+                .border_corners(corners.clone())
                 .colors(ElementColors {
                     border: BorderColor::new(color),
                     bg: color.into(),
@@ -327,7 +360,7 @@ impl TabLook {
         }
         stacked = stacked
             .vertical_align(self.vertical_align())
-            .margin(self.margin());
+            .margin(self.group_margin());
         stacked.item_type = item_type;
         stacked
     }
@@ -337,21 +370,62 @@ impl TabLook {
 /// cells of the tab bar font.
 const STACK_STEP: f32 = 0.3;
 
-/// The two layers drawn past a folded tab group's trailing edge. Uses
-/// `inactive_tab_edge` unless it blends into the bar or inactive tab fill,
-/// where themes that hide tab dividers set them equal; in that case it falls
-/// back to `inactive_tab_hover.bg_color`, matching the group popup's border.
-fn stack_layer_colors(colors: &TabBarColors, bar_bg: LinearRgba) -> [LinearRgba; 2] {
-    let edge = colors.inactive_tab_edge().to_linear();
-    let hidden = edge == bar_bg
-        || edge == colors.background().to_linear()
-        || edge == colors.inactive_tab().bg_color.to_linear();
-    let layer = if hidden {
-        colors.inactive_tab_hover().bg_color.to_linear()
+/// Width in pixels of the bar-colored cut seam separating stacked group cards.
+const STACK_SEAM_PX: f32 = 2.0;
+
+/// Cool neutral slate palette for folded group chrome (two trailing deck
+/// layers and an idle outline on bar-colored looks). Uses cool slate rather
+/// than a theme's purple-leaning edge or hover fill so idle folders read
+/// clearly against both dark and light bars without mimicking status tints.
+fn neutral_group_palette(bar_bg: LinearRgba) -> ([LinearRgba; 2], LinearRgba) {
+    let luminance = 0.2126 * bar_bg.0 + 0.7152 * bar_bg.1 + 0.0722 * bar_bg.2;
+    if luminance < 0.2 {
+        (
+            [
+                config::RgbaColor::from((0x2A, 0x2E, 0x3E)).to_linear(),
+                config::RgbaColor::from((0x1B, 0x1E, 0x29)).to_linear(),
+            ],
+            config::RgbaColor::from((0x32, 0x37, 0x4A)).to_linear(),
+        )
     } else {
-        edge
-    };
-    [layer, layer.mul_alpha(0.55)]
+        (
+            [
+                config::RgbaColor::from((0xB8, 0xBE, 0xCB)).to_linear(),
+                config::RgbaColor::from((0xCF, 0xD4, 0xDF)).to_linear(),
+            ],
+            config::RgbaColor::from((0x9B, 0xA3, 0xB5)).to_linear(),
+        )
+    }
+}
+
+/// The default two neutral layers drawn past a folded tab group's trailing
+/// edge.
+fn stack_layer_colors(_colors: &TabBarColors, bar_bg: LinearRgba) -> [LinearRgba; 2] {
+    neutral_group_palette(bar_bg).0
+}
+
+/// Border for an inactive tab or folded group. When an untinted folded group
+/// shares its fill with the bar background (looks such as pills, strip, or
+/// statusline, including text-tint mode), draws a subtle cool-slate outline
+/// around the item so it reads as a container without adding a dark fill box.
+fn inactive_item_border(
+    is_group: bool,
+    has_title_bg: bool,
+    bg: LinearRgba,
+    edge: LinearRgba,
+    bar_bg: LinearRgba,
+    colors: &TabBarColors,
+) -> BorderColor {
+    if is_group && !has_title_bg && (bg == bar_bg || bg == colors.background().to_linear()) {
+        BorderColor::new(neutral_group_palette(bar_bg).1)
+    } else {
+        BorderColor {
+            left: bg,
+            right: edge,
+            top: bg,
+            bottom: bg,
+        }
+    }
 }
 
 impl TabLook {
@@ -807,13 +881,16 @@ impl crate::TermWindow {
                             .unwrap_or_else(|| inactive_tab.bg_color.into())
                             .to_linear();
                         let edge = colors.inactive_tab_edge().to_linear();
+                        let is_group = matches!(item.item, TabBarItem::TabGroup { .. });
                         ElementColors {
-                            border: BorderColor {
-                                left: bg,
-                                right: edge,
-                                top: bg,
-                                bottom: bg,
-                            },
+                            border: inactive_item_border(
+                                is_group,
+                                bg_color.is_some(),
+                                bg,
+                                edge,
+                                bar_bg,
+                                &colors,
+                            ),
                             bg: bg.into(),
                             text: fg_color
                                 .unwrap_or_else(|| inactive_tab.fg_color.into())
@@ -946,11 +1023,14 @@ impl crate::TermWindow {
                     ElementContent::Children(kids)
                 }
             };
-            if is_group {
-                elem = look.stack(elem, &font, active, stack_layers);
-            }
+            // Mark the front card before adding trailing stack layers so
+            // `TabLook::surround` (Ring / TopLine) wraps only the front card
+            // instead of overwriting the stack's right padding.
             if active {
                 elem = look.mark(elem, &font, marker_color);
+            }
+            if is_group {
+                elem = look.stack(elem, &font, active, &stack_layers, bar_bg);
             }
             elem
         };
@@ -1951,29 +2031,65 @@ mod test {
     }
 
     #[test]
-    fn stack_layers_fall_back_when_tab_edge_blends_into_bar_or_tab() {
-        let mut colors = TabBarColors::default();
+    fn group_margin_clamps_negative_tab_gap_and_keeps_positive_gap() {
+        let mut slant = FancyTabBarStyle::default();
+        slant.tab_shape = TabShape::Slant;
+        slant.tab_gap = Dimension::Cells(-0.5);
+        let slant_look = look(slant, true);
+        assert!(pixels(slant_look.margin()).right < 0.);
+        assert_eq!(pixels(slant_look.group_margin()).right, 1.);
+
+        let mut pill = FancyTabBarStyle::default();
+        pill.tab_shape = TabShape::Pill;
+        pill.tab_gap = Dimension::Cells(0.4);
+        let pill_look = look(pill, true);
+        assert_eq!(
+            pixels(pill_look.group_margin()).right,
+            pixels(pill_look.margin()).right
+        );
+    }
+
+    #[test]
+    fn neutral_group_palette_stays_cool_slate_and_outlines_bar_colored_groups() {
+        let colors = TabBarColors::default();
+        let dark_bar = config::RgbaColor::from((0x08, 0x07, 0x10)).to_linear();
+        let ([l1, l2], outline) = neutral_group_palette(dark_bar);
+        assert_eq!(stack_layer_colors(&colors, dark_bar), [l1, l2]);
+        // Cool neutral slate: no purple dominance (r <= g < b) and distinct from bar bg.
+        assert!(l1.0 <= l1.1 && l1.1 < l1.2);
+        assert!(l2.0 <= l2.1 && l2.1 < l2.2);
+        assert_ne!(l1, dark_bar);
+        assert_ne!(l1, l2);
+
+        // Bar-colored untinted group gets the cool-slate outline; tinted or single tabs do not.
         let edge = colors.inactive_tab_edge().to_linear();
-        let bar_bg = colors.background().to_linear();
         assert_eq!(
-            stack_layer_colors(&colors, bar_bg),
-            [edge, edge.mul_alpha(0.55)]
+            inactive_item_border(true, false, dark_bar, edge, dark_bar, &colors),
+            BorderColor::new(outline)
+        );
+        let tinted_bg = config::RgbaColor::from((0x15, 0x30, 0x1F)).to_linear();
+        assert_eq!(
+            inactive_item_border(true, true, tinted_bg, edge, dark_bar, &colors),
+            BorderColor {
+                left: tinted_bg,
+                right: edge,
+                top: tinted_bg,
+                bottom: tinted_bg,
+            }
+        );
+        assert_eq!(
+            inactive_item_border(false, false, dark_bar, edge, dark_bar, &colors),
+            BorderColor {
+                left: dark_bar,
+                right: edge,
+                top: dark_bar,
+                bottom: dark_bar,
+            }
         );
 
-        let hover = colors.inactive_tab_hover().bg_color.to_linear();
-        // Matching the tab bar background hides the stack edge, so hover bg takes over.
-        colors.inactive_tab_edge = Some(colors.background());
-        assert_eq!(
-            stack_layer_colors(&colors, bar_bg),
-            [hover, hover.mul_alpha(0.55)]
-        );
-
-        // Matching an unfocused titlebar background or inactive tab fill does the same.
-        let unfocused = config::RgbaColor::from((0x10, 0x10, 0x18));
-        colors.inactive_tab_edge = Some(unfocused);
-        assert_eq!(
-            stack_layer_colors(&colors, unfocused.to_linear()),
-            [hover, hover.mul_alpha(0.55)]
-        );
+        // Light bar gets its own cool-slate palette distinct from dark bar's.
+        let light_bar = config::RgbaColor::from((0xF2, 0xF2, 0xF5)).to_linear();
+        let ([ll1, _], _) = neutral_group_palette(light_bar);
+        assert_ne!(ll1, l1);
     }
 }

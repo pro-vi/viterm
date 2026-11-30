@@ -138,6 +138,19 @@ impl UserData for GuiWin {
                     .map_err(luaerr)
             },
         );
+        methods.add_async_method(
+            "tab_group_last_active",
+            |_, this, tab_index: mlua::Value| async move {
+                let tab_index = parse_tab_index("tab_group_last_active", tab_index)?;
+                let (tx, rx) = smol::channel::bounded(1);
+                this.window
+                    .notify(TermWindowNotif::TabGroupLastActive(tab_index, tx));
+                rx.recv()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{:#}", e))
+                    .map_err(luaerr)
+            },
+        );
         methods.add_method("set_tab_groups", |_, this, groups: mlua::Value| {
             let groups = parse_tab_groups(groups)?;
             this.window.notify(TermWindowNotif::SetTabGroups(groups));
@@ -626,5 +639,20 @@ mod test {
         );
         assert!(err(r#"{ 7 }"#).contains("entry 1 is not a table"));
         assert!(err(r#""groups""#).contains("expected a list of groups"));
+    }
+
+    #[test]
+    fn tab_group_last_active_index_accepts_non_negative_whole_numbers() {
+        let lua = mlua::Lua::new();
+        let idx = |src: &str| {
+            let v: mlua::Value = lua.load(src).eval().unwrap();
+            parse_tab_index("tab_group_last_active", v)
+        };
+        assert_eq!(idx("0").unwrap(), 0);
+        assert_eq!(idx("4").unwrap(), 4);
+        assert_eq!(idx("4.0").unwrap(), 4);
+        assert!(idx("-1").is_err());
+        assert!(idx("1.5").is_err());
+        assert!(idx(r#""4""#).is_err());
     }
 }

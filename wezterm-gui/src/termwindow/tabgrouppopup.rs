@@ -13,6 +13,8 @@ use crate::TermWindow;
 use config::{ColorSpec, ConfigHandle};
 use mux::tab::TabId;
 use std::cell::{Ref, RefCell};
+use std::collections::HashMap;
+use std::ops::Range;
 use termwiz::color::AnsiColor;
 use wezterm_term::color::{ColorAttribute, ColorPalette};
 use wezterm_term::{KeyCode, KeyModifiers, MouseEvent};
@@ -28,6 +30,11 @@ pub struct TabGroupPopup {
     /// The tab that was active when it opened. Activating another tab, by
     /// any path, closes it.
     pub opened_on: Option<TabId>,
+    /// When true (opened by clicking a folded group in the tab bar after
+    /// activating its last-active tab), the active pane renders unfocused and
+    /// plain typing keys are swallowed until the user picks a sibling, presses
+    /// Escape, or clicks the pane.
+    pub unfocus_pane: bool,
     elements: RefCell<Vec<ComputedElement>>,
 }
 
@@ -37,13 +44,48 @@ impl TabGroupPopup {
             tab_id,
             marked,
             opened_on,
+            unfocus_pane: false,
             elements: RefCell::new(vec![]),
         }
+    }
+
+    pub fn with_unfocused_pane(mut self, unfocus_pane: bool) -> Self {
+        self.unfocus_pane = unfocus_pane;
+        self
     }
 
     pub fn set_elements(&self, elements: Vec<ComputedElement>) {
         *self.elements.borrow_mut() = elements;
     }
+}
+
+/// Whether a key press should be swallowed while the popup holds focus away
+/// from the active pane. Escape closes the popup, and Cmd/Ctrl/Alt keys pass
+/// on to key bindings; plain typing keys stay out of the unfocused pane.
+pub fn should_swallow_key(unfocus_pane: bool, key: &KeyCode, mods: KeyModifiers) -> bool {
+    if !unfocus_pane {
+        return false;
+    }
+    if matches!((key, mods), (KeyCode::Escape, KeyModifiers::NONE)) {
+        return false;
+    }
+    !mods.intersects(KeyModifiers::SUPER | KeyModifiers::CTRL | KeyModifiers::ALT)
+}
+
+/// The 0-based tab index to land on in a folded group: whichever member tab
+/// was activated most recently according to `recency`, or the group's first
+/// tab when none of its members have been visited yet in this window.
+pub fn last_active_in_group(
+    tabs: &Range<usize>,
+    ids: &[TabId],
+    recency: &HashMap<TabId, u64>,
+) -> usize {
+    ids.iter()
+        .enumerate()
+        .filter_map(|(offset, id)| recency.get(id).map(|&seq| (seq, offset)))
+        .max_by_key(|&(seq, _)| seq)
+        .map(|(_, offset)| tabs.start + offset)
+        .unwrap_or(tabs.start)
 }
 
 impl Modal for TabGroupPopup {
@@ -55,9 +97,11 @@ impl Modal for TabGroupPopup {
     /// A tab's hint activates that tab and Escape closes the popup. A key
     /// with Cmd, Ctrl or Alt goes on to the key bindings with the popup
     /// open, so a binding such as ActivateTab still works. Any other key
-    /// closes the popup and goes on as it would with no popup. With an
-    /// overlay over the active tab, such as quick select, the popup closes
-    /// and the overlay gets the key.
+    /// closes the popup and goes on as it would with no popup — unless
+    /// `unfocus_pane` is set (clicked folder preview), in which case stray
+    /// typing keys are swallowed until the user picks a sibling, presses
+    /// Escape, or clicks the pane. With an overlay over the active tab, such
+    /// as quick select, the popup closes and the overlay gets the key.
     fn key_down(
         &self,
         key: KeyCode,
@@ -83,25 +127,33 @@ impl Modal for TabGroupPopup {
                 Ok(true)
             }
             HintKey::Close => {
-                term_window.cancel_modal();
+                term_window.close_tab_group_popup();
                 Ok(true)
             }
             HintKey::Leave => {
-                term_window.cancel_modal();
-                Ok(false)
+                if self.unfocus_pane {
+                    Ok(true)
+                } else {
+                    term_window.close_tab_group_popup();
+                    Ok(false)
+                }
             }
             HintKey::Pass => Ok(false),
         }
     }
 
     /// A key with Cmd, Ctrl or Alt that no key assignment took closes the
-    /// popup and goes on to the pane.
+    /// popup and goes on to the pane, unless `unfocus_pane` holds focus away
+    /// from the preview pane.
     fn key_down_unbound(
         &self,
         _key: KeyCode,
         _mods: KeyModifiers,
         term_window: &mut TermWindow,
     ) -> bool {
+        if self.unfocus_pane {
+            return false;
+        }
         term_window.close_tab_group_popup();
         true
     }
@@ -542,5 +594,53 @@ mod test {
             1414.
         );
         assert_eq!(point_x(rect(0., 900., 40., 30.), 4., 300., 12., 10.), 14.);
+    }
+
+    #[test]
+    fn last_active_in_group_picks_most_recently_visited_or_first_tab() {
+        let mut recency = HashMap::new();
+        assert_eq!(last_active_in_group(&(5..8), &[50, 51, 52], &recency), 5);
+
+        recency.insert(52, 10);
+        recency.insert(51, 25);
+        recency.insert(50, 12);
+        assert_eq!(last_active_in_group(&(5..8), &[50, 51, 52], &recency), 6);
+
+        // If the most recent tab closed and left the group, falls back to the next most recent.
+        assert_eq!(last_active_in_group(&(5..7), &[50, 52], &recency), 5);
+    }
+
+    #[test]
+    fn unfocused_popup_swallows_plain_keys_but_passes_escape_and_shortcuts() {
+        assert!(!should_swallow_key(
+            false,
+            &KeyCode::Char('x'),
+            KeyModifiers::NONE
+        ));
+        assert!(should_swallow_key(
+            true,
+            &KeyCode::Char('x'),
+            KeyModifiers::NONE
+        ));
+        assert!(should_swallow_key(
+            true,
+            &KeyCode::Enter,
+            KeyModifiers::NONE
+        ));
+        assert!(!should_swallow_key(
+            true,
+            &KeyCode::Escape,
+            KeyModifiers::NONE
+        ));
+        assert!(!should_swallow_key(
+            true,
+            &KeyCode::Char('f'),
+            KeyModifiers::ALT | KeyModifiers::SHIFT
+        ));
+        assert!(!should_swallow_key(
+            true,
+            &KeyCode::Char('1'),
+            KeyModifiers::SUPER
+        ));
     }
 }
