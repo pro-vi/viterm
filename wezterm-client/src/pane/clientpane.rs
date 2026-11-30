@@ -267,6 +267,7 @@ impl ClientPane {
     /// has this size.
     pub fn adopt_server_size(&self, size: TerminalSize) {
         self.requested_size.lock().adopt(size);
+        *self.desired_passive_size.lock() = None;
         let render = self.renderable.lock();
         let mut inner = render.inner.borrow_mut();
         if inner.dimensions.cols != size.cols as usize
@@ -670,10 +671,11 @@ impl Pane for ClientPane {
 
     fn resize(&self, size: TerminalSize) -> anyhow::Result<()> {
         if crate::passive::is_passive() {
-            *self.desired_passive_size.lock() = Some(size);
+            let prev_desired = self.desired_passive_size.lock().replace(size);
             let render = self.renderable.lock();
             let mut inner = render.inner.borrow_mut();
-            if inner.dimensions.cols != size.cols as usize
+            if prev_desired != Some(size)
+                || inner.dimensions.cols != size.cols as usize
                 || inner.dimensions.viewport_rows != size.rows as usize
                 || inner.dimensions.pixel_width != size.pixel_width
                 || inner.dimensions.pixel_height != size.pixel_height
@@ -897,19 +899,21 @@ impl Pane for ClientPane {
         }
         *self.configured_palette.lock() = palette.clone();
 
-        // and now send the color palette to the server
-        let client = Arc::clone(&self.client);
-        let remote_pane_id = self.remote_pane_id;
-        promise::spawn::spawn(async move {
-            client
-                .client
-                .set_configured_palette_for_pane(SetPalette {
-                    pane_id: remote_pane_id,
-                    palette,
-                })
-                .await
-        })
-        .detach();
+        // Send the color palette to the server unless attaching passively
+        if !crate::passive::is_passive() {
+            let client = Arc::clone(&self.client);
+            let remote_pane_id = self.remote_pane_id;
+            promise::spawn::spawn(async move {
+                client
+                    .client
+                    .set_configured_palette_for_pane(SetPalette {
+                        pane_id: remote_pane_id,
+                        palette,
+                    })
+                    .await
+            })
+            .detach();
+        }
         self.config.lock().replace(config);
     }
 

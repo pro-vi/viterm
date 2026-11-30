@@ -2,7 +2,7 @@
 //!
 //! When `WEZTERM_CLIENT_PASSIVE_ATTACH=1` is set at startup, a connecting GUI
 //! client attaches and renders panes while withholding outgoing layout, focus,
-//! and tab-order mutations until explicitly promoted. An optional
+//! palette, and title/workspace mutations until explicitly promoted. An optional
 //! `WEZTERM_CLIENT_PASSIVE_DEADLINE` (Unix epoch seconds) arms a dedicated OS
 //! thread that terminates the process while it is still in `Preparing`; once
 //! commit is armed or promotion begins, that deadline can no longer exit the
@@ -73,7 +73,7 @@ impl PassiveController {
     }
 
     /// True while outgoing server mutations (Resize, SetFocusedPane,
-    /// SetTabOrder) must be withheld.
+    /// SetPalette, title/workspace updates) must be withheld.
     pub fn is_passive(&self) -> bool {
         self.phase() != PassivePhase::Active
     }
@@ -156,10 +156,6 @@ fn session() -> &'static PassiveController {
     SESSION.get_or_init(PassiveController::from_env)
 }
 
-pub fn phase() -> PassivePhase {
-    session().phase()
-}
-
 pub fn is_passive() -> bool {
     session().is_passive()
 }
@@ -174,10 +170,6 @@ pub fn begin_promote() -> bool {
 
 pub fn finish_promote() {
     session().finish_promote()
-}
-
-pub fn deadline_epoch_secs() -> Option<u64> {
-    session().deadline_epoch_secs()
 }
 
 /// Start a dedicated OS-thread watchdog independent of the GUI/Lua executor.
