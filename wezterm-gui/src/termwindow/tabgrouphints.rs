@@ -28,6 +28,13 @@ impl TabGroupHints {
     }
 }
 
+/// Whether tab group hints may open: no modal is open (hints, a group popup,
+/// or any other modal) and at least one folded group gets a hint from
+/// `alphabet`.
+pub fn can_open(modal_open: bool, folded_groups: usize, alphabet: &str) -> bool {
+    !modal_open && !hints(alphabet, folded_groups).is_empty()
+}
+
 impl Modal for TabGroupHints {
     /// A press closes the hints before the window handles it
     /// (`mouse_event_impl`).
@@ -94,5 +101,18 @@ impl Modal for TabGroupHints {
     /// The hints are drawn by the tab bar, so this asks for its next build.
     fn reconfigure(&self, term_window: &mut TermWindow) {
         term_window.invalidate_fancy_tab_bar();
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn hints_open_only_when_no_modal_is_open_and_a_group_gets_a_hint() {
+        assert!(can_open(false, 2, "asdf"));
+        assert!(!can_open(true, 2, "asdf"));
+        assert!(!can_open(false, 0, "asdf"));
+        assert!(!can_open(false, 2, ""));
     }
 }
