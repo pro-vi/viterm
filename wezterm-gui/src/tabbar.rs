@@ -304,6 +304,9 @@ fn call_format_tab_title(
     match (|| -> anyhow::Result<Option<TitleText>> {
         let tabs = ctx.tabs.clone();
         let panes = ctx.panes.clone();
+        // The config's own share of a rebuild: this callback runs once or
+        // twice per tab, so it can outweigh the layout around it.
+        let started = Instant::now();
         let v = config::lua::emit_sync_callback(
             lua,
             (
@@ -317,7 +320,9 @@ fn call_format_tab_title(
                     tab_max_width,
                 ),
             ),
-        )?;
+        );
+        metrics::histogram!("gui.tabbar.lua.format_tab_title").record(started.elapsed());
+        let v = v?;
         match &v {
             mlua::Value::Nil => Ok(None),
             mlua::Value::Table(_) => {
@@ -676,12 +681,17 @@ impl TabBarState {
         // rather than once per compute_tab_title call below.
         let built = config::run_immediate_with_lua_config(|lua| {
             let ctx = match lua.as_deref() {
-                Some(lua) => Some(TabTitleContext {
-                    lua,
-                    tabs: lua.create_sequence_from(tab_info.iter().cloned())?,
-                    panes: lua.create_sequence_from(pane_info.iter().cloned())?,
-                    config: (**config).clone().into_lua(lua)?,
-                }),
+                Some(lua) => {
+                    let started = Instant::now();
+                    let ctx = TabTitleContext {
+                        lua,
+                        tabs: lua.create_sequence_from(tab_info.iter().cloned())?,
+                        panes: lua.create_sequence_from(pane_info.iter().cloned())?,
+                        config: (**config).clone().into_lua(lua)?,
+                    };
+                    metrics::histogram!("gui.tabbar.lua.setup").record(started.elapsed());
+                    Some(ctx)
+                }
                 None => None,
             };
             Ok(Self::build(
