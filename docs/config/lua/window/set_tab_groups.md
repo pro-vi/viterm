@@ -21,8 +21,9 @@ Asks the fancy tab bar to draw runs of adjacent tabs as one item each.
   group item. When the front face already displays `background`, the layers
   start at `strips[2]` so secondary statuses surface without repeating the
   primary tint; when an active style drops `background` (or `background` is
-  omitted), the layers start at `strips[1]`. Two layers are drawn by default,
-  expanding to three when three or more strip colors need to show.
+  omitted), the layers start at `strips[1]`. Exactly two trailing layers are
+  always drawn (filling any remaining slots from the neutral folder palette) so
+  activating a folded group never changes its width.
 
 A mark naming a tab that is not in `tabs`, or with no glyph, or a `background`
 or `strips` entry that is not a valid color string, is an error.

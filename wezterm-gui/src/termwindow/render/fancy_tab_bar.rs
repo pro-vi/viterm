@@ -377,21 +377,21 @@ impl TabLook {
     }
 }
 
-/// Colors for the trailing layers of a folded tab group, nearest first.
+/// Colors for the two trailing layers of a folded tab group, nearest first.
 ///
 /// `strips` lists the group's status colors in descending priority order, with
 /// index 0 matching the primary tint on the front face. When the front face
 /// already shows that tint (`face_shows_primary`), the deck starts at
 /// `strips[1]` so secondary statuses surface without repeating the primary;
 /// when an active style drops title backgrounds (`!face_shows_primary`), the
-/// deck starts at `strips[0]` so the primary status stays visible. The deck
-/// draws two layers by default (filling remaining slots from `neutral`), and
-/// expands to three when three or more strip colors need to show.
+/// deck starts at `strips[0]` so the primary status stays visible. Always
+/// returns two layers (filling remaining slots from `neutral`) so highlighting
+/// or activating a folded group never changes its width.
 fn deck_layer_colors(
     strips: &[termwiz::color::SrgbaTuple],
     face_shows_primary: bool,
     neutral: [LinearRgba; 2],
-) -> Vec<LinearRgba> {
+) -> [LinearRgba; 2] {
     let shown = if strips.is_empty() {
         &[][..]
     } else if face_shows_primary {
@@ -399,15 +399,10 @@ fn deck_layer_colors(
     } else {
         strips
     };
-    let count = if shown.len() >= 3 { 3 } else { 2 };
-    (0..count)
-        .map(|i| {
-            shown
-                .get(i)
-                .map(|c| c.to_linear())
-                .unwrap_or_else(|| neutral[i.min(1)])
-        })
-        .collect()
+    [
+        shown.first().map(|c| c.to_linear()).unwrap_or(neutral[0]),
+        shown.get(1).map(|c| c.to_linear()).unwrap_or(neutral[1]),
+    ]
 }
 
 /// How far each layer of a folded tab group shows past the one in front, in
@@ -2179,40 +2174,49 @@ mod test {
         let neutral = [color("#2A2E3E").to_linear(), color("#1B1E29").to_linear()];
 
         // Idle: two neutral cards.
-        assert_eq!(deck_layer_colors(&[], true, neutral), neutral.to_vec());
-        assert_eq!(deck_layer_colors(&[], false, neutral), neutral.to_vec());
+        assert_eq!(deck_layer_colors(&[], true, neutral), neutral);
+        assert_eq!(deck_layer_colors(&[], false, neutral), neutral);
 
         // Single-status inactive (face shows primary): two neutral cards.
-        assert_eq!(deck_layer_colors(&[green], true, neutral), neutral.to_vec());
+        assert_eq!(deck_layer_colors(&[green], true, neutral), neutral);
 
         // Single-status active where face drops tint: primary moves to deck 1.
         assert_eq!(
             deck_layer_colors(&[green], false, neutral),
-            vec![green.to_linear(), neutral[1]]
+            [green.to_linear(), neutral[1]]
         );
 
         // Two-status inactive: secondary on deck 1, deeper neutral on deck 2.
         assert_eq!(
             deck_layer_colors(&[green, purple], true, neutral),
-            vec![purple.to_linear(), neutral[1]]
+            [purple.to_linear(), neutral[1]]
         );
 
         // Two-status active where face drops tint: primary then secondary.
         assert_eq!(
             deck_layer_colors(&[green, purple], false, neutral),
-            vec![green.to_linear(), purple.to_linear()]
+            [green.to_linear(), purple.to_linear()]
         );
 
-        // Four-status inactive: expands to three trailing cards for secondaries.
+        // Three-status inactive and active: always two trailing cards so
+        // highlighting a folder never changes its width.
+        assert_eq!(
+            deck_layer_colors(&[red, green, gold], true, neutral),
+            [green.to_linear(), gold.to_linear()]
+        );
+        assert_eq!(
+            deck_layer_colors(&[red, green, gold], false, neutral),
+            [red.to_linear(), green.to_linear()]
+        );
+
+        // Four-status inactive and active: stays capped at two trailing cards.
         assert_eq!(
             deck_layer_colors(&[red, green, gold, purple], true, neutral),
-            vec![green.to_linear(), gold.to_linear(), purple.to_linear()]
+            [green.to_linear(), gold.to_linear()]
         );
-
-        // Four-status active where face drops tint: capped at three cards starting with primary.
         assert_eq!(
             deck_layer_colors(&[red, green, gold, purple], false, neutral),
-            vec![red.to_linear(), green.to_linear(), gold.to_linear()]
+            [red.to_linear(), green.to_linear()]
         );
     }
 }
