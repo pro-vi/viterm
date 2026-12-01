@@ -4,11 +4,14 @@ use crate::termwindow::TermWindowNotif;
 use crate::TermWindow;
 use config::keyassignment::{ClipboardCopyDestination, KeyAssignment};
 use luahelper::*;
-use mlua::{UserData, UserDataMethods, UserDataRef};
+use mlua::{FromLuaMulti, IntoLuaMulti, Lua, UserData, UserDataMethods, UserDataRef};
 use mux::pane::PaneId;
 use mux::window::WindowId as MuxWindowId;
 use mux::Mux;
 use mux_lua::MuxPane;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::future::Future;
 use termwiz_funcs::lines_to_escapes;
 use wezterm_client::domain::ClientDomain;
 use wezterm_dynamic::{FromDynamic, ToDynamic};
@@ -46,8 +49,131 @@ impl GuiWin {
     }
 }
 
+/// A sync method's closure is called straight from the lua that called it.
+const SYNC_CALLER_LEVEL: usize = 1;
+/// An async method's closure runs in a coroutine of mlua's own, whose stack
+/// holds no frame of the caller (mlua 0.9.9), so its calls are labelled this.
+const ASYNC_CALLER: &str = "async";
+/// A label is printed raw in the stats table, so it is kept to one short line
+/// of characters that cannot end or split a key.
+const CALLER_MAX_CHARS: usize = 80;
+/// Each distinct label is its own stats row; past this many, the rest share
+/// one row labelled `other`.
+const CALLERS_MAX: usize = 64;
+
+thread_local! {
+    static CALLERS_SEEN: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+/// The file name and line of the lua that called a method, `level` frames up,
+/// or `-` when no lua frame is there.
+fn caller_label(lua: &Lua, level: usize) -> String {
+    let Some(debug) = lua.inspect_stack(level) else {
+        return "-".to_string();
+    };
+    let source = debug.source().source.unwrap_or_default().into_owned();
+    let file = source
+        .trim_start_matches('@')
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    clean_label(&format!("{}:{}", file, debug.curr_line()))
+}
+
+/// What `perform_action` was asked to do: the assignment's variant, and for
+/// `EmitEvent` the event's name. An async method has no caller line, so this
+/// names the config code behind the most common one instead.
+fn action_label(assignment: &KeyAssignment) -> String {
+    match assignment {
+        KeyAssignment::EmitEvent(name) => clean_label(&format!("EmitEvent:{}", name)),
+        other => {
+            let debug = format!("{:?}", other);
+            let variant = debug
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or("");
+            clean_label(variant)
+        }
+    }
+}
+
+/// One short line of characters that cannot end or split a stats key, or
+/// `other` once `CALLERS_MAX` distinct labels have been seen.
+fn clean_label(raw: &str) -> String {
+    let label: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-:/".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(CALLER_MAX_CHARS)
+        .collect();
+    CALLERS_SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if seen.contains(&label) || seen.len() < CALLERS_MAX {
+            seen.insert(label.clone());
+            label
+        } else {
+            "other".to_string()
+        }
+    })
+}
+
+/// Counts a lua call to a window method by the method and the line of lua
+/// that made it, so a notification the window acts on can be traced to the
+/// config code that sent it.
+fn count_call(method: &'static str, caller: String) {
+    metrics::counter!("gui.lua.window_call", "method" => method, "caller" => caller).increment(1);
+}
+
+/// Registers the window's lua methods through `M`, counting each call to a
+/// method (not the meta methods). Methods added by other code in
+/// `add_methods` are counted the same way.
+struct CountedMethods<'a, M>(&'a mut M);
+
+impl<'a, 'lua, M: UserDataMethods<'lua, GuiWin>> CountedMethods<'a, M> {
+    fn add_method<F, A, R>(&mut self, name: &'static str, method: F)
+    where
+        F: Fn(&'lua Lua, &GuiWin, A) -> mlua::Result<R> + Send + 'static,
+        A: FromLuaMulti<'lua>,
+        R: IntoLuaMulti<'lua>,
+    {
+        self.0.add_method(name, move |lua, this, args| {
+            count_call(name, caller_label(lua, SYNC_CALLER_LEVEL));
+            method(lua, this, args)
+        });
+    }
+
+    fn add_async_method<'s, F, A, MR, R>(&mut self, name: &'static str, method: F)
+    where
+        'lua: 's,
+        F: Fn(&'lua Lua, &'s GuiWin, A) -> MR + Send + 'static,
+        A: FromLuaMulti<'lua>,
+        MR: Future<Output = mlua::Result<R>> + 's,
+        R: IntoLuaMulti<'lua>,
+    {
+        self.0.add_async_method(name, move |lua, this, args| {
+            count_call(name, ASYNC_CALLER.to_string());
+            method(lua, this, args)
+        });
+    }
+
+    fn add_meta_method<F, A, R>(&mut self, name: mlua::MetaMethod, method: F)
+    where
+        F: Fn(&'lua Lua, &GuiWin, A) -> mlua::Result<R> + Send + 'static,
+        A: FromLuaMulti<'lua>,
+        R: IntoLuaMulti<'lua>,
+    {
+        self.0.add_meta_method(name, method);
+    }
+}
+
 impl UserData for GuiWin {
     fn add_methods<'lua, M: UserDataMethods<'lua, Self>>(methods: &mut M) {
+        let methods = &mut CountedMethods(methods);
         methods.add_meta_method(mlua::MetaMethod::ToString, |_, this, _: ()| {
             Ok(format!(
                 "GuiWin(mux_window_id:{}, pid:{})",
@@ -274,6 +400,8 @@ impl UserData for GuiWin {
         methods.add_async_method(
             "perform_action",
             |_, this, (assignment, pane): (KeyAssignment, UserDataRef<MuxPane>)| async move {
+                metrics::counter!("gui.lua.perform_action", "action" => action_label(&assignment))
+                    .increment(1);
                 let (tx, rx) = smol::channel::bounded(1);
                 this.window.notify(TermWindowNotif::PerformAssignment {
                     pane_id: pane.0,
@@ -790,5 +918,72 @@ mod test {
         assert!(idx("-1").is_err());
         assert!(idx("1.5").is_err());
         assert!(idx(r#""4""#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod window_call_tests {
+    use super::*;
+
+    fn lua_with_probes() -> Lua {
+        let lua = Lua::new();
+        let sync = lua
+            .create_function(|lua, ()| Ok(caller_label(lua, SYNC_CALLER_LEVEL)))
+            .unwrap();
+        lua.globals().set("whereami", sync).unwrap();
+        lua
+    }
+
+    fn run(lua: &Lua, chunk_name: &str, code: &str) -> String {
+        let chunk = lua.load(code).set_name(chunk_name);
+        futures::executor::block_on(chunk.call_async::<_, String>(())).unwrap()
+    }
+
+    #[test]
+    fn a_method_is_charged_to_the_lua_line_that_called_it() {
+        let lua = lua_with_probes();
+        assert_eq!(
+            run(&lua, "@/x/y/cfg.lua", "local a = 1\nreturn whereami()"),
+            "cfg.lua:2"
+        );
+    }
+
+    #[test]
+    fn perform_action_is_labelled_by_its_assignment() {
+        assert_eq!(
+            action_label(&KeyAssignment::EmitEvent("update folders".to_string())),
+            "EmitEvent:update_folders"
+        );
+        assert_eq!(action_label(&KeyAssignment::ActivateTab(3)), "ActivateTab");
+        assert_eq!(action_label(&KeyAssignment::Nop), "Nop");
+    }
+
+    #[test]
+    fn a_chunk_name_that_could_split_a_row_is_cleaned() {
+        let lua = lua_with_probes();
+        assert_eq!(
+            run(&lua, "@/x/we ird]\n,name.lua", "return whereami()"),
+            "we_ird___name.lua:1"
+        );
+    }
+
+    #[test]
+    fn callers_past_the_cap_share_one_label() {
+        let lua = lua_with_probes();
+        let labels: Vec<String> = (0..=CALLERS_MAX)
+            .map(|i| run(&lua, &format!("@c{}.lua", i), "return whereami()"))
+            .collect();
+        assert_eq!(
+            labels[CALLERS_MAX - 1],
+            format!("c{}.lua:1", CALLERS_MAX - 1)
+        );
+        assert_eq!(labels[CALLERS_MAX], "other");
+        assert_eq!(run(&lua, "@c0.lua", "return whereami()"), "c0.lua:1");
+    }
+
+    #[test]
+    fn a_call_from_rust_has_no_lua_caller() {
+        let lua = Lua::new();
+        assert_eq!(caller_label(&lua, SYNC_CALLER_LEVEL), "-");
     }
 }
