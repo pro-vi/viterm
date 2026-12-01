@@ -68,6 +68,7 @@ struct TabLook {
     padding_x: f32,
     padding_y: f32,
     corner_x: f32,
+    corner_y: f32,
     /// The border box height of an unmarked tab.
     height: f32,
     marker_width: f32,
@@ -88,6 +89,7 @@ impl TabLook {
             padding_x: style.tab_padding_x.evaluate_as_pixels(width),
             padding_y,
             corner_x: style.tab_corner_size.evaluate_as_pixels(width),
+            corner_y: style.tab_corner_size.evaluate_as_pixels(height),
             height: height.pixel_cell + 2. * (padding_y + TAB_BORDER),
             marker_width: style.active_tab_marker_width.evaluate_as_pixels(height),
             tab_gap_px: style.tab_gap.evaluate_as_pixels(width),
@@ -287,6 +289,156 @@ impl TabLook {
         marked
     }
 
+    /// Horizontal padding for an outline shell of `thickness` pixels around a
+    /// box of `outer_height` pixels. Slanted edges need enough horizontal
+    /// clearance that the inset inner parallelogram clears both angled sides.
+    fn outline_pad_x(&self, outer_height: f32, thickness: f32) -> f32 {
+        match self.style.tab_shape {
+            TabShape::Slant if outer_height > 0. => {
+                ((thickness * outer_height.hypot(self.corner_x) + self.corner_x * thickness)
+                    / outer_height)
+                    .ceil()
+                    .max(thickness)
+            }
+            _ => thickness,
+        }
+    }
+
+    /// Outer shell padding and inner content padding for a `TAB_BORDER`-thick
+    /// outline around a box of height `outer_height` whose unoutlined padding
+    /// is `(padding_x, padding_y)` and border is `TAB_BORDER`.
+    fn outline_split(
+        &self,
+        outer_height: f32,
+        padding_x: f32,
+        padding_y: f32,
+    ) -> (PixelDimension, PixelDimension) {
+        let pad_x = self.outline_pad_x(outer_height, TAB_BORDER);
+        let extra_x = (pad_x - TAB_BORDER).max(0.);
+        let outer = PixelDimension {
+            left: pad_x,
+            right: pad_x,
+            top: TAB_BORDER,
+            bottom: TAB_BORDER,
+        };
+        let inner = PixelDimension {
+            left: (padding_x - extra_x).max(0.),
+            right: (padding_x - extra_x).max(0.),
+            top: padding_y,
+            bottom: padding_y,
+        };
+        (outer, inner)
+    }
+
+    /// The corners of an inner card inset by `inset` pixels from a box of
+    /// height `outer_height`, keeping rounded and pill arcs concentric and
+    /// slanted edges parallel to the outer shell.
+    fn inset_corners(&self, active: bool, outer_height: f32, inset: f32) -> Option<Corners> {
+        let inner_height = (outer_height - 2. * inset).max(0.);
+        match self.style.tab_shape {
+            TabShape::Square => None,
+            TabShape::Pill => self.corners(active, inner_height),
+            TabShape::Rounded => {
+                let width = Dimension::Pixels((self.corner_x - inset).max(0.));
+                let height = Dimension::Pixels((self.corner_y - inset).max(0.));
+                let round = |poly| SizedPoly {
+                    width,
+                    height,
+                    poly,
+                };
+                let near = SizedPoly::none();
+                Some(if self.is_bottom {
+                    Corners {
+                        top_left: near,
+                        top_right: near,
+                        bottom_left: round(BOTTOM_LEFT_ROUNDED_CORNER),
+                        bottom_right: round(BOTTOM_RIGHT_ROUNDED_CORNER),
+                    }
+                } else {
+                    Corners {
+                        top_left: round(TOP_LEFT_ROUNDED_CORNER),
+                        top_right: round(TOP_RIGHT_ROUNDED_CORNER),
+                        bottom_left: near,
+                        bottom_right: near,
+                    }
+                })
+            }
+            TabShape::Slant => {
+                let run = if outer_height > 0. {
+                    (self.corner_x * (inner_height / outer_height)).round()
+                } else {
+                    0.
+                };
+                let run = Dimension::Pixels(run.max(0.));
+                let cut = |poly| SizedPoly {
+                    width: run,
+                    height: Dimension::Pixels(inner_height),
+                    poly,
+                };
+                let uncut = SizedPoly {
+                    width: run,
+                    height: Dimension::Pixels(0.),
+                    poly: &[],
+                };
+                Some(Corners {
+                    top_left: cut(TOP_LEFT_SLANT_CORNER),
+                    top_right: uncut,
+                    bottom_left: uncut,
+                    bottom_right: cut(BOTTOM_RIGHT_SLANT_CORNER),
+                })
+            }
+        }
+    }
+
+    /// Wraps a tab in a `TAB_BORDER`-wide outline shell of `color` matching the
+    /// tab's own shape while keeping its outer border-box size unchanged.
+    ///
+    /// `box_model` paints `border_corners` fill polygons with `colors.border`,
+    /// so differentiating `colors.border` from `colors.bg` on a rounded, pill,
+    /// or slanted element fills its entire corner quads solid. Nesting an
+    /// inset card (whose border matches its fill) inside an outline-colored
+    /// shell keeps the outline uniform across every `TabShape`.
+    fn outline(&self, mut tab: Element, font: &Rc<LoadedFont>, color: LinearRgba) -> Element {
+        let item_type = tab.item_type.take();
+        let (outer, inner) = self.outline_split(self.height, self.padding_x, self.padding_y);
+        if let InheritableColor::Color(bg) = tab.colors.bg {
+            tab.colors.border = BorderColor::new(bg);
+        }
+        let outer_hover = tab.hover_colors.as_ref().and_then(|hc| match hc.bg {
+            InheritableColor::Color(hbg) => Some(ElementColors {
+                border: BorderColor::new(hbg),
+                bg: hbg.into(),
+                text: InheritableColor::Inherited,
+            }),
+            _ => None,
+        });
+        if let Some(Dimension::Pixels(max_w)) = tab.max_width {
+            tab.max_width = Some(Dimension::Pixels(
+                (max_w - outer.left - outer.right).max(0.),
+            ));
+        }
+        let tab = tab
+            .margin(BoxDimension::new(Dimension::Pixels(0.)))
+            .border(BoxDimension::new(Dimension::Pixels(0.)))
+            .padding(pixel_box(inner))
+            .border_corners(self.inset_corners(false, self.height, TAB_BORDER))
+            .vertical_align(VerticalAlign::Top);
+        let mut outlined = Element::new(font, ElementContent::Children(vec![tab]))
+            .vertical_align(self.vertical_align())
+            .margin(self.margin())
+            .padding(pixel_box(outer))
+            .border(BoxDimension::new(Dimension::Pixels(0.)))
+            .border_corners(self.corners(false, self.height))
+            .colors(ElementColors {
+                border: BorderColor::new(color),
+                bg: color.into(),
+                text: InheritableColor::Inherited,
+            })
+            .hover_colors(outer_hover);
+        outlined.item_type = item_type;
+        outlined
+    }
+
     /// A folded tab group: its item with layers showing past its trailing
     /// edge, the nearest first, each separated from the card in front by a
     /// narrow bar-colored seam so adjacent cards read distinctly in every tab
@@ -381,27 +533,20 @@ fn stack_layer_colors(_colors: &TabBarColors, bar_bg: LinearRgba) -> [LinearRgba
     neutral_group_palette(bar_bg).0
 }
 
-/// Border for an inactive tab or folded group. When an untinted folded group
-/// shares its fill with the bar background (looks such as pills, strip, or
-/// statusline, including text-tint mode), draws a subtle cool-slate outline
-/// around the item so it reads as a container without adding a dark fill box.
-fn inactive_item_border(
-    is_group: bool,
+/// Outline color for an inactive folded tab group whose front card shares its
+/// fill with the bar background (looks such as pills, strip, or statusline,
+/// including text-tint mode), so it reads as a container without adding a dark
+/// fill box.
+fn inactive_group_outline(
     has_title_bg: bool,
     bg: LinearRgba,
-    edge: LinearRgba,
     bar_bg: LinearRgba,
     colors: &TabBarColors,
-) -> BorderColor {
-    if is_group && !has_title_bg && (bg == bar_bg || bg == colors.background().to_linear()) {
-        BorderColor::new(neutral_group_palette(bar_bg).1)
+) -> Option<LinearRgba> {
+    if !has_title_bg && (bg == bar_bg || bg == colors.background().to_linear()) {
+        Some(neutral_group_palette(bar_bg).1)
     } else {
-        BorderColor {
-            left: bg,
-            right: edge,
-            top: bg,
-            bottom: bg,
-        }
+        None
     }
 }
 
@@ -426,6 +571,29 @@ impl TabLook {
                 })
             }
             _ => self.corners(true, height),
+        }
+    }
+
+    /// Inset corners for the inner fill of the tab group popup box, matching
+    /// `popup_corners` while keeping arcs concentric and slants parallel.
+    fn popup_corners_inset(&self, outer_height: f32, inset: f32) -> Option<Corners> {
+        match self.style.tab_shape {
+            TabShape::Rounded => {
+                let width = Dimension::Pixels((self.corner_x - inset).max(0.));
+                let height = Dimension::Pixels((self.corner_y - inset).max(0.));
+                let round = |poly| SizedPoly {
+                    width,
+                    height,
+                    poly,
+                };
+                Some(Corners {
+                    top_left: round(TOP_LEFT_ROUNDED_CORNER),
+                    top_right: round(TOP_RIGHT_ROUNDED_CORNER),
+                    bottom_left: round(BOTTOM_LEFT_ROUNDED_CORNER),
+                    bottom_right: round(BOTTOM_RIGHT_ROUNDED_CORNER),
+                })
+            }
+            _ => self.inset_corners(true, outer_height, inset),
         }
     }
 }
@@ -651,16 +819,13 @@ impl crate::TermWindow {
                             .unwrap_or_else(|| inactive_tab.bg_color.into())
                             .to_linear();
                         let edge = colors.inactive_tab_edge().to_linear();
-                        let is_group = matches!(item.item, TabBarItem::TabGroup { .. });
                         ElementColors {
-                            border: inactive_item_border(
-                                is_group,
-                                bg_color.is_some(),
-                                bg,
-                                edge,
-                                bar_bg,
-                                &colors,
-                            ),
+                            border: BorderColor {
+                                left: bg,
+                                right: edge,
+                                top: bg,
+                                bottom: bg,
+                            },
                             bg: bg.into(),
                             text: fg_color
                                 .unwrap_or_else(|| inactive_tab.fg_color.into())
@@ -763,12 +928,24 @@ impl crate::TermWindow {
                             ElementContent::Children(kids)
                         }
                     };
-                    // Mark the front card before adding trailing stack layers
-                    // so `TabLook::surround` (Ring / TopLine) wraps only the
-                    // front card instead of overwriting the stack's right
-                    // padding.
+                    // Mark or outline the front card before adding trailing
+                    // stack layers so the shell wraps only the front card
+                    // instead of overwriting the stack's right padding.
                     if active {
                         elem = look.mark(elem, &font, marker_color);
+                    } else if is_group {
+                        let has_painted_bg = style.title_background_paints
+                            == TitleBackgroundPaint::Fill
+                            && item.title.get_cell(0).map_or(false, |c| {
+                                c.attrs().background() != ColorAttribute::Default
+                            });
+                        if let InheritableColor::Color(bg) = elem.colors.bg {
+                            if let Some(outline) =
+                                inactive_group_outline(has_painted_bg, bg, bar_bg, &colors)
+                            {
+                                elem = look.outline(elem, &font, outline);
+                            }
+                        }
                     }
                     if is_group {
                         elem = look.stack(elem, &font, active, &stack_layers, bar_bg);
@@ -897,20 +1074,37 @@ impl crate::TermWindow {
                 }
                 let edge = colors.inactive_tab_hover().bg_color.to_linear();
                 let cell_height = metrics.cell_size.height as f32;
-                let popup_box = Element::new(&font, ElementContent::Children(entries))
+                let popup_pad_x = Dimension::Cells(0.4).evaluate_as_pixels(width_context);
+                let popup_pad_y = Dimension::Cells(0.2).evaluate_as_pixels(height_context);
+                let entry_margin_y = match look.style.tab_vertical_align {
+                    TabVerticalAlign::TerminalEdge => {
+                        Dimension::Cells(0.2).evaluate_as_pixels(height_context)
+                    }
+                    TabVerticalAlign::Middle => 0.,
+                };
+                let popup_height =
+                    look.height + entry_margin_y + 2. * popup_pad_y + 2. * TAB_BORDER;
+                let (outer_pad, inner_pad) =
+                    look.outline_split(popup_height, popup_pad_x, popup_pad_y);
+                let inner_popup = Element::new(&font, ElementContent::Children(entries))
+                    .vertical_align(VerticalAlign::Top)
+                    .padding(pixel_box(inner_pad))
+                    .border(BoxDimension::new(Dimension::Pixels(0.)))
+                    .border_corners(look.popup_corners_inset(popup_height, TAB_BORDER))
+                    .colors(ElementColors {
+                        border: BorderColor::new(bar_bg),
+                        bg: bar_colors.bg.clone(),
+                        text: bar_colors.text.clone(),
+                    });
+                let popup_box = Element::new(&font, ElementContent::Children(vec![inner_popup]))
                     .item_type(UIItemType::TabGroupPopup(None))
                     .vertical_align(VerticalAlign::Middle)
-                    .padding(BoxDimension {
-                        left: Dimension::Cells(0.4),
-                        right: Dimension::Cells(0.4),
-                        top: Dimension::Cells(0.2),
-                        bottom: Dimension::Cells(0.2),
-                    })
-                    .border(BoxDimension::new(Dimension::Pixels(1.)))
-                    .border_corners(look.popup_corners(look.height + 0.4 * cell_height + 2.))
+                    .padding(pixel_box(outer_pad))
+                    .border(BoxDimension::new(Dimension::Pixels(0.)))
+                    .border_corners(look.popup_corners(popup_height))
                     .colors(ElementColors {
                         border: BorderColor::new(edge),
-                        bg: bar_colors.bg.clone(),
+                        bg: edge.into(),
                         text: bar_colors.text.clone(),
                     });
                 let window_width = self.dimensions.pixel_width as f32;
@@ -1354,35 +1548,142 @@ mod test {
         assert_ne!(l1, dark_bar);
         assert_ne!(l1, l2);
 
-        // Bar-colored untinted group gets the cool-slate outline; tinted or single tabs do not.
-        let edge = colors.inactive_tab_edge().to_linear();
+        // Bar-colored untinted group gets the cool-slate outline; tinted or filled tabs do not.
         assert_eq!(
-            inactive_item_border(true, false, dark_bar, edge, dark_bar, &colors),
-            BorderColor::new(outline)
+            inactive_group_outline(false, dark_bar, dark_bar, &colors),
+            Some(outline)
+        );
+        assert_eq!(
+            inactive_group_outline(false, colors.background().to_linear(), dark_bar, &colors),
+            Some(outline)
         );
         let tinted_bg = config::RgbaColor::from((0x15, 0x30, 0x1F)).to_linear();
         assert_eq!(
-            inactive_item_border(true, true, tinted_bg, edge, dark_bar, &colors),
-            BorderColor {
-                left: tinted_bg,
-                right: edge,
-                top: tinted_bg,
-                bottom: tinted_bg,
-            }
+            inactive_group_outline(true, tinted_bg, dark_bar, &colors),
+            None
         );
         assert_eq!(
-            inactive_item_border(false, false, dark_bar, edge, dark_bar, &colors),
-            BorderColor {
-                left: dark_bar,
-                right: edge,
-                top: dark_bar,
-                bottom: dark_bar,
-            }
+            inactive_group_outline(true, dark_bar, dark_bar, &colors),
+            None
+        );
+        assert_eq!(
+            inactive_group_outline(false, tinted_bg, dark_bar, &colors),
+            None
         );
 
         // Light bar gets its own cool-slate palette distinct from dark bar's.
         let light_bar = config::RgbaColor::from((0xF2, 0xF2, 0xF5)).to_linear();
         let ([ll1, _], _) = neutral_group_palette(light_bar);
         assert_ne!(ll1, l1);
+    }
+
+    #[test]
+    fn outline_shell_keeps_size_and_concentric_inset_corners_for_every_shape() {
+        // Pill: concentric inner radius (H/2 - 1), exact outer size preserved.
+        let pill = look(
+            FancyTabBarStyle {
+                tab_shape: TabShape::Pill,
+                tab_padding_x: Dimension::Cells(0.8),
+                tab_padding_y: Dimension::Cells(0.15),
+                ..Default::default()
+            },
+            true,
+        );
+        let (outer, inner) = pill.outline_split(pill.height, pill.padding_x, pill.padding_y);
+        assert_eq!(outer, sides(TAB_BORDER, TAB_BORDER, TAB_BORDER, TAB_BORDER));
+        assert_eq!(
+            sides(
+                outer.left + inner.left,
+                outer.right + inner.right,
+                outer.top + inner.top,
+                outer.bottom + inner.bottom,
+            ),
+            sides(
+                pill.padding_x + TAB_BORDER,
+                pill.padding_x + TAB_BORDER,
+                pill.padding_y + TAB_BORDER,
+                pill.padding_y + TAB_BORDER,
+            )
+        );
+        let outer_c = pill.corners(false, 38.).unwrap();
+        let inner_c = pill.inset_corners(false, 38., TAB_BORDER).unwrap();
+        assert_eq!(outer_c.top_left.width, Dimension::Pixels(19.));
+        assert_eq!(inner_c.top_left.width, Dimension::Pixels(18.));
+        assert_eq!(inner_c.bottom_right.height, Dimension::Pixels(18.));
+        assert_eq!(
+            pill.popup_corners_inset(48., TAB_BORDER)
+                .unwrap()
+                .top_left
+                .width,
+            Dimension::Pixels(23.)
+        );
+
+        // Square with 0px horizontal padding (statusline) keeps exact width.
+        let square = look(
+            FancyTabBarStyle {
+                tab_shape: TabShape::Square,
+                tab_padding_x: Dimension::Pixels(0.),
+                tab_padding_y: Dimension::Cells(0.2),
+                ..Default::default()
+            },
+            true,
+        );
+        let (sq_outer, sq_inner) =
+            square.outline_split(square.height, square.padding_x, square.padding_y);
+        assert_eq!(
+            sq_outer,
+            sides(TAB_BORDER, TAB_BORDER, TAB_BORDER, TAB_BORDER)
+        );
+        assert_eq!(sq_inner.left, 0.);
+        assert_eq!(sq_outer.left + sq_inner.left, TAB_BORDER);
+        assert_eq!(square.inset_corners(false, square.height, TAB_BORDER), None);
+
+        // Rounded: inner corner radii shrink by TAB_BORDER on both axes.
+        let rounded = look(FancyTabBarStyle::default(), true);
+        let r_inner = rounded
+            .inset_corners(false, rounded.height, TAB_BORDER)
+            .unwrap();
+        assert_eq!(
+            r_inner.bottom_left.width,
+            Dimension::Pixels(rounded.corner_x - TAB_BORDER)
+        );
+        assert_eq!(
+            r_inner.bottom_left.height,
+            Dimension::Pixels(rounded.corner_y - TAB_BORDER)
+        );
+        assert_eq!(r_inner.top_left, SizedPoly::none());
+        let r_popup = rounded.popup_corners_inset(48., TAB_BORDER).unwrap();
+        assert_eq!(
+            r_popup.top_left.width,
+            Dimension::Pixels(rounded.corner_x - TAB_BORDER)
+        );
+        assert_eq!(
+            r_popup.bottom_right.height,
+            Dimension::Pixels(rounded.corner_y - TAB_BORDER)
+        );
+
+        // Slant: outer horizontal pad clears both angled ends without growing the tab.
+        let slant = look(
+            FancyTabBarStyle {
+                tab_shape: TabShape::Slant,
+                tab_corner_size: Dimension::Cells(0.6),
+                tab_padding_x: Dimension::Cells(0.9),
+                tab_padding_y: Dimension::Cells(0.2),
+                ..Default::default()
+            },
+            true,
+        );
+        let h = slant.height;
+        let (sl_outer, sl_inner) = slant.outline_split(h, slant.padding_x, slant.padding_y);
+        assert_eq!(sl_outer.left + sl_inner.left, slant.padding_x + TAB_BORDER);
+        let sl_c = slant.inset_corners(false, h, TAB_BORDER).unwrap();
+        let inner_run = sl_c.top_left.width.evaluate_as_pixels(WIDTH);
+        assert_eq!(sl_c.top_left.height, Dimension::Pixels(h - 2. * TAB_BORDER));
+        // Outer left diagonal at y = TAB_BORDER and y = h - TAB_BORDER stays strictly
+        // to the left of the inner parallelogram's left edge.
+        let outer_at_top = slant.corner_x * (1. - TAB_BORDER / h);
+        let outer_at_bottom = slant.corner_x * (TAB_BORDER / h);
+        assert!(sl_outer.left + inner_run > outer_at_top);
+        assert!(sl_outer.left > outer_at_bottom);
     }
 }
