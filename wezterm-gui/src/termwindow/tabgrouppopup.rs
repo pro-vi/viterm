@@ -140,9 +140,9 @@ pub fn press_on_popup(item: Option<&UIItemType>) -> PressOnPopup {
 }
 
 /// Where the popup's top left corner goes, in window pixels: centred on the
-/// item it opened from, kept `margin` pixels inside the window, and `gap`
-/// pixels past the item on the side away from the window edge the tab bar
-/// sits on.
+/// item it opened from, snapped to whole pixels, kept `margin` pixels inside
+/// the window, and `gap` pixels past the item on the side away from the window
+/// edge the tab bar sits on.
 pub fn popup_origin(
     item: euclid::default::Rect<f32>,
     popup: euclid::default::Size2D<f32>,
@@ -152,18 +152,19 @@ pub fn popup_origin(
     margin: f32,
 ) -> euclid::default::Point2D<f32> {
     let centre = item.origin.x + item.size.width / 2.;
-    let max_x = (window_width - popup.width - margin).max(margin);
-    let x = (centre - popup.width / 2.).clamp(margin, max_x);
+    let min_x = margin.ceil();
+    let max_x = (window_width - popup.width - margin).floor().max(min_x);
+    let x = (centre - popup.width / 2.).floor().clamp(min_x, max_x);
     let y = if bar_at_bottom {
         item.origin.y - gap - popup.height
     } else {
         item.origin.y + item.size.height + gap
     };
-    euclid::point2(x, y.max(0.))
+    euclid::point2(x, y.max(0.).floor())
 }
 
 /// Where the point under (or over) the popup goes: at the item's centre,
-/// but never past the popup's own corners.
+/// snapped to whole pixels, and never past the popup's own corners.
 pub fn point_x(
     item: euclid::default::Rect<f32>,
     popup_x: f32,
@@ -172,9 +173,11 @@ pub fn point_x(
     inset: f32,
 ) -> f32 {
     let centre = item.origin.x + item.size.width / 2.;
-    let min = popup_x + inset;
-    let max = (popup_x + popup_width - inset - point_width).max(min);
-    (centre - point_width / 2.).clamp(min, max)
+    let min = (popup_x + inset).ceil();
+    let max = (popup_x + popup_width - inset - point_width)
+        .floor()
+        .max(min);
+    (centre - point_width / 2.).floor().clamp(min, max)
 }
 
 #[cfg(test)]
@@ -300,6 +303,45 @@ mod test {
             1414.
         );
         assert_eq!(point_x(rect(0., 900., 40., 30.), 4., 300., 12., 10.), 14.);
+    }
+
+    #[test]
+    fn popup_origin_and_point_x_snap_to_whole_pixels() {
+        // Odd item width against even popup width produces a .5 centre before snapping.
+        let odd_item = popup_origin(
+            rect(600., 900., 101., 30.),
+            euclid::size2(300., 40.),
+            1440.,
+            true,
+            8.,
+            4.,
+        );
+        assert_eq!(odd_item, euclid::point2(500., 852.));
+
+        // Even item width against odd popup width also produces a .5 centre before snapping.
+        let odd_popup = popup_origin(
+            rect(600., 900., 100., 30.),
+            euclid::size2(301., 40.),
+            1440.,
+            true,
+            8.,
+            4.,
+        );
+        assert_eq!(odd_popup, euclid::point2(499., 852.));
+
+        // Unclamped odd item width for point_x floors instead of leaving .5.
+        assert_eq!(
+            point_x(rect(600., 900., 101., 30.), 500., 300., 12., 10.),
+            644.
+        );
+
+        // Fractional inset (such as cell_height / 2. on an odd cell height) clamps
+        // inward to whole pixels on both edges.
+        assert_eq!(point_x(rect(0., 900., 20., 30.), 4., 300., 12., 13.5), 18.);
+        assert_eq!(
+            point_x(rect(1400., 900., 40., 30.), 1136., 300., 12., 13.5),
+            1410.
+        );
     }
 
     #[test]
