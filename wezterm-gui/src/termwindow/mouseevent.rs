@@ -43,7 +43,10 @@ impl super::TermWindow {
             | UIItemType::AboveScrollThumb
             | UIItemType::BelowScrollThumb
             | UIItemType::ScrollThumb
-            | UIItemType::Split(_) => {}
+            | UIItemType::Split(_)
+            | UIItemType::PickerScrim
+            | UIItemType::PickerModal
+            | UIItemType::PickerRow(_) => {}
         }
     }
 
@@ -54,7 +57,10 @@ impl super::TermWindow {
             | UIItemType::AboveScrollThumb
             | UIItemType::BelowScrollThumb
             | UIItemType::ScrollThumb
-            | UIItemType::Split(_) => {}
+            | UIItemType::Split(_)
+            | UIItemType::PickerScrim
+            | UIItemType::PickerModal
+            | UIItemType::PickerRow(_) => {}
         }
     }
 
@@ -125,6 +131,10 @@ impl super::TermWindow {
             WMEK::Release(ref press) => {
                 self.current_mouse_capture = None;
                 self.current_mouse_buttons.retain(|p| p != press);
+                if self.picker_dismiss_press.as_ref() == Some(press) {
+                    self.picker_dismiss_press = None;
+                    return;
+                }
                 if press == &MousePress::Left && self.window_drag_position.take().is_some() {
                     // Completed a window drag
                     return;
@@ -216,6 +226,19 @@ impl super::TermWindow {
             None
         };
 
+        if let WMEK::Press(_) = &event.kind {
+            if self.has_picker_modal() {
+                if let Some(item) = &ui_item {
+                    if matches!(
+                        item.item_type,
+                        UIItemType::TabBar(_) | UIItemType::CloseTab(_)
+                    ) {
+                        self.close_picker();
+                    }
+                }
+            }
+        }
+
         if let Some(item) = ui_item.clone() {
             if capture_mouse {
                 self.current_mouse_capture = Some(MouseCapture::UI);
@@ -239,7 +262,16 @@ impl super::TermWindow {
             );
         }
 
-        if prior_ui_item != ui_item {
+        let picker_or_none = |item: &Option<UIItem>| {
+            item.as_ref().map_or(true, |item| {
+                matches!(
+                    item.item_type,
+                    UIItemType::PickerScrim | UIItemType::PickerModal | UIItemType::PickerRow(_)
+                )
+            })
+        };
+        if prior_ui_item != ui_item && !(picker_or_none(&prior_ui_item) && picker_or_none(&ui_item))
+        {
             self.update_title_post_status();
         }
     }
@@ -381,6 +413,46 @@ impl super::TermWindow {
             }
             UIItemType::CloseTab(idx) => {
                 self.mouse_event_close_tab(idx, event, context);
+            }
+            UIItemType::PickerScrim => {
+                if let WMEK::Press(press) = &event.kind {
+                    self.close_picker();
+                    self.picker_dismiss_press = Some(*press);
+                    self.last_mouse_click = None;
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::PickerModal => {
+                if let WMEK::VertWheel(n) = event.kind {
+                    if let Some(modal) = self.get_modal() {
+                        if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>() {
+                            picker.scroll_by(if n < 0 { 1 } else { -1 }, self);
+                        }
+                    }
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::PickerRow(display_idx) => {
+                match event.kind {
+                    WMEK::Press(MousePress::Left) => {
+                        if let Some(modal) = self.get_modal() {
+                            if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>()
+                            {
+                                picker.activate_display_row(display_idx, self);
+                            }
+                        }
+                    }
+                    WMEK::VertWheel(n) => {
+                        if let Some(modal) = self.get_modal() {
+                            if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>()
+                            {
+                                picker.scroll_by(if n < 0 { 1 } else { -1 }, self);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                context.set_cursor(Some(CursorIcon::Default));
             }
         }
     }

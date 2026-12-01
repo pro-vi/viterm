@@ -632,7 +632,8 @@ impl crate::TermWindow {
             _ => (CursorShape::default(), CursorVisibility::Hidden),
         };
 
-        let focused_and_active = self.focused.is_some() && params.is_active_pane;
+        let window_focused = self.focused.is_some() && !self.pane_unfocused_by_modal();
+        let focused_and_active = window_focused && params.is_active_pane;
 
         let (fg_color, bg_color, cursor_bg) = match (
             params.selected,
@@ -688,7 +689,7 @@ impl crate::TermWindow {
             && params.is_active_pane
             && cursor_shape.is_blinking()
             && params.config.cursor_blink_rate != 0
-            && self.focused.is_some();
+            && window_focused;
 
         let mut fg_color_alt = fg_color;
         let bg_color_alt = bg_color;

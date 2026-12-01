@@ -620,6 +620,16 @@ impl FontConfigInner {
         let text_style =
             text_style.unwrap_or(config.window_frame.font.as_ref().unwrap_or(&sys_font));
 
+        self.load_font_with_size_impl(myself, &config, text_style, font_size)
+    }
+
+    fn load_font_with_size_impl(
+        &self,
+        myself: &Rc<Self>,
+        config: &ConfigHandle,
+        text_style: &TextStyle,
+        font_size: f64,
+    ) -> anyhow::Result<Rc<LoadedFont>> {
         let dpi = *self.dpi.borrow() as u32;
         let pixel_size = (font_size * dpi as f64 / 72.0) as u16;
 
@@ -1083,6 +1093,18 @@ impl FontConfiguration {
     /// matches according to the fontconfig pattern.
     pub fn resolve_font(&self, style: &TextStyle) -> anyhow::Result<Rc<LoadedFont>> {
         self.inner.resolve_font(&self.inner, style)
+    }
+
+    /// Resolve a font for `style` at an explicit point size without altering
+    /// the cached terminal font size.
+    pub fn load_font_with_size(
+        &self,
+        style: &TextStyle,
+        font_size: f64,
+    ) -> anyhow::Result<Rc<LoadedFont>> {
+        let config = self.inner.config.borrow();
+        self.inner
+            .load_font_with_size_impl(&self.inner, &config, style, font_size)
     }
 
     pub fn change_scaling(&self, font_scale: f64, dpi: usize) -> (f64, usize) {
