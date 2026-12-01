@@ -315,6 +315,21 @@ impl UserData for GuiWin {
                 })));
             Ok(())
         });
+        methods.add_method("show_card_grid", |_, this, opts: mlua::Value| {
+            let opts: crate::termwindow::card_grid::CardGridOptions = from_lua_value_dynamic(opts)?;
+            this.window
+                .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+                    term_window.show_card_grid(opts);
+                })));
+            Ok(())
+        });
+        methods.add_method("close_card_grid", |_, this, _: ()| {
+            this.window
+                .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+                    term_window.close_card_grid();
+                })));
+            Ok(())
+        });
         methods.add_method(
             "copy_to_clipboard",
             |_, this, (text, clipboard): (String, Option<ClipboardCopyDestination>)| {

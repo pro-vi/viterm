@@ -51,7 +51,7 @@ const SLANT_BOTTOM_RIGHT: &[Poly] = &[Poly {
     style: PolyStyle::Fill,
 }];
 
-const SOLID_RECT_POLY: &[Poly] = &[Poly {
+pub(super) const SOLID_RECT_POLY: &[Poly] = &[Poly {
     path: &[
         PolyCommand::MoveTo(BlockCoord::Zero, BlockCoord::Zero),
         PolyCommand::LineTo(BlockCoord::One, BlockCoord::Zero),
@@ -101,7 +101,7 @@ const SLANT_PIP_POLY: &[Poly] = &[Poly {
     style: PolyStyle::Fill,
 }];
 
-const SEARCH_ICON_POLY: &[Poly] = &[
+pub(super) const SEARCH_ICON_POLY: &[Poly] = &[
     Poly {
         path: &[PolyCommand::Circle {
             center: (BlockCoord::Frac(7, 16), BlockCoord::Frac(7, 16)),
@@ -847,7 +847,7 @@ pub fn match_key_binding<'a>(
     })
 }
 
-fn truncate_with_ellipsis(text: &str, max_cols: usize) -> String {
+pub(super) fn truncate_with_ellipsis(text: &str, max_cols: usize) -> String {
     if max_cols == 0 {
         return String::new();
     }
@@ -863,7 +863,7 @@ fn truncate_with_ellipsis(text: &str, max_cols: usize) -> String {
     out
 }
 
-fn delete_last_word(s: &mut String) {
+pub(super) fn delete_last_word(s: &mut String) {
     while s.ends_with(char::is_whitespace) {
         s.pop();
     }
@@ -876,11 +876,11 @@ fn delete_last_word(s: &mut String) {
     }
 }
 
-fn rgba_or(opt: Option<RgbaColor>, fallback: LinearRgba) -> LinearRgba {
+pub(super) fn rgba_or(opt: Option<RgbaColor>, fallback: LinearRgba) -> LinearRgba {
     opt.map(|c| c.to_linear()).unwrap_or(fallback)
 }
 
-fn corners_for_shape(
+pub(super) fn corners_for_shape(
     shape: PickerShape,
     radius: f32,
     height: f32,
@@ -1155,7 +1155,7 @@ impl PickerModal {
         .detach();
     }
 
-    fn compute_rect_element(
+    pub(super) fn compute_rect_element(
         term_window: &TermWindow,
         font: &Rc<LoadedFont>,
         metrics: &RenderMetrics,
@@ -1222,7 +1222,7 @@ impl PickerModal {
         term_window.compute_element(&ctx, &el)
     }
 
-    fn compute_text_element(
+    pub(super) fn compute_text_element(
         term_window: &TermWindow,
         font: &Rc<LoadedFont>,
         metrics: &RenderMetrics,
@@ -1336,7 +1336,7 @@ impl PickerModal {
         Ok(cur_x)
     }
 
-    fn compute_poly_element(
+    pub(super) fn compute_poly_element(
         term_window: &TermWindow,
         font: &Rc<LoadedFont>,
         metrics: &RenderMetrics,
@@ -1386,7 +1386,7 @@ impl PickerModal {
     }
 
     /// Push a filled panel (with optional crisp border for Rounded / Slant / Square shapes).
-    fn push_panel(
+    pub(super) fn push_panel(
         out: &mut Vec<ComputedElement>,
         term_window: &TermWindow,
         font: &Rc<LoadedFont>,
