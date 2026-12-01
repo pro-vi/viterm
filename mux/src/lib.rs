@@ -660,6 +660,25 @@ impl Mux {
         }
     }
 
+    /// Move `window_id` to `workspace`, recomputing cached workspace pane
+    /// counts after releasing the windows lock and before notifying subscribers
+    /// so `is_workspace_empty` reflects the move immediately.
+    /// Returns `false` if `window_id` does not exist.
+    pub fn set_window_workspace(&self, window_id: WindowId, workspace: &str) -> bool {
+        let changed = {
+            let mut windows = self.windows.write();
+            match windows.get_mut(&window_id) {
+                Some(window) => window.set_workspace_without_notify(workspace),
+                None => return false,
+            }
+        };
+        if changed {
+            self.recompute_pane_count();
+            self.notify(MuxNotification::WindowWorkspaceChanged(window_id));
+        }
+        true
+    }
+
     pub fn rename_workspace(&self, old_workspace: &str, new_workspace: &str) {
         if old_workspace == new_workspace {
             return;
@@ -669,12 +688,18 @@ impl Mux {
             new_workspace: new_workspace.to_string(),
         });
 
+        let mut moved = Vec::new();
         for window in self.windows.write().values_mut() {
-            if window.get_workspace() == old_workspace {
-                window.set_workspace(new_workspace);
+            if window.get_workspace() == old_workspace
+                && window.set_workspace_without_notify(new_workspace)
+            {
+                moved.push(window.window_id());
             }
         }
         self.recompute_pane_count();
+        for window_id in moved {
+            self.notify(MuxNotification::WindowWorkspaceChanged(window_id));
+        }
         for client in self.clients.write().values_mut() {
             if client.active_workspace.as_deref() == Some(old_workspace) {
                 client.active_workspace.replace(new_workspace.to_string());
@@ -1501,5 +1526,167 @@ impl wezterm_term::DownloadHandler for MuxDownloader {
                 data: Arc::new(data),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod workspace_pane_count_tests {
+    use super::*;
+    use crate::pane::{CachePolicy, ForEachPaneLogicalLine, LogicalLine, WithPaneLines};
+    use crate::renderable::{RenderableDimensions, StableCursorPosition};
+    use parking_lot::{MappedMutexGuard, Mutex};
+    use rangeset::RangeSet;
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use termwiz::surface::SequenceNo;
+    use url::Url;
+    use wezterm_term::color::ColorPalette;
+    use wezterm_term::{KeyCode, KeyModifiers, Line, MouseEvent, StableRowIndex};
+
+    struct StubPane {
+        id: PaneId,
+    }
+
+    impl Pane for StubPane {
+        fn pane_id(&self) -> PaneId {
+            self.id
+        }
+        fn get_cursor_position(&self) -> StableCursorPosition {
+            unimplemented!()
+        }
+        fn get_current_seqno(&self) -> SequenceNo {
+            unimplemented!()
+        }
+        fn get_changed_since(
+            &self,
+            _lines: Range<StableRowIndex>,
+            _seqno: SequenceNo,
+        ) -> RangeSet<StableRowIndex> {
+            unimplemented!()
+        }
+        fn with_lines_mut(
+            &self,
+            _stable_range: Range<StableRowIndex>,
+            _with_lines: &mut dyn WithPaneLines,
+        ) {
+            unimplemented!()
+        }
+        fn for_each_logical_line_in_stable_range_mut(
+            &self,
+            _lines: Range<StableRowIndex>,
+            _for_line: &mut dyn ForEachPaneLogicalLine,
+        ) {
+            unimplemented!()
+        }
+        fn get_lines(&self, _lines: Range<StableRowIndex>) -> (StableRowIndex, Vec<Line>) {
+            unimplemented!()
+        }
+        fn get_logical_lines(&self, _lines: Range<StableRowIndex>) -> Vec<LogicalLine> {
+            unimplemented!()
+        }
+        fn get_dimensions(&self) -> RenderableDimensions {
+            unimplemented!()
+        }
+        fn get_title(&self) -> String {
+            String::new()
+        }
+        fn send_paste(&self, _text: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn reader(&self) -> anyhow::Result<Option<Box<dyn std::io::Read + Send>>> {
+            Ok(None)
+        }
+        fn writer(&self) -> MappedMutexGuard<'_, dyn std::io::Write> {
+            unimplemented!()
+        }
+        fn resize(&self, _size: TerminalSize) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn key_down(&self, _key: KeyCode, _mods: KeyModifiers) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn key_up(&self, _key: KeyCode, _mods: KeyModifiers) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn mouse_event(&self, _event: MouseEvent) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn is_dead(&self) -> bool {
+            false
+        }
+        fn palette(&self) -> ColorPalette {
+            unimplemented!()
+        }
+        fn domain_id(&self) -> DomainId {
+            0
+        }
+        fn is_mouse_grabbed(&self) -> bool {
+            false
+        }
+        fn is_alt_screen_active(&self) -> bool {
+            false
+        }
+        fn get_current_working_dir(&self, _policy: CachePolicy) -> Option<Url> {
+            None
+        }
+    }
+
+    fn add_window_with_pane(mux: &Mux, workspace: &str, pane_id: PaneId) -> WindowId {
+        let size = TerminalSize::default();
+        let tab = Arc::new(Tab::new(&size));
+        tab.assign_pane(&(Arc::new(StubPane { id: pane_id }) as Arc<dyn Pane>));
+        let mut window = Window::new(Some(workspace.to_string()), None);
+        let window_id = window.window_id();
+        window.push_tab(&tab);
+        mux.windows.write().insert(window_id, window);
+        mux.recompute_pane_count();
+        window_id
+    }
+
+    #[test]
+    fn set_window_workspace_updates_pane_counts_before_notify() {
+        let mux = Arc::new(Mux::new(None));
+        Mux::set_mux(&mux);
+
+        let w1 = add_window_with_pane(&mux, "default", 9001);
+        let w2 = add_window_with_pane(&mux, "default", 9002);
+
+        assert!(!mux.is_workspace_empty("default"));
+        assert!(mux.is_workspace_empty("parked"));
+
+        let seen_non_empty_in_subscriber = Arc::new(AtomicBool::new(false));
+        let notify_count = Arc::new(AtomicUsize::new(0));
+        let flag = Arc::clone(&seen_non_empty_in_subscriber);
+        let count = Arc::clone(&notify_count);
+        let mux_sub = Arc::clone(&mux);
+        mux.subscribe(move |notif| {
+            if let MuxNotification::WindowWorkspaceChanged(id) = notif {
+                if id == w2 {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    if !mux_sub.is_workspace_empty("parked") {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            true
+        });
+
+        assert!(mux.set_window_workspace(w2, "parked"));
+        assert!(!mux.is_workspace_empty("parked"));
+        assert!(!mux.is_workspace_empty("default"));
+        assert!(seen_non_empty_in_subscriber.load(Ordering::SeqCst));
+        assert_eq!(notify_count.load(Ordering::SeqCst), 1);
+
+        // Moving to the same workspace is a no-op with no extra notification.
+        assert!(mux.set_window_workspace(w2, "parked"));
+        assert_eq!(notify_count.load(Ordering::SeqCst), 1);
+
+        // Moving the last remaining window out of "default" empties "default".
+        assert!(mux.set_window_workspace(w1, "parked"));
+        assert!(mux.is_workspace_empty("default"));
+        assert!(!mux.is_workspace_empty("parked"));
+
+        // Unknown window id returns false cleanly.
+        assert!(!mux.set_window_workspace(WindowId::MAX, "other"));
     }
 }

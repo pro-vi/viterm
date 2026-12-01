@@ -80,13 +80,23 @@ impl Window {
         &self.name
     }
 
-    /// Set window workspace, notifying listeners if it changed.
-    pub fn set_workspace(&mut self, workspace: &str) {
+    /// Update the window's workspace without notifying listeners. Returns true
+    /// if the workspace changed. Callers must recompute mux workspace pane
+    /// counts after releasing the windows lock and then emit
+    /// `MuxNotification::WindowWorkspaceChanged`.
+    pub(crate) fn set_workspace_without_notify(&mut self, workspace: &str) -> bool {
         if workspace == self.workspace {
-            return;
+            return false;
         }
         self.workspace = workspace.to_string();
-        Mux::get().notify(MuxNotification::WindowWorkspaceChanged(self.id));
+        true
+    }
+
+    /// Set window workspace, notifying listeners if it changed.
+    pub fn set_workspace(&mut self, workspace: &str) {
+        if self.set_workspace_without_notify(workspace) {
+            Mux::get().notify(MuxNotification::WindowWorkspaceChanged(self.id));
+        }
     }
 
     pub fn window_id(&self) -> WindowId {

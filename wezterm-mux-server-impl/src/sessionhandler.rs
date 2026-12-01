@@ -336,10 +336,9 @@ impl SessionHandler {
                     catch(
                         move || {
                             let mux = Mux::get();
-                            let mut window = mux
-                                .get_window_mut(window_id)
-                                .ok_or_else(|| anyhow!("window {} is invalid", window_id))?;
-                            window.set_workspace(&workspace);
+                            if !mux.set_window_workspace(window_id, &workspace) {
+                                anyhow::bail!("window {} is invalid", window_id);
+                            }
                             Ok(Pdu::UnitResponse(UnitResponse {}))
                         },
                         send_response,
