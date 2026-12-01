@@ -88,6 +88,7 @@ mod selection;
 pub mod spawn;
 pub mod tabgrouphints;
 pub mod tabgrouppopup;
+mod timed_run;
 pub mod webgpu;
 use crate::spawn::SpawnWhere;
 use prevcursor::PrevCursorPos;
@@ -1729,9 +1730,17 @@ impl TermWindow {
             Ok(())
         }
 
-        promise::spawn::spawn(config::with_lua_config_on_main_thread(move |lua| {
-            do_event(lua, name, window, pane)
-        }))
+        // The handler runs on the main thread between other work, so its wall
+        // time overstates what it cost; the time inside its polls is the part
+        // that held the thread.
+        let label = name.clone();
+        promise::spawn::spawn(timed_run::TimedRun::new(
+            config::with_lua_config_on_main_thread(move |lua| do_event(lua, name, window, pane)),
+            move |wall, busy| {
+                metrics::histogram!("gui.lua.event", "name" => label.clone()).record(wall);
+                metrics::histogram!("gui.lua.event.busy", "name" => label).record(busy);
+            },
+        ))
         .detach();
     }
 
