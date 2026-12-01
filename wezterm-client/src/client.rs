@@ -230,9 +230,7 @@ fn process_unilateral(
                 let local_window_id = client_domain
                     .remote_to_local_window_id(window_id)
                     .ok_or_else(|| anyhow!("no local window for remote window id {}", window_id))?;
-                if let Some(mut window) = mux.get_window_mut(local_window_id) {
-                    window.set_workspace(&workspace);
-                }
+                mux.set_window_workspace(local_window_id, &workspace);
 
                 anyhow::Result::<()>::Ok(())
             })
