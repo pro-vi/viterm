@@ -32,6 +32,17 @@ pub trait Modal: Downcast {
         self.key_down(key, mods, term_window).ok();
         false
     }
+    /// Called for multi-character composed input (such as IME commits).
+    /// Returns true when the modal consumed the text and it must not reach
+    /// the underlying pane.
+    fn composed_text(&self, _text: &str, _term_window: &mut TermWindow) -> bool {
+        false
+    }
+    /// True while this modal holds keyboard focus away from the active pane
+    /// so the pane renders unfocused.
+    fn unfocuses_pane(&self) -> bool {
+        false
+    }
     fn computed_element(
         &self,
         term_window: &mut TermWindow,

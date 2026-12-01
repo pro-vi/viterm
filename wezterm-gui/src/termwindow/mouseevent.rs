@@ -45,7 +45,10 @@ impl super::TermWindow {
             | UIItemType::AboveScrollThumb
             | UIItemType::BelowScrollThumb
             | UIItemType::ScrollThumb
-            | UIItemType::Split(_) => {}
+            | UIItemType::Split(_)
+            | UIItemType::PickerScrim
+            | UIItemType::PickerModal
+            | UIItemType::PickerRow(_) => {}
         }
     }
 
@@ -57,7 +60,10 @@ impl super::TermWindow {
             | UIItemType::AboveScrollThumb
             | UIItemType::BelowScrollThumb
             | UIItemType::ScrollThumb
-            | UIItemType::Split(_) => {}
+            | UIItemType::Split(_)
+            | UIItemType::PickerScrim
+            | UIItemType::PickerModal
+            | UIItemType::PickerRow(_) => {}
         }
     }
 
@@ -132,6 +138,10 @@ impl super::TermWindow {
                     // The press that closed a tab group popup went no further,
                     // and neither does its release.
                     self.popup_dismiss_press = None;
+                    return;
+                }
+                if self.picker_dismiss_press.as_ref() == Some(press) {
+                    self.picker_dismiss_press = None;
                     return;
                 }
                 if press == &MousePress::Left && self.window_drag_position.take().is_some() {
@@ -246,6 +256,16 @@ impl super::TermWindow {
                     }
                 }
             }
+            if self.has_picker_modal() {
+                if let Some(item) = &ui_item {
+                    if matches!(
+                        item.item_type,
+                        UIItemType::TabBar(_) | UIItemType::CloseTab(_)
+                    ) {
+                        self.close_picker();
+                    }
+                }
+            }
         }
 
         if let Some(item) = ui_item.clone() {
@@ -271,15 +291,23 @@ impl super::TermWindow {
             );
         }
 
-        // Moving over a tab group popup changes nothing in the tab bar, so
-        // it does not rebuild it (each rebuild calls format-tab-title for
-        // every tab).
-        let popup_or_none = |item: &Option<UIItem>| {
+        // Moving over a tab group popup or modal picker changes nothing in the
+        // tab bar, so it does not rebuild it (each rebuild calls
+        // format-tab-title for every tab).
+        let modal_ui_or_none = |item: &Option<UIItem>| {
             item.as_ref().map_or(true, |item| {
-                matches!(item.item_type, UIItemType::TabGroupPopup(_))
+                matches!(
+                    item.item_type,
+                    UIItemType::TabGroupPopup(_)
+                        | UIItemType::PickerScrim
+                        | UIItemType::PickerModal
+                        | UIItemType::PickerRow(_)
+                )
             })
         };
-        if prior_ui_item != ui_item && !(popup_or_none(&prior_ui_item) && popup_or_none(&ui_item)) {
+        if prior_ui_item != ui_item
+            && !(modal_ui_or_none(&prior_ui_item) && modal_ui_or_none(&ui_item))
+        {
             self.update_title_post_status();
         }
     }
@@ -426,6 +454,46 @@ impl super::TermWindow {
                 if let (Some(tab_idx), WMEK::Press(MousePress::Left)) = (entry, &event.kind) {
                     self.activate_tab(tab_idx as isize).ok();
                     self.close_tab_group_popup();
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::PickerScrim => {
+                if let WMEK::Press(press) = &event.kind {
+                    self.close_picker();
+                    self.picker_dismiss_press = Some(*press);
+                    self.last_mouse_click = None;
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::PickerModal => {
+                if let WMEK::VertWheel(n) = event.kind {
+                    if let Some(modal) = self.get_modal() {
+                        if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>() {
+                            picker.scroll_by(if n < 0 { 1 } else { -1 }, self);
+                        }
+                    }
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::PickerRow(display_idx) => {
+                match event.kind {
+                    WMEK::Press(MousePress::Left) => {
+                        if let Some(modal) = self.get_modal() {
+                            if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>()
+                            {
+                                picker.activate_display_row(display_idx, self);
+                            }
+                        }
+                    }
+                    WMEK::VertWheel(n) => {
+                        if let Some(modal) = self.get_modal() {
+                            if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>()
+                            {
+                                picker.scroll_by(if n < 0 { 1 } else { -1 }, self);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 context.set_cursor(Some(CursorIcon::Default));
             }

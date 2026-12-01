@@ -79,6 +79,7 @@ pub mod modal;
 mod mouseevent;
 pub mod palette;
 pub mod paneselect;
+pub mod picker;
 mod prevcursor;
 pub mod render;
 pub mod resize;
@@ -177,6 +178,9 @@ pub enum UIItemType {
     ScrollThumb,
     BelowScrollThumb,
     Split(PositionedSplit),
+    PickerScrim,
+    PickerModal,
+    PickerRow(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -485,6 +489,7 @@ pub struct TermWindow {
     dragging: Option<(UIItem, MouseEvent)>,
 
     modal: RefCell<Option<Rc<dyn Modal>>>,
+    picker_dismiss_press: Option<MousePress>,
 
     event_states: HashMap<String, EventState>,
     pub current_event: Option<Value>,
@@ -842,6 +847,7 @@ impl TermWindow {
             key_table_state: KeyTableState::default(),
             key_assignment_log: None,
             modal: RefCell::new(None),
+            picker_dismiss_press: None,
             opengl_info: None,
         };
 
@@ -2006,14 +2012,16 @@ impl TermWindow {
         })
     }
 
-    /// True while a tab group popup holds focus away from the active pane so
-    /// the pane renders dimmed with an unfocused cursor and receives no typing.
+    /// True while a modal (picker modal or clicked tab group popup) holds focus
+    /// away from the active pane so the pane renders dimmed with an unfocused
+    /// cursor and receives no typing.
     pub fn pane_unfocused_by_modal(&self) -> bool {
         self.get_modal()
-            .and_then(|modal| {
-                modal
-                    .downcast_ref::<tabgrouppopup::TabGroupPopup>()
-                    .map(|popup| popup.unfocus_pane)
+            .map(|modal| {
+                modal.unfocuses_pane()
+                    || modal
+                        .downcast_ref::<tabgrouppopup::TabGroupPopup>()
+                        .map_or(false, |popup| popup.unfocus_pane)
             })
             .unwrap_or(false)
     }
@@ -2277,6 +2285,29 @@ impl TermWindow {
 
     fn get_modal(&self) -> Option<Rc<dyn Modal>> {
         self.modal.borrow().as_ref().map(|m| Rc::clone(&m))
+    }
+
+    pub fn has_picker_modal(&self) -> bool {
+        self.get_modal()
+            .and_then(|modal| modal.downcast_ref::<picker::PickerModal>().map(|_| true))
+            .unwrap_or(false)
+    }
+
+    pub fn show_picker(&mut self, opts: picker::PickerOptions) {
+        match picker::PickerModal::new(opts) {
+            Ok(modal) => {
+                self.set_modal(Rc::new(modal));
+            }
+            Err(err) => {
+                log::error!("show_picker: {err:#}");
+            }
+        }
+    }
+
+    pub fn close_picker(&self) {
+        if self.has_picker_modal() {
+            self.cancel_modal();
+        }
     }
 
     fn update_scrollbar(&mut self) {
