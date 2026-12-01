@@ -271,12 +271,13 @@ pub fn press_on_popup(item: Option<&UIItemType>) -> PressOnPopup {
     }
 }
 
-/// Where the popup goes, in window pixels: its top left corner, and whether
-/// it sits above its item. It is centred on the item it opened from and kept
-/// `margin` pixels inside the window, `gap` pixels past the item. It goes
-/// toward the window edge the tab bar sits on when the bar's rows there
-/// hold it, so it covers tab bar rows rather than the panes' last lines;
-/// otherwise it goes the other way, as with a one-row tab bar.
+/// Where the popup goes, in window pixels: its top left corner (snapped to
+/// whole pixels), and whether it sits above its item. It is centred on the
+/// item it opened from and kept `margin` pixels inside the window, `gap`
+/// pixels past the item. It goes toward the window edge the tab bar sits on
+/// when the bar's rows there hold it, so it covers tab bar rows rather than
+/// the panes' last lines; otherwise it goes the other way, as with a one-row
+/// tab bar.
 pub fn popup_origin(
     item: euclid::default::Rect<f32>,
     popup: euclid::default::Size2D<f32>,
@@ -287,8 +288,9 @@ pub fn popup_origin(
     margin: f32,
 ) -> (euclid::default::Point2D<f32>, bool) {
     let centre = item.origin.x + item.size.width / 2.;
-    let max_x = (window_width - popup.width - margin).max(margin);
-    let x = (centre - popup.width / 2.).clamp(margin, max_x);
+    let min_x = margin.ceil();
+    let max_x = (window_width - popup.width - margin).floor().max(min_x);
+    let x = (centre - popup.width / 2.).floor().clamp(min_x, max_x);
     let below = item.max_y() + gap;
     let above = item.origin.y - gap - popup.height;
     let fits_below = below + popup.height <= bar.max_y();
@@ -299,11 +301,11 @@ pub fn popup_origin(
         fits_above
     };
     let y = if is_above { above } else { below };
-    (euclid::point2(x, y.max(0.)), is_above)
+    (euclid::point2(x, y.max(0.).floor()), is_above)
 }
 
 /// Where the point under (or over) the popup goes: at the item's centre,
-/// but never past the popup's own corners.
+/// snapped to whole pixels, and never past the popup's own corners.
 pub fn point_x(
     item: euclid::default::Rect<f32>,
     popup_x: f32,
@@ -312,9 +314,11 @@ pub fn point_x(
     inset: f32,
 ) -> f32 {
     let centre = item.origin.x + item.size.width / 2.;
-    let min = popup_x + inset;
-    let max = (popup_x + popup_width - inset - point_width).max(min);
-    (centre - point_width / 2.).clamp(min, max)
+    let min = (popup_x + inset).ceil();
+    let max = (popup_x + popup_width - inset - point_width)
+        .floor()
+        .max(min);
+    (centre - point_width / 2.).floor().clamp(min, max)
 }
 
 #[cfg(test)]
@@ -594,6 +598,47 @@ mod test {
             1414.
         );
         assert_eq!(point_x(rect(0., 900., 40., 30.), 4., 300., 12., 10.), 14.);
+    }
+
+    #[test]
+    fn popup_origin_and_point_x_snap_to_whole_pixels() {
+        // Odd item width against even popup width produces a .5 centre before snapping.
+        let odd_item = popup_origin(
+            rect(600., 900., 101., 30.),
+            euclid::size2(300., 40.),
+            1440.,
+            rect(0., 900., 1440., 30.),
+            true,
+            8.,
+            4.,
+        );
+        assert_eq!(odd_item, (euclid::point2(500., 852.), true));
+
+        // Even item width against odd popup width also produces a .5 centre before snapping.
+        let odd_popup = popup_origin(
+            rect(600., 900., 100., 30.),
+            euclid::size2(301., 40.),
+            1440.,
+            rect(0., 900., 1440., 30.),
+            true,
+            8.,
+            4.,
+        );
+        assert_eq!(odd_popup, (euclid::point2(499., 852.), true));
+
+        // Unclamped odd item width for point_x floors instead of leaving .5.
+        assert_eq!(
+            point_x(rect(600., 900., 101., 30.), 500., 300., 12., 10.),
+            644.
+        );
+
+        // Fractional inset (such as cell_height / 2. on an odd cell height) clamps
+        // inward to whole pixels on both edges.
+        assert_eq!(point_x(rect(0., 900., 20., 30.), 4., 300., 12., 13.5), 18.);
+        assert_eq!(
+            point_x(rect(1400., 900., 40., 30.), 1136., 300., 12., 13.5),
+            1410.
+        );
     }
 
     #[test]
