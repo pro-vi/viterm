@@ -71,6 +71,7 @@ use wezterm_term::{Alert, Progress, StableRowIndex, TerminalConfiguration, Termi
 
 pub mod background;
 pub mod box_model;
+pub mod card_grid;
 pub mod charselect;
 pub mod clipboard;
 pub mod keyevent;
@@ -164,6 +165,14 @@ pub enum UIItemType {
     PickerScrim,
     PickerModal,
     PickerRow(usize),
+    CardGridScrim,
+    CardGridModal,
+    CardGridFilter,
+    CardGridCard(usize),
+    CardGridCardAction(usize),
+    CardGridHeaderAction(usize),
+    CardGridDockItem(usize),
+    CardGridPageNav(isize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1900,6 +1909,33 @@ impl TermWindow {
 
     pub fn close_picker(&self) {
         if self.has_picker_modal() {
+            self.cancel_modal();
+        }
+    }
+
+    pub fn has_card_grid_modal(&self) -> bool {
+        self.get_modal()
+            .and_then(|modal| {
+                modal
+                    .downcast_ref::<card_grid::CardGridModal>()
+                    .map(|_| true)
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn show_card_grid(&mut self, opts: card_grid::CardGridOptions) {
+        match card_grid::CardGridModal::new(opts) {
+            Ok(modal) => {
+                self.set_modal(Rc::new(modal));
+            }
+            Err(err) => {
+                log::error!("show_card_grid: {err:#}");
+            }
+        }
+    }
+
+    pub fn close_card_grid(&self) {
+        if self.has_card_grid_modal() {
             self.cancel_modal();
         }
     }
