@@ -48,7 +48,15 @@ impl super::TermWindow {
             | UIItemType::Split(_)
             | UIItemType::PickerScrim
             | UIItemType::PickerModal
-            | UIItemType::PickerRow(_) => {}
+            | UIItemType::PickerRow(_)
+            | UIItemType::CardGridScrim
+            | UIItemType::CardGridModal
+            | UIItemType::CardGridFilter
+            | UIItemType::CardGridCard(_)
+            | UIItemType::CardGridCardAction(_)
+            | UIItemType::CardGridHeaderAction(_)
+            | UIItemType::CardGridDockItem(_)
+            | UIItemType::CardGridPageNav(_) => {}
         }
     }
 
@@ -63,7 +71,15 @@ impl super::TermWindow {
             | UIItemType::Split(_)
             | UIItemType::PickerScrim
             | UIItemType::PickerModal
-            | UIItemType::PickerRow(_) => {}
+            | UIItemType::PickerRow(_)
+            | UIItemType::CardGridScrim
+            | UIItemType::CardGridModal
+            | UIItemType::CardGridFilter
+            | UIItemType::CardGridCard(_)
+            | UIItemType::CardGridCardAction(_)
+            | UIItemType::CardGridHeaderAction(_)
+            | UIItemType::CardGridDockItem(_)
+            | UIItemType::CardGridPageNav(_) => {}
         }
     }
 
@@ -256,13 +272,14 @@ impl super::TermWindow {
                     }
                 }
             }
-            if self.has_picker_modal() {
+            if self.has_picker_modal() || self.has_card_grid_modal() {
                 if let Some(item) = &ui_item {
                     if matches!(
                         item.item_type,
                         UIItemType::TabBar(_) | UIItemType::CloseTab(_)
                     ) {
                         self.close_picker();
+                        self.close_card_grid();
                     }
                 }
             }
@@ -291,7 +308,7 @@ impl super::TermWindow {
             );
         }
 
-        // Moving over a tab group popup or modal picker changes nothing in the
+        // Moving over a tab group popup or modal overlay changes nothing in the
         // tab bar, so it does not rebuild it (each rebuild calls
         // format-tab-title for every tab).
         let modal_ui_or_none = |item: &Option<UIItem>| {
@@ -302,6 +319,14 @@ impl super::TermWindow {
                         | UIItemType::PickerScrim
                         | UIItemType::PickerModal
                         | UIItemType::PickerRow(_)
+                        | UIItemType::CardGridScrim
+                        | UIItemType::CardGridModal
+                        | UIItemType::CardGridFilter
+                        | UIItemType::CardGridCard(_)
+                        | UIItemType::CardGridCardAction(_)
+                        | UIItemType::CardGridHeaderAction(_)
+                        | UIItemType::CardGridDockItem(_)
+                        | UIItemType::CardGridPageNav(_)
                 )
             })
         };
@@ -494,6 +519,104 @@ impl super::TermWindow {
                         }
                     }
                     _ => {}
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridScrim => {
+                if let WMEK::Press(press) = &event.kind {
+                    self.close_card_grid();
+                    self.picker_dismiss_press = Some(*press);
+                    self.last_mouse_click = None;
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridModal => {
+                if let WMEK::VertWheel(n) = event.kind {
+                    if let Some(modal) = self.get_modal() {
+                        if let Some(grid) = modal.downcast_ref::<super::card_grid::CardGridModal>()
+                        {
+                            grid.step_page(if n < 0 { 1 } else { -1 }, self);
+                        }
+                    }
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridFilter => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    if let Some(modal) = self.get_modal() {
+                        if let Some(grid) = modal.downcast_ref::<super::card_grid::CardGridModal>()
+                        {
+                            grid.focus_filter(self);
+                        }
+                    }
+                }
+                context.set_cursor(Some(CursorIcon::Text));
+            }
+            UIItemType::CardGridCard(display_idx) => {
+                match event.kind {
+                    WMEK::Press(MousePress::Left) => {
+                        if let Some(modal) = self.get_modal() {
+                            if let Some(grid) =
+                                modal.downcast_ref::<super::card_grid::CardGridModal>()
+                            {
+                                grid.activate_card(display_idx, self);
+                            }
+                        }
+                    }
+                    WMEK::VertWheel(n) => {
+                        if let Some(modal) = self.get_modal() {
+                            if let Some(grid) =
+                                modal.downcast_ref::<super::card_grid::CardGridModal>()
+                            {
+                                grid.step_page(if n < 0 { 1 } else { -1 }, self);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridCardAction(display_idx) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    if let Some(modal) = self.get_modal() {
+                        if let Some(grid) = modal.downcast_ref::<super::card_grid::CardGridModal>()
+                        {
+                            grid.activate_card_action(display_idx, self);
+                        }
+                    }
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridHeaderAction(idx) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    if let Some(modal) = self.get_modal() {
+                        if let Some(grid) = modal.downcast_ref::<super::card_grid::CardGridModal>()
+                        {
+                            grid.activate_header_action(idx, self);
+                        }
+                    }
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridDockItem(idx) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    if let Some(modal) = self.get_modal() {
+                        if let Some(grid) = modal.downcast_ref::<super::card_grid::CardGridModal>()
+                        {
+                            grid.activate_dock_item(idx, self);
+                        }
+                    }
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridPageNav(delta) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    if let Some(modal) = self.get_modal() {
+                        if let Some(grid) = modal.downcast_ref::<super::card_grid::CardGridModal>()
+                        {
+                            grid.step_page(delta, self);
+                        }
+                    }
                 }
                 context.set_cursor(Some(CursorIcon::Default));
             }
