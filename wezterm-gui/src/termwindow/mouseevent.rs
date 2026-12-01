@@ -532,45 +532,28 @@ impl super::TermWindow {
             }
             UIItemType::CardGridModal => {
                 if let WMEK::VertWheel(n) = event.kind {
-                    if let Some(modal) = self.get_modal() {
-                        if let Some(grid) = modal.downcast_ref::<super::card_grid::CardGridModal>()
-                        {
-                            grid.step_page(if n < 0 { 1 } else { -1 }, self);
-                        }
-                    }
+                    self.with_card_grid_modal(|grid, tw| {
+                        grid.step_page(if n < 0 { 1 } else { -1 }, tw)
+                    });
                 }
                 context.set_cursor(Some(CursorIcon::Default));
             }
             UIItemType::CardGridFilter => {
                 if let WMEK::Press(MousePress::Left) = event.kind {
-                    if let Some(modal) = self.get_modal() {
-                        if let Some(grid) = modal.downcast_ref::<super::card_grid::CardGridModal>()
-                        {
-                            grid.focus_filter(self);
-                        }
-                    }
+                    self.with_card_grid_modal(|grid, tw| grid.focus_filter(tw));
                 }
                 context.set_cursor(Some(CursorIcon::Text));
             }
             UIItemType::CardGridCard(display_idx) => {
                 match event.kind {
                     WMEK::Press(MousePress::Left) => {
-                        if let Some(modal) = self.get_modal() {
-                            if let Some(grid) =
-                                modal.downcast_ref::<super::card_grid::CardGridModal>()
-                            {
-                                grid.activate_card(display_idx, self);
-                            }
-                        }
+                        self.with_card_grid_modal(|grid, tw| grid.activate_card(display_idx, tw));
+                        self.swallow_closed_card_grid_release(MousePress::Left);
                     }
                     WMEK::VertWheel(n) => {
-                        if let Some(modal) = self.get_modal() {
-                            if let Some(grid) =
-                                modal.downcast_ref::<super::card_grid::CardGridModal>()
-                            {
-                                grid.step_page(if n < 0 { 1 } else { -1 }, self);
-                            }
-                        }
+                        self.with_card_grid_modal(|grid, tw| {
+                            grid.step_page(if n < 0 { 1 } else { -1 }, tw)
+                        });
                     }
                     _ => {}
                 }
@@ -578,48 +561,53 @@ impl super::TermWindow {
             }
             UIItemType::CardGridCardAction(display_idx) => {
                 if let WMEK::Press(MousePress::Left) = event.kind {
-                    if let Some(modal) = self.get_modal() {
-                        if let Some(grid) = modal.downcast_ref::<super::card_grid::CardGridModal>()
-                        {
-                            grid.activate_card_action(display_idx, self);
-                        }
-                    }
+                    self.with_card_grid_modal(|grid, tw| {
+                        grid.activate_card_action(display_idx, tw)
+                    });
+                    self.swallow_closed_card_grid_release(MousePress::Left);
                 }
                 context.set_cursor(Some(CursorIcon::Default));
             }
             UIItemType::CardGridHeaderAction(idx) => {
                 if let WMEK::Press(MousePress::Left) = event.kind {
-                    if let Some(modal) = self.get_modal() {
-                        if let Some(grid) = modal.downcast_ref::<super::card_grid::CardGridModal>()
-                        {
-                            grid.activate_header_action(idx, self);
-                        }
-                    }
+                    self.with_card_grid_modal(|grid, tw| grid.activate_header_action(idx, tw));
+                    self.swallow_closed_card_grid_release(MousePress::Left);
                 }
                 context.set_cursor(Some(CursorIcon::Default));
             }
             UIItemType::CardGridDockItem(idx) => {
                 if let WMEK::Press(MousePress::Left) = event.kind {
-                    if let Some(modal) = self.get_modal() {
-                        if let Some(grid) = modal.downcast_ref::<super::card_grid::CardGridModal>()
-                        {
-                            grid.activate_dock_item(idx, self);
-                        }
-                    }
+                    self.with_card_grid_modal(|grid, tw| grid.activate_dock_item(idx, tw));
+                    self.swallow_closed_card_grid_release(MousePress::Left);
                 }
                 context.set_cursor(Some(CursorIcon::Default));
             }
             UIItemType::CardGridPageNav(delta) => {
                 if let WMEK::Press(MousePress::Left) = event.kind {
-                    if let Some(modal) = self.get_modal() {
-                        if let Some(grid) = modal.downcast_ref::<super::card_grid::CardGridModal>()
-                        {
-                            grid.step_page(delta, self);
-                        }
-                    }
+                    self.with_card_grid_modal(|grid, tw| grid.step_page(delta, tw));
                 }
                 context.set_cursor(Some(CursorIcon::Default));
             }
+        }
+    }
+
+    fn with_card_grid_modal(
+        &mut self,
+        f: impl FnOnce(&super::card_grid::CardGridModal, &mut Self),
+    ) {
+        if let Some(modal) = self.get_modal() {
+            if let Some(grid) = modal.downcast_ref::<super::card_grid::CardGridModal>() {
+                f(grid, self);
+            }
+        }
+    }
+
+    /// Swallow the matching mouse release whenever a press inside CardGridModal
+    /// closed the modal so the release cannot leak into the pane underneath.
+    fn swallow_closed_card_grid_release(&mut self, press: MousePress) {
+        if !self.has_card_grid_modal() {
+            self.picker_dismiss_press = Some(press);
+            self.last_mouse_click = None;
         }
     }
 
