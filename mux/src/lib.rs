@@ -1534,7 +1534,7 @@ mod workspace_pane_count_tests {
     use super::*;
     use crate::pane::{CachePolicy, ForEachPaneLogicalLine, LogicalLine, WithPaneLines};
     use crate::renderable::{RenderableDimensions, StableCursorPosition};
-    use parking_lot::{MappedMutexGuard, Mutex};
+    use parking_lot::MappedMutexGuard;
     use rangeset::RangeSet;
     use std::ops::Range;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1645,6 +1645,7 @@ mod workspace_pane_count_tests {
 
     #[test]
     fn set_window_workspace_updates_pane_counts_before_notify() {
+        let _guard = crate::tab::test::MUX_TEST_GUARD.lock();
         let mux = Arc::new(Mux::new(None));
         Mux::set_mux(&mux);
 
