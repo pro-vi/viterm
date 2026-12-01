@@ -114,6 +114,9 @@ impl crate::TermWindow {
         );
         metrics::histogram!("gui.paint.impl").record(self.last_frame_duration);
         metrics::histogram!("gui.paint.impl.rate").record(1.);
+        if let Some(waited) = self.key_to_paint.painted(Instant::now()) {
+            metrics::histogram!("gui.key_to_paint").record(waited);
+        }
 
         // If self.has_animation is some, then the last render detected
         // image attachments with multiple frames, so we also need to
