@@ -71,6 +71,8 @@ impl Window {
     }
 
     /// Set window workspace, notifying listeners if it changed.
+    /// Prefer `Mux::set_window_workspace` so cached workspace pane counts stay
+    /// in sync before subscribers observe `WindowWorkspaceChanged`.
     pub fn set_workspace(&mut self, workspace: &str) {
         if self.set_workspace_without_notify(workspace) {
             Mux::get().notify(MuxNotification::WindowWorkspaceChanged(self.id));

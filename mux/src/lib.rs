@@ -1504,7 +1504,7 @@ mod workspace_pane_count_tests {
     use super::*;
     use crate::pane::{CachePolicy, ForEachPaneLogicalLine, LogicalLine, WithPaneLines};
     use crate::renderable::{RenderableDimensions, StableCursorPosition};
-    use parking_lot::{MappedMutexGuard, Mutex};
+    use parking_lot::MappedMutexGuard;
     use rangeset::RangeSet;
     use std::ops::Range;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
