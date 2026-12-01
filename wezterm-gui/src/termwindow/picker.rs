@@ -880,7 +880,7 @@ pub(super) fn rgba_or(opt: Option<RgbaColor>, fallback: LinearRgba) -> LinearRgb
     opt.map(|c| c.to_linear()).unwrap_or(fallback)
 }
 
-pub(super) fn corners_for_shape(
+fn corners_for_shape(
     shape: PickerShape,
     radius: f32,
     height: f32,

@@ -1,11 +1,11 @@
 //! A 2D paginated card-grid modal driven from Lua (`window:show_card_grid`).
 //!
-//! Renders a centered Mission Control-style card grid over the terminal panes
-//! with a dimmed scrim while leaving the tab bar visible. Supports a hint-first
-//! mode (single-key jumps for cards, per-card secondary actions, header actions,
-//! and bottom dock items) alongside a `/`-triggered fuzzy filter mode, theme
-//! shapes shared with `PickerModal`, uniform-height cards with wrapped folder
-//! chips, pagination, and in-place replacement.
+//! Renders a centered 2D card grid over the terminal panes with a dimmed scrim
+//! while leaving the tab bar visible. Supports a hint-first mode (single-key
+//! jumps for cards, per-card secondary actions, header actions, and bottom dock
+//! items) alongside a `/`-triggered fuzzy filter mode, theme shapes shared with
+//! `PickerModal`, uniform-height cards with wrapped chips, pagination, and
+//! in-place replacement.
 use crate::customglyph::{BlockAlpha, BlockCoord, Poly, PolyCommand, PolyStyle};
 use crate::overlay::selector::{matcher_pattern, MATCHER};
 use crate::termwindow::box_model::*;
@@ -42,9 +42,6 @@ const DOT_POLY: &[Poly] = &[Poly {
 #[derive(Debug, Clone, Default, PartialEq, FromDynamic, ToDynamic)]
 pub struct CardGridChip {
     pub label: String,
-    pub bg_color: Option<RgbaColor>,
-    pub border_color: Option<RgbaColor>,
-    pub fg_color: Option<RgbaColor>,
     pub dot_color: Option<RgbaColor>,
     pub accent: Option<String>,
     pub accent_color: Option<RgbaColor>,
@@ -61,8 +58,6 @@ pub struct CardGridCard {
     pub state_fg_color: Option<RgbaColor>,
     pub meta: Option<String>,
     pub accent_color: Option<RgbaColor>,
-    pub border_color: Option<RgbaColor>,
-    pub bg_color: Option<RgbaColor>,
     #[dynamic(default)]
     pub dimmed: bool,
     #[dynamic(default)]
@@ -85,16 +80,12 @@ pub struct CardGridHeaderAction {
     pub hint: Option<String>,
     #[dynamic(default)]
     pub keep_open: bool,
-    pub bg_color: Option<RgbaColor>,
-    pub fg_color: Option<RgbaColor>,
-    pub border_color: Option<RgbaColor>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, FromDynamic, ToDynamic)]
 pub struct CardGridDockItem {
     pub id: String,
     pub title: String,
-    pub subtitle: Option<String>,
     pub hint: Option<String>,
     pub status_label: Option<String>,
     pub status_color: Option<RgbaColor>,
@@ -119,9 +110,7 @@ pub struct CardGridStyle {
 
     pub title_font: Option<TextStyle>,
     pub title_font_size: Option<f64>,
-    pub prompt_font: Option<TextStyle>,
     pub prompt_font_size: Option<f64>,
-    pub meta_font: Option<TextStyle>,
     pub meta_font_size: Option<f64>,
 
     pub scrim_color: Option<RgbaColor>,
@@ -240,6 +229,8 @@ struct MatchCache {
 }
 
 struct CachedFonts {
+    dpi: usize,
+    config_generation: usize,
     title: Rc<LoadedFont>,
     prompt: Rc<LoadedFont>,
     meta: Rc<LoadedFont>,
@@ -413,7 +404,7 @@ impl CardGridModal {
             .map(|m| m.indices.len())
             .unwrap_or(0);
         let per_page = (*self.per_page_on_screen.borrow()).max(1);
-        let total_pages = (len + per_page - 1) / per_page;
+        let total_pages = len.div_ceil(per_page);
         if total_pages <= 1 {
             return false;
         }
@@ -520,8 +511,6 @@ impl CardGridModal {
 
     pub fn activate_card(&self, display_idx: usize, term_window: &mut TermWindow) {
         if let Some(result) = self.card_result(display_idx) {
-            *self.selected.borrow_mut() = display_idx;
-            self.clamp_page_and_selection();
             self.dispatch_result(result, false, term_window);
         }
     }
@@ -829,7 +818,7 @@ impl CardGridModal {
                     }
                 }
 
-                // 3. Header actions (e.g. 'n' for + New, 'r' for Reload GUI)
+                // 3. Header actions (e.g. 'n' for + New, 'r' for Refresh)
                 if let Some(idx) = self
                     .opts
                     .header_actions
@@ -865,8 +854,12 @@ impl CardGridModal {
     }
 
     fn resolve_fonts(&self, term_window: &TermWindow) -> anyhow::Result<()> {
-        if self.fonts.borrow().is_some() {
-            return Ok(());
+        let dpi = term_window.fonts.get_dpi();
+        let config_generation = term_window.config.generation();
+        if let Some(cached) = self.fonts.borrow().as_ref() {
+            if cached.dpi == dpi && cached.config_generation == config_generation {
+                return Ok(());
+            }
         }
         let style = &self.opts.style;
         let title = match (&style.title_font, style.title_font_size) {
@@ -884,19 +877,82 @@ impl CardGridModal {
             (None, None) => term_window.fonts.title_font()?,
         };
         let mono_base = term_window.config.font.clone();
-        let prompt = term_window.fonts.load_font_with_size(
-            style.prompt_font.as_ref().unwrap_or(&mono_base),
-            style.prompt_font_size.unwrap_or(12.5),
-        )?;
-        let meta = term_window.fonts.load_font_with_size(
-            style.meta_font.as_ref().unwrap_or(&mono_base),
-            style.meta_font_size.unwrap_or(10.5),
-        )?;
+        let prompt = term_window
+            .fonts
+            .load_font_with_size(&mono_base, style.prompt_font_size.unwrap_or(12.5))?;
+        let meta = term_window
+            .fonts
+            .load_font_with_size(&mono_base, style.meta_font_size.unwrap_or(10.5))?;
         self.fonts.borrow_mut().replace(CachedFonts {
+            dpi,
+            config_generation,
             title,
             prompt,
             meta,
         });
+        Ok(())
+    }
+
+    fn push_hint_badge(
+        out: &mut Vec<ComputedElement>,
+        term_window: &TermWindow,
+        font: &Rc<LoadedFont>,
+        metrics: &RenderMetrics,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        zindex: i8,
+        shape: PickerShape,
+        corner_r: f32,
+        border_w: f32,
+        bg: LinearRgba,
+        border: LinearRgba,
+        fg: LinearRgba,
+        label: &str,
+    ) -> anyhow::Result<()> {
+        PickerModal::push_panel(
+            out,
+            term_window,
+            font,
+            metrics,
+            x,
+            y,
+            w,
+            h,
+            zindex,
+            shape,
+            corner_r,
+            false,
+            bg,
+            None,
+            border_w,
+            Some(border),
+            0.0,
+            None,
+            0.0,
+            None,
+            0.0,
+            None,
+            None,
+        )?;
+        let line_h = metrics.cell_size.height as f32;
+        let mut el = PickerModal::compute_text_element(
+            term_window,
+            font,
+            metrics,
+            0.0,
+            y + ((h - line_h) / 2.0).round(),
+            w,
+            zindex,
+            label.to_string(),
+            fg,
+        )?;
+        el.translate(euclid::vec2(
+            x + ((w - el.bounds.width()) / 2.0).max(0.0),
+            0.0,
+        ));
+        out.push(el);
         Ok(())
     }
 
@@ -943,7 +999,7 @@ impl CardGridModal {
         let pane_h = (pane_bottom - pane_top).max(1.0);
         let win_w = dims.pixel_width as f32;
 
-        // Palette with Nocturnal Owl defaults matching PickerModal.
+        // Default palette fallback when caller omits style fields.
         let def_bg = term_window.config.command_palette_bg_color.to_linear();
         let def_fg = term_window.config.command_palette_fg_color.to_linear();
         let scrim_color = rgba_or(
@@ -1092,7 +1148,7 @@ impl CardGridModal {
         };
 
         let max_per_page_cfg = style.max_cards_per_page.unwrap_or(6).max(1);
-        let max_rows_cfg = ((max_per_page_cfg + cols - 1) / cols).max(1);
+        let max_rows_cfg = max_per_page_cfg.div_ceil(cols).max(1);
         let avail_grid_h =
             (pane_h - pt(36.0) - header_h - dock_h - footer_h - 2.0 * grid_pad_y - pt(28.0))
                 .max(card_h);
@@ -1113,7 +1169,7 @@ impl CardGridModal {
         let total_pages = if matched.is_empty() {
             1
         } else {
-            (matched.len() + per_page - 1) / per_page
+            matched.len().div_ceil(per_page)
         };
         let page_start = page * per_page;
         let page_end = (page_start + per_page).min(matched.len());
@@ -1121,7 +1177,7 @@ impl CardGridModal {
         let grid_rows = if page_count == 0 {
             1
         } else {
-            (page_count + cols - 1) / cols
+            page_count.div_ceil(cols)
         };
         let has_pager = total_pages > 1;
         let pager_h = if has_pager { pt(28.0) } else { 0.0 };
@@ -1211,7 +1267,7 @@ impl CardGridModal {
             }
         }
 
-        // Right: header action buttons (+ New, Reload GUI) laid out right-to-left.
+        // Right: header action buttons laid out right-to-left.
         let mut header_right_x = modal_w - pad_x;
         let btn_h = (meta_line_h + pt(12.0)).max(pt(26.0));
         let btn_y = y + ((header_h - btn_h) / 2.0).round();
@@ -1227,7 +1283,7 @@ impl CardGridModal {
                 pt(160.0),
                 102,
                 hact.label.clone(),
-                rgba_or(hact.fg_color, btn_fg),
+                btn_fg,
             )?;
             let lbl_w = lbl_el.bounds.width();
             let hint_box_w = if show_hint { pt(16.0) + pt(6.0) } else { 0.0 };
@@ -1248,10 +1304,10 @@ impl CardGridModal {
                 card_shape,
                 pill_r,
                 false,
-                rgba_or(hact.bg_color, btn_bg),
+                btn_bg,
                 Some(btn_hover_bg),
                 border_w,
-                Some(rgba_or(hact.border_color, btn_border)),
+                Some(btn_border),
                 0.0,
                 None,
                 0.0,
@@ -1266,7 +1322,7 @@ impl CardGridModal {
                 let hb_w = pt(16.0);
                 let hb_h = (meta_line_h + pt(2.0)).min(btn_h - pt(6.0));
                 let hb_y = btn_y + ((btn_h - hb_h) / 2.0).round();
-                PickerModal::push_panel(
+                Self::push_hint_badge(
                     &mut inner_elems,
                     term_window,
                     &fonts.meta,
@@ -1278,35 +1334,12 @@ impl CardGridModal {
                     102,
                     card_shape,
                     pt(3.0),
-                    false,
-                    hint_bg,
-                    None,
                     border_w,
-                    Some(hint_border),
-                    0.0,
-                    None,
-                    0.0,
-                    None,
-                    0.0,
-                    None,
-                    None,
-                )?;
-                let mut hel = PickerModal::compute_text_element(
-                    term_window,
-                    &fonts.meta,
-                    &meta_metrics,
-                    0.0,
-                    hb_y + ((hb_h - meta_line_h) / 2.0).round(),
-                    hb_w,
-                    102,
-                    hint_str.to_string(),
+                    hint_bg,
+                    hint_border,
                     hint_fg,
+                    hint_str,
                 )?;
-                hel.translate(euclid::vec2(
-                    tx + ((hb_w - hel.bounds.width()) / 2.0).max(0.0),
-                    0.0,
-                ));
-                inner_elems.push(hel);
                 tx += hb_w + pt(6.0);
             }
             let mut lbl_el = lbl_el;
@@ -1378,7 +1411,7 @@ impl CardGridModal {
             let text_x = icon_x + icon_sz + pt(6.0);
             let text_max_w = (filter_actual_x + filter_w - text_x - pt(8.0)).max(pt(24.0));
             let text_y = filter_y + ((filter_h - prompt_line_h) / 2.0).round();
-            if query_str.is_empty() {
+            let cursor_x = if query_str.is_empty() {
                 let ph = self
                     .opts
                     .filter_placeholder
@@ -1398,27 +1431,7 @@ impl CardGridModal {
                     truncate_with_ellipsis(ph, max_cols),
                     placeholder_fg,
                 )?);
-                if filter_active {
-                    let cw = match style.cursor_style.unwrap_or(PickerCursorStyle::Bar) {
-                        PickerCursorStyle::Bar => pt(2.0).max(2.0),
-                        PickerCursorStyle::Block => {
-                            (prompt_metrics.cell_size.width as f32).max(pt(6.0))
-                        }
-                    };
-                    inner_elems.push(PickerModal::compute_poly_element(
-                        term_window,
-                        &fonts.prompt,
-                        &prompt_metrics,
-                        text_x,
-                        text_y + pt(1.0),
-                        cw,
-                        (prompt_line_h - pt(2.0)).max(pt(8.0)),
-                        102,
-                        SOLID_RECT_POLY,
-                        1,
-                        cursor_color,
-                    )?);
-                }
+                text_x
             } else {
                 let max_cols = (text_max_w / (prompt_metrics.cell_size.width as f32).max(1.0))
                     .floor()
@@ -1435,30 +1448,31 @@ impl CardGridModal {
                     shown,
                     filter_fg,
                 )?;
-                let cursor_x = (text_x + qel.bounds.width() + pt(1.0))
+                let cx = (text_x + qel.bounds.width() + pt(1.0))
                     .min(filter_actual_x + filter_w - pt(6.0));
                 inner_elems.push(qel);
-                if filter_active {
-                    let cw = match style.cursor_style.unwrap_or(PickerCursorStyle::Bar) {
-                        PickerCursorStyle::Bar => pt(2.0).max(2.0),
-                        PickerCursorStyle::Block => {
-                            (prompt_metrics.cell_size.width as f32).max(pt(6.0))
-                        }
-                    };
-                    inner_elems.push(PickerModal::compute_poly_element(
-                        term_window,
-                        &fonts.prompt,
-                        &prompt_metrics,
-                        cursor_x,
-                        text_y + pt(1.0),
-                        cw,
-                        (prompt_line_h - pt(2.0)).max(pt(8.0)),
-                        102,
-                        SOLID_RECT_POLY,
-                        1,
-                        cursor_color,
-                    )?);
-                }
+                cx
+            };
+            if filter_active {
+                let cw = match style.cursor_style.unwrap_or(PickerCursorStyle::Bar) {
+                    PickerCursorStyle::Bar => pt(2.0).max(2.0),
+                    PickerCursorStyle::Block => {
+                        (prompt_metrics.cell_size.width as f32).max(pt(6.0))
+                    }
+                };
+                inner_elems.push(PickerModal::compute_poly_element(
+                    term_window,
+                    &fonts.prompt,
+                    &prompt_metrics,
+                    cursor_x,
+                    text_y + pt(1.0),
+                    cw,
+                    (prompt_line_h - pt(2.0)).max(pt(8.0)),
+                    102,
+                    SOLID_RECT_POLY,
+                    1,
+                    cursor_color,
+                )?);
             }
         }
 
@@ -1510,16 +1524,8 @@ impl CardGridModal {
                 let cx = pad_x + col as f32 * (card_w + card_gap);
                 let cy = y + row as f32 * (card_h + card_gap);
 
-                let c_bg = if is_sel {
-                    rgba_or(card.bg_color, card_sel_bg)
-                } else {
-                    rgba_or(card.bg_color, card_bg)
-                };
-                let c_border = if is_sel {
-                    card_sel_border
-                } else {
-                    rgba_or(card.border_color, card_border)
-                };
+                let c_bg = if is_sel { card_sel_bg } else { card_bg };
+                let c_border = if is_sel { card_sel_border } else { card_border };
                 let c_fg = if card.dimmed && !is_sel {
                     card_dim_fg
                 } else {
@@ -1662,7 +1668,7 @@ impl CardGridModal {
                         let hb_w = pt(19.0);
                         let hb_h = (meta_line_h + pt(4.0)).max(pt(18.0));
                         let hb_y = r1_y + ((title_line_h - hb_h) / 2.0).round();
-                        PickerModal::push_panel(
+                        Self::push_hint_badge(
                             &mut inner_elems,
                             term_window,
                             &fonts.meta,
@@ -1674,35 +1680,12 @@ impl CardGridModal {
                             101,
                             card_shape,
                             pt(4.0),
-                            false,
-                            hint_bg,
-                            None,
                             border_w,
-                            Some(hint_border),
-                            0.0,
-                            None,
-                            0.0,
-                            None,
-                            0.0,
-                            None,
-                            None,
-                        )?;
-                        let mut hel = PickerModal::compute_text_element(
-                            term_window,
-                            &fonts.meta,
-                            &meta_metrics,
-                            0.0,
-                            hb_y + ((hb_h - meta_line_h) / 2.0).round(),
-                            hb_w,
-                            101,
-                            h.to_string(),
+                            hint_bg,
+                            hint_border,
                             hint_fg,
+                            h,
                         )?;
-                        hel.translate(euclid::vec2(
-                            r1_left + ((hb_w - hel.bounds.width()) / 2.0).max(0.0),
-                            0.0,
-                        ));
-                        inner_elems.push(hel);
                         r1_left += hb_w + pt(8.0);
                     }
                 }
@@ -1777,7 +1760,7 @@ impl CardGridModal {
                         chip_right_edge - chip_left_edge,
                         101,
                         lbl_text,
-                        rgba_or(chip.fg_color, chip_fg),
+                        chip_fg,
                     )?;
                     let accent_el = match chip.accent.as_deref().filter(|s| !s.is_empty()) {
                         Some(acc) => Some(PickerModal::compute_text_element(
@@ -1829,10 +1812,10 @@ impl CardGridModal {
                         card_shape,
                         pt(4.0),
                         false,
-                        rgba_or(chip.bg_color, chip_bg),
+                        chip_bg,
                         None,
                         border_w,
-                        Some(rgba_or(chip.border_color, chip_border)),
+                        Some(chip_border),
                         0.0,
                         None,
                         0.0,
@@ -2196,7 +2179,7 @@ impl CardGridModal {
                         let hb_w = pt(17.0);
                         let hb_h = (meta_line_h + pt(2.0)).max(pt(16.0));
                         let hb_y = top_line_y + ((title_line_h - hb_h) / 2.0).round();
-                        PickerModal::push_panel(
+                        Self::push_hint_badge(
                             &mut inner_elems,
                             term_window,
                             &fonts.meta,
@@ -2208,35 +2191,12 @@ impl CardGridModal {
                             102,
                             card_shape,
                             pt(3.0),
-                            false,
-                            hint_bg,
-                            None,
                             border_w,
-                            Some(hint_border),
-                            0.0,
-                            None,
-                            0.0,
-                            None,
-                            0.0,
-                            None,
-                            None,
-                        )?;
-                        let mut hel = PickerModal::compute_text_element(
-                            term_window,
-                            &fonts.meta,
-                            &meta_metrics,
-                            0.0,
-                            hb_y + ((hb_h - meta_line_h) / 2.0).round(),
-                            hb_w,
-                            102,
-                            h.to_string(),
+                            hint_bg,
+                            hint_border,
                             hint_fg,
+                            h,
                         )?;
-                        hel.translate(euclid::vec2(
-                            lx + ((hb_w - hel.bounds.width()) / 2.0).max(0.0),
-                            0.0,
-                        ));
-                        inner_elems.push(hel);
                         lx += hb_w + pt(7.0);
                     }
                 }
@@ -2279,13 +2239,9 @@ impl CardGridModal {
                     name_fg,
                 )?);
 
-                // Second line inside dock item: meta/subtitle left, attention footer right
+                // Second line inside dock item: meta left, status footer right
                 let bot_y = item_y + item_h - meta_line_h - pt(6.0);
-                let left_sub = ditem
-                    .meta
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .or(ditem.subtitle.as_deref());
+                let left_sub = ditem.meta.as_deref().filter(|s| !s.is_empty());
                 let mut bot_rx = ix + item_w - pt(10.0);
                 if let Some(df) = ditem.footer.as_deref().filter(|s| !s.is_empty()) {
                     let mut fel = PickerModal::compute_text_element(
@@ -2597,9 +2553,22 @@ impl Modal for CardGridModal {
         }))
     }
 
-    fn reconfigure(&self, _term_window: &mut TermWindow) {
+    fn reconfigure(&self, term_window: &mut TermWindow) {
         self.element.borrow_mut().take();
-        self.fonts.borrow_mut().take();
+        // Keep loaded fonts cached across interactive modal redraws so
+        // load_font_with_size does not mint fresh LoadedFontIds (and miss the
+        // GPU glyph atlas) on every keystroke; drop them only when DPI or the
+        // active config generation actually changes.
+        let dpi = term_window.fonts.get_dpi();
+        let gen = term_window.config.generation();
+        let stale = self
+            .fonts
+            .borrow()
+            .as_ref()
+            .map_or(false, |f| f.dpi != dpi || f.config_generation != gen);
+        if stale {
+            self.fonts.borrow_mut().take();
+        }
     }
 }
 
@@ -2638,23 +2607,22 @@ mod tests {
                     ..Default::default()
                 },
                 CardGridHeaderAction {
-                    id: "reload_gui".to_string(),
-                    label: "Reload GUI".to_string(),
+                    id: "refresh".to_string(),
+                    label: "Refresh".to_string(),
                     hint: Some("r".to_string()),
                     keep_open: false,
-                    ..Default::default()
                 },
             ],
             dock_items: vec![
                 CardGridDockItem {
-                    id: "machine:work".to_string(),
+                    id: "host:work".to_string(),
                     title: "Work".to_string(),
                     hint: Some("1".to_string()),
                     ..Default::default()
                 },
                 CardGridDockItem {
-                    id: "machine:mini".to_string(),
-                    title: "Mini".to_string(),
+                    id: "host:lab".to_string(),
+                    title: "Lab".to_string(),
                     hint: Some("2".to_string()),
                     ..Default::default()
                 },
@@ -2685,7 +2653,7 @@ mod tests {
         c0.action_hint = Some("p".to_string());
         c0.action_keep_open = false;
 
-        let mut c1 = sample_card("ws:gbg", "glass-bead-game", Some("a"));
+        let mut c1 = sample_card("ws:alpha", "alpha-workspace", Some("a"));
         c1.action_id = Some("park".to_string());
         c1.action_label = Some("Park".to_string());
         c1.action_hint = Some("p".to_string());
@@ -2699,7 +2667,7 @@ mod tests {
             KeyOutcome::Emit {
                 result: CardGridResult {
                     kind: "card".to_string(),
-                    id: Some("ws:gbg".to_string()),
+                    id: Some("ws:alpha".to_string()),
                     action_id: None,
                     query: String::new(),
                     index: Some(2),
@@ -2744,7 +2712,7 @@ mod tests {
             KeyOutcome::Emit {
                 result: CardGridResult {
                     kind: "dock_item".to_string(),
-                    id: Some("machine:work".to_string()),
+                    id: Some("host:work".to_string()),
                     action_id: None,
                     query: String::new(),
                     index: Some(1),
@@ -2765,7 +2733,7 @@ mod tests {
     fn slash_enters_filter_mode_suppressing_hints_and_esc_pops_back_before_closing() {
         let modal = CardGridModal::new(sample_opts(vec![
             sample_card("ws:default", "default", None),
-            sample_card("ws:gbg", "glass-bead-game", Some("a")),
+            sample_card("ws:alpha", "alpha-workspace", Some("a")),
         ]))
         .unwrap();
 
@@ -2804,24 +2772,24 @@ mod tests {
     fn filter_matches_title_chips_and_search_text_and_allows_empty_submit() {
         let mut c0 = sample_card("ws:default", "default", None);
         c0.chips.push(CardGridChip {
-            label: "bootstrap 4".to_string(),
+            label: "docs 4".to_string(),
             ..Default::default()
         });
-        let mut c1 = sample_card("ws:gbg", "glass-bead-game", Some("a"));
-        c1.search_text = Some("castalia philosophy".to_string());
+        let mut c1 = sample_card("ws:alpha", "alpha-workspace", Some("a"));
+        c1.search_text = Some("sandbox experiments".to_string());
 
         let modal = CardGridModal::new(sample_opts(vec![c0, c1])).unwrap();
         modal.handle_key_pure(KeyCode::Char('/'), KeyModifiers::NONE);
 
         // Match via chip label
-        for ch in "boot".chars() {
+        for ch in "docs".chars() {
             modal.handle_key_pure(KeyCode::Char(ch), KeyModifiers::NONE);
         }
         assert_eq!(modal.matches.borrow().as_ref().unwrap().indices, vec![0]);
 
         // Clear and match via search_text
         modal.handle_key_pure(KeyCode::Char('u'), KeyModifiers::CTRL);
-        for ch in "castalia".chars() {
+        for ch in "sandbox".chars() {
             modal.handle_key_pure(KeyCode::Char(ch), KeyModifiers::NONE);
         }
         assert_eq!(modal.matches.borrow().as_ref().unwrap().indices, vec![1]);
