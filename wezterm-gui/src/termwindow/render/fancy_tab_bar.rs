@@ -133,13 +133,24 @@ impl TabLook {
         }
     }
 
-    /// Margin for a folded tab group: clamps a negative `tab_gap` (such as
-    /// overlapping slanted blades) so the following tab does not cover the
-    /// group's trailing stack layers.
+    /// Margin for a folded tab group: preserves a negative `tab_gap` on
+    /// slanted tabs while it fits within the complementary slant cut
+    /// (`-corner_x`, leaving zero pixel overlap with the trailing stack), and
+    /// clamps deeper negative pulls (or any negative gap on non-slanted tabs)
+    /// so the following tab cannot cover the group's trailing layers.
     fn group_margin(&self) -> BoxDimension {
         let mut margin = self.margin();
-        if self.tab_gap_px < 0. {
-            margin.right = Dimension::Pixels(1.);
+        match self.style.tab_shape {
+            TabShape::Slant => {
+                if self.tab_gap_px < -self.corner_x {
+                    margin.right = Dimension::Pixels(-self.corner_x);
+                }
+            }
+            _ => {
+                if self.tab_gap_px < 0. {
+                    margin.right = Dimension::Pixels(1.);
+                }
+            }
         }
         margin
     }
@@ -1293,13 +1304,33 @@ mod test {
     }
 
     #[test]
-    fn group_margin_clamps_negative_tab_gap_and_keeps_positive_gap() {
+    fn group_margin_keeps_slant_nesting_within_cut_and_clamps_deeper_overlaps() {
+        // Slant whose negative gap fits inside the slant cut keeps its native seam.
         let mut slant = FancyTabBarStyle::default();
         slant.tab_shape = TabShape::Slant;
+        slant.tab_corner_size = Dimension::Cells(0.6);
         slant.tab_gap = Dimension::Cells(-0.5);
         let slant_look = look(slant, true);
         assert!(pixels(slant_look.margin()).right < 0.);
-        assert_eq!(pixels(slant_look.group_margin()).right, 1.);
+        assert_eq!(
+            pixels(slant_look.group_margin()).right,
+            pixels(slant_look.margin()).right
+        );
+
+        // Slant whose negative gap exceeds the slant cut clamps at -corner_x.
+        let mut deep_slant = FancyTabBarStyle::default();
+        deep_slant.tab_shape = TabShape::Slant;
+        deep_slant.tab_corner_size = Dimension::Cells(0.6);
+        deep_slant.tab_gap = Dimension::Cells(-0.9);
+        let deep_look = look(deep_slant, true);
+        assert_eq!(pixels(deep_look.group_margin()).right, -deep_look.corner_x);
+
+        // Non-slant negative gap clamps to 1px clearance; positive gap passes through.
+        let mut square = FancyTabBarStyle::default();
+        square.tab_shape = TabShape::Square;
+        square.tab_gap = Dimension::Cells(-0.3);
+        let square_look = look(square, true);
+        assert_eq!(pixels(square_look.group_margin()).right, 1.);
 
         let mut pill = FancyTabBarStyle::default();
         pill.tab_shape = TabShape::Pill;
