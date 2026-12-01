@@ -137,11 +137,26 @@ pub struct PickerFooterHint {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, FromDynamic, ToDynamic)]
+pub struct PickerSubItem {
+    pub id: Option<String>,
+    pub text: String,
+    pub prefix: Option<String>,
+    pub prefix_color: Option<RgbaColor>,
+    pub tag: Option<String>,
+    pub right_tag: Option<String>,
+    pub right_tag_color: Option<RgbaColor>,
+    pub right: Option<String>,
+    pub footer_left: Option<Vec<PickerFooterHint>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, FromDynamic, ToDynamic)]
 pub struct PickerItem {
     pub id: Option<String>,
     pub label: String,
     pub search_text: Option<String>,
     pub scope_text: Option<String>,
+    #[dynamic(default)]
+    pub sub_items: Vec<PickerSubItem>,
     pub tag: Option<String>,
     pub tag_color: Option<RgbaColor>,
     pub right_tag: Option<String>,
@@ -295,6 +310,7 @@ impl_lua_conversion_dynamic!(PickerOptions);
 pub struct PickerResult {
     pub key: String,
     pub id: Option<String>,
+    pub sub_id: Option<String>,
     pub label: Option<String>,
     pub query: String,
     pub index: Option<usize>,
@@ -305,6 +321,8 @@ impl_lua_conversion_dynamic!(PickerResult);
 pub struct MatchedRow {
     pub item_idx: usize,
     pub label_indices: Vec<u32>,
+    pub sub_idx: Option<usize>,
+    pub sub_indices: Vec<u32>,
 }
 
 struct MatchState {
@@ -360,11 +378,25 @@ fn best_line_score(
         .max()
 }
 
+fn is_word_prefix_match(text: &str, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    if lower == query_lower || lower.starts_with(query_lower) {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| !word.is_empty() && word.starts_with(query_lower))
+}
+
 /// Compute filtered and ranked rows for `query`.
 ///
 /// Empty query preserves the caller's exact item ordering (including headers).
 /// Non-empty queries drop headers and rank matches as:
-/// exact label > prefix label > fuzzy label > fuzzy `search_text` (per-line).
+/// exact label (4) > prefix label (3) > exact/word-prefix sub_item (2)
+/// > fuzzy label (1) > fuzzy sub_item / `search_text` (0).
 /// A query containing `/` splits into `label_query/scope_query`, requiring
 /// the left part to match `label` (when non-empty) and the right part to match
 /// `scope_text` per-line (falling back to `label` / `search_text` when
@@ -378,6 +410,8 @@ pub fn compute_matches(query: &str, items: &[PickerItem]) -> Vec<MatchedRow> {
             .map(|(item_idx, _)| MatchedRow {
                 item_idx,
                 label_indices: vec![],
+                sub_idx: None,
+                sub_indices: vec![],
             })
             .collect();
     }
@@ -396,6 +430,8 @@ pub fn compute_matches(query: &str, items: &[PickerItem]) -> Vec<MatchedRow> {
         score: u32,
         item_idx: usize,
         label_indices: Vec<u32>,
+        sub_idx: Option<usize>,
+        sub_indices: Vec<u32>,
     }
 
     let mut scored: Vec<Scored> = Vec::new();
@@ -430,37 +466,112 @@ pub fn compute_matches(query: &str, items: &[PickerItem]) -> Vec<MatchedRow> {
 
             if let Some(pat) = &label_pat {
                 let label_lower = item.label.to_lowercase();
-                if let Some(score) = pat.indices(
-                    Utf32Str::new(&item.label, &mut buf),
-                    matcher,
-                    &mut label_indices,
-                ) {
-                    label_indices.sort_unstable();
-                    label_indices.dedup();
-                    let tier = if label_lower == label_q_lower {
-                        3
-                    } else if label_lower.starts_with(&label_q_lower) {
-                        2
-                    } else {
-                        1
-                    };
-                    scored.push(Scored {
-                        tier,
-                        score,
-                        item_idx,
-                        label_indices,
+                let label_match = pat
+                    .indices(
+                        Utf32Str::new(&item.label, &mut buf),
+                        matcher,
+                        &mut label_indices,
+                    )
+                    .map(|score| {
+                        label_indices.sort_unstable();
+                        label_indices.dedup();
+                        let tier = if label_lower == label_q_lower {
+                            4
+                        } else if label_lower.starts_with(&label_q_lower) {
+                            3
+                        } else {
+                            1
+                        };
+                        (tier, score)
                     });
-                } else if scope_q.is_none() {
-                    if let Some(extra) = &item.search_text {
-                        if let Some(score) = best_line_score(pat, extra, &mut buf, matcher) {
-                            scored.push(Scored {
-                                tier: 0,
-                                score,
-                                item_idx,
-                                label_indices: vec![],
-                            });
+
+                let mut best_sub: Option<(u8, u32, usize, Vec<u32>)> = None;
+                if scope_q.is_none() && !item.sub_items.is_empty() {
+                    let mut tmp_indices: Vec<u32> = Vec::new();
+                    for (si, sub) in item.sub_items.iter().enumerate() {
+                        if sub.text.is_empty() {
+                            continue;
+                        }
+                        tmp_indices.clear();
+                        if let Some(score) = pat.indices(
+                            Utf32Str::new(&sub.text, &mut buf),
+                            matcher,
+                            &mut tmp_indices,
+                        ) {
+                            tmp_indices.sort_unstable();
+                            tmp_indices.dedup();
+                            let tier = if is_word_prefix_match(&sub.text, &label_q_lower) {
+                                2
+                            } else {
+                                0
+                            };
+                            let replace = match &best_sub {
+                                None => true,
+                                Some((bt, bs, _, _)) => tier > *bt || (tier == *bt && score > *bs),
+                            };
+                            if replace {
+                                best_sub = Some((tier, score, si, tmp_indices.clone()));
+                            }
                         }
                     }
+                }
+
+                match (label_match, best_sub) {
+                    (Some((lt, ls)), _) if lt >= 3 => {
+                        scored.push(Scored {
+                            tier: lt,
+                            score: ls,
+                            item_idx,
+                            label_indices,
+                            sub_idx: None,
+                            sub_indices: vec![],
+                        });
+                    }
+                    (lm, Some((st, ss, si, sind))) if st >= 2 => {
+                        scored.push(Scored {
+                            tier: st,
+                            score: ss,
+                            item_idx,
+                            label_indices: if lm.is_some() { label_indices } else { vec![] },
+                            sub_idx: Some(si),
+                            sub_indices: sind,
+                        });
+                    }
+                    (Some((lt, ls)), _) => {
+                        scored.push(Scored {
+                            tier: lt,
+                            score: ls,
+                            item_idx,
+                            label_indices,
+                            sub_idx: None,
+                            sub_indices: vec![],
+                        });
+                    }
+                    (None, Some((st, ss, si, sind))) => {
+                        scored.push(Scored {
+                            tier: st,
+                            score: ss,
+                            item_idx,
+                            label_indices: vec![],
+                            sub_idx: Some(si),
+                            sub_indices: sind,
+                        });
+                    }
+                    (None, None) if scope_q.is_none() => {
+                        if let Some(extra) = &item.search_text {
+                            if let Some(score) = best_line_score(pat, extra, &mut buf, matcher) {
+                                scored.push(Scored {
+                                    tier: 0,
+                                    score,
+                                    item_idx,
+                                    label_indices: vec![],
+                                    sub_idx: None,
+                                    sub_indices: vec![],
+                                });
+                            }
+                        }
+                    }
+                    (None, None) => {}
                 }
             } else {
                 // Leading slash like "/s2": scope matched above.
@@ -469,6 +580,8 @@ pub fn compute_matches(query: &str, items: &[PickerItem]) -> Vec<MatchedRow> {
                     score: 0,
                     item_idx,
                     label_indices: vec![],
+                    sub_idx: None,
+                    sub_indices: vec![],
                 });
             }
         }
@@ -487,6 +600,8 @@ pub fn compute_matches(query: &str, items: &[PickerItem]) -> Vec<MatchedRow> {
         .map(|s| MatchedRow {
             item_idx: s.item_idx,
             label_indices: s.label_indices,
+            sub_idx: s.sub_idx,
+            sub_indices: s.sub_indices,
         })
         .collect()
 }
@@ -503,6 +618,9 @@ pub fn ghost_completion<'a>(
         return None;
     }
     let first = rows.iter().find(|r| !items[r.item_idx].header)?;
+    if first.sub_idx.is_some() {
+        return None;
+    }
     let label = items[first.item_idx].label.as_str();
     let q_chars: Vec<char> = query.chars().collect();
     let l_chars: Vec<char> = label.chars().collect();
@@ -882,9 +1000,14 @@ impl PickerModal {
             {
                 Some(r) => {
                     let item = &self.opts.items[r.item_idx];
+                    let sub_id = r
+                        .sub_idx
+                        .and_then(|si| item.sub_items.get(si))
+                        .and_then(|s| s.id.clone());
                     PickerResult {
                         key: key_name.to_string(),
                         id: item.id.clone(),
+                        sub_id,
                         label: Some(item.label.clone()),
                         query,
                         index: Some(r.item_idx + 1),
@@ -893,6 +1016,7 @@ impl PickerModal {
                 None => PickerResult {
                     key: key_name.to_string(),
                     id: None,
+                    sub_id: None,
                     label: None,
                     query,
                     index: None,
@@ -1028,6 +1152,84 @@ impl PickerModal {
             zindex,
         };
         term_window.compute_element(&ctx, &el)
+    }
+
+    /// Append text runs for `text` at `(x, y)` within `max_w`, coloring characters
+    /// whose 0-based char indices appear in `indices` with `hi_fg` and the rest
+    /// with `base_fg`. Returns the resulting x cursor after the last run.
+    fn push_highlighted_runs(
+        inner_elems: &mut Vec<ComputedElement>,
+        term_window: &TermWindow,
+        font: &Rc<LoadedFont>,
+        metrics: &RenderMetrics,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        zindex: i8,
+        text: &str,
+        truncated: bool,
+        indices: &[u32],
+        base_fg: LinearRgba,
+        hi_fg: LinearRgba,
+    ) -> anyhow::Result<f32> {
+        let mut cur_x = x;
+        if indices.is_empty() {
+            let el = Self::compute_text_element(
+                term_window,
+                font,
+                metrics,
+                cur_x,
+                y,
+                max_w,
+                zindex,
+                text.to_string(),
+                base_fg,
+            )?;
+            cur_x += el.bounds.width();
+            inner_elems.push(el);
+            return Ok(cur_x);
+        }
+
+        let char_count = text.chars().count();
+        let mut run = String::new();
+        let mut run_hi = false;
+        for (ci, ch) in text.chars().enumerate() {
+            let is_ellipsis = truncated && ci + 1 == char_count;
+            let hi = !is_ellipsis && indices.binary_search(&(ci as u32)).is_ok();
+            if !run.is_empty() && hi != run_hi {
+                let el = Self::compute_text_element(
+                    term_window,
+                    font,
+                    metrics,
+                    cur_x,
+                    y,
+                    (max_w - (cur_x - x)).max(1.0),
+                    zindex,
+                    std::mem::take(&mut run),
+                    if run_hi { hi_fg } else { base_fg },
+                )?;
+                cur_x += el.bounds.width();
+                inner_elems.push(el);
+            }
+            run_hi = hi;
+            run.push(ch);
+        }
+        if !run.is_empty() {
+            let el = Self::compute_text_element(
+                term_window,
+                font,
+                metrics,
+                cur_x,
+                y,
+                (max_w - (cur_x - x)).max(1.0),
+                zindex,
+                run,
+                if run_hi { hi_fg } else { base_fg },
+            )?;
+            cur_x += el.bounds.width();
+            inner_elems.push(el);
+        }
+        Ok(cur_x)
     }
 
     fn compute_poly_element(
@@ -1832,9 +2034,11 @@ impl PickerModal {
                 }
                 let matched = &rows[display_idx];
                 let item = &self.opts.items[matched.item_idx];
+                let matched_sub = matched.sub_idx.and_then(|si| item.sub_items.get(si));
                 let is_sel = display_idx == selected_row && !item.header;
                 let has_detail = is_sel
-                    && (item.detail_text.is_some()
+                    && (matched_sub.is_some()
+                        || item.detail_text.is_some()
                         || item.detail_prefix.is_some()
                         || item.detail_right.is_some());
 
@@ -2132,70 +2336,92 @@ impl PickerModal {
                 .floor()
                 .max(3.0) as usize;
                 let disp_title = truncate_with_ellipsis(&raw_title, approx_cols);
+                let title_truncated = disp_title != raw_title;
+                let title_hi_indices: &[u32] =
+                    if is_sel && style.selected_invert_detail_accent.unwrap_or(false) {
+                        &[]
+                    } else {
+                        &matched.label_indices
+                    };
 
                 // Render title runs: highlight fuzzy-matched characters when filtering.
-                let mut title_x = lx;
-                if matched.label_indices.is_empty()
-                    || (is_sel && style.selected_invert_detail_accent.unwrap_or(false))
-                {
-                    let el = Self::compute_text_element(
-                        term_window,
-                        &fonts.title,
-                        &title_metrics,
-                        title_x,
-                        main_y,
-                        avail_title_w,
-                        101,
-                        disp_title,
-                        title_fg,
-                    )?;
-                    title_x += el.bounds.width();
-                    inner_elems.push(el);
-                } else {
-                    let mut run = String::new();
-                    let mut run_hi = false;
-                    for (ci, ch) in disp_title.chars().enumerate() {
-                        let hi = matched.label_indices.binary_search(&(ci as u32)).is_ok();
-                        if !run.is_empty() && hi != run_hi {
-                            let el = Self::compute_text_element(
-                                term_window,
-                                &fonts.title,
-                                &title_metrics,
-                                title_x,
-                                main_y,
-                                (avail_title_w - (title_x - lx)).max(1.0),
-                                101,
-                                std::mem::take(&mut run),
-                                if run_hi { match_fg } else { title_fg },
-                            )?;
-                            title_x += el.bounds.width();
-                            inner_elems.push(el);
-                        }
-                        run_hi = hi;
-                        run.push(ch);
-                    }
-                    if !run.is_empty() {
-                        let el = Self::compute_text_element(
-                            term_window,
-                            &fonts.title,
-                            &title_metrics,
-                            title_x,
-                            main_y,
-                            (avail_title_w - (title_x - lx)).max(1.0),
-                            101,
-                            run,
-                            if run_hi { match_fg } else { title_fg },
-                        )?;
-                        title_x += el.bounds.width();
-                        inner_elems.push(el);
-                    }
-                }
+                let mut title_x = Self::push_highlighted_runs(
+                    &mut inner_elems,
+                    term_window,
+                    &fonts.title,
+                    &title_metrics,
+                    lx,
+                    main_y,
+                    avail_title_w,
+                    101,
+                    &disp_title,
+                    title_truncated,
+                    title_hi_indices,
+                    title_fg,
+                    match_fg,
+                )?;
 
                 if let Some(mut tel) = tag_el {
                     let tx = title_x + pt(7.0);
                     if tx + tel.bounds.width() <= left_limit {
+                        let tw = tel.bounds.width();
                         tel.translate(euclid::vec2(tx, 0.0));
                         inner_elems.push(tel);
+                        title_x = tx + tw;
+                    }
+                }
+
+                // On unselected rows that matched via a sub-item (e.g. an open tab name),
+                // show the matched sub-item inline with highlighted characters so every row
+                // makes its match reason visible at a glance.
+                if !is_sel {
+                    if let Some(sub) = matched_sub {
+                        let mut hx = title_x + pt(10.0);
+                        if hx + pt(36.0) <= left_limit {
+                            if let Some(sp) = &sub.prefix {
+                                if !sp.is_empty() {
+                                    let el = Self::compute_text_element(
+                                        term_window,
+                                        &fonts.meta,
+                                        &meta_metrics,
+                                        hx,
+                                        main_meta_y,
+                                        (left_limit - hx).max(1.0),
+                                        101,
+                                        sp.clone(),
+                                        row_meta,
+                                    )?;
+                                    if hx + el.bounds.width() + pt(20.0) <= left_limit {
+                                        hx += el.bounds.width() + pt(5.0);
+                                        inner_elems.push(el);
+                                    }
+                                }
+                            }
+                            let avail_hint_w = left_limit - hx - pt(6.0);
+                            if avail_hint_w >= pt(20.0) {
+                                let max_cols = (avail_hint_w
+                                    / (meta_metrics.cell_size.width as f32).max(1.0))
+                                .floor()
+                                .max(2.0) as usize;
+                                let disp_sub = truncate_with_ellipsis(&sub.text, max_cols);
+                                let sub_trunc = disp_sub != sub.text;
+                                let _ = Self::push_highlighted_runs(
+                                    &mut inner_elems,
+                                    term_window,
+                                    &fonts.meta,
+                                    &meta_metrics,
+                                    hx,
+                                    main_meta_y,
+                                    avail_hint_w,
+                                    101,
+                                    &disp_sub,
+                                    sub_trunc,
+                                    &matched.sub_indices,
+                                    row_meta,
+                                    match_fg,
+                                )?;
+                            }
+                        }
                     }
                 }
 
@@ -2205,7 +2431,30 @@ impl PickerModal {
                     let invert_accent = style.selected_invert_detail_accent.unwrap_or(false);
                     let mut sub_right_x = content_x1;
 
-                    if let Some(dr) = &item.detail_right {
+                    let det_right = matched_sub
+                        .and_then(|s| s.right.as_deref())
+                        .or(item.detail_right.as_deref());
+                    let det_right_tag = matched_sub
+                        .and_then(|s| s.right_tag.as_deref())
+                        .or(item.detail_right_tag.as_deref());
+                    let det_right_tag_color = matched_sub
+                        .and_then(|s| s.right_tag_color)
+                        .or(item.detail_right_tag_color);
+                    let det_prefix = matched_sub
+                        .and_then(|s| s.prefix.as_deref())
+                        .or(item.detail_prefix.as_deref());
+                    let det_prefix_color = matched_sub
+                        .and_then(|s| s.prefix_color)
+                        .or(item.detail_prefix_color);
+                    let det_tag = match matched_sub {
+                        Some(s) => s.tag.as_deref(),
+                        None => item.detail_tag.as_deref(),
+                    };
+                    let det_text = matched_sub
+                        .map(|s| s.text.as_str())
+                        .or(item.detail_text.as_deref());
+
+                    if let Some(dr) = det_right {
                         if !dr.is_empty() {
                             let mut el = Self::compute_text_element(
                                 term_window,
@@ -2215,7 +2464,7 @@ impl PickerModal {
                                 sub_y,
                                 pt(150.0),
                                 101,
-                                dr.clone(),
+                                dr.to_string(),
                                 sel_meta,
                             )?;
                             let w = el.bounds.width();
@@ -2225,13 +2474,13 @@ impl PickerModal {
                         }
                     }
 
-                    if let Some(drt) = &item.detail_right_tag {
+                    if let Some(drt) = det_right_tag {
                         if !drt.is_empty() {
                             let col = if invert_accent {
                                 sel_fg
                             } else {
                                 rgba_or(
-                                    item.detail_right_tag_color,
+                                    det_right_tag_color,
                                     LinearRgba::with_components(0.22, 0.74, 0.97, 1.0),
                                 )
                             };
@@ -2243,7 +2492,7 @@ impl PickerModal {
                                 sub_y,
                                 pt(80.0),
                                 101,
-                                drt.clone(),
+                                drt.to_string(),
                                 col,
                             )?;
                             let w = el.bounds.width();
@@ -2254,12 +2503,12 @@ impl PickerModal {
                     }
 
                     let mut sx = content_x0;
-                    if let Some(dp) = &item.detail_prefix {
+                    if let Some(dp) = det_prefix {
                         if !dp.is_empty() {
                             let dp_col = if invert_accent {
                                 sel_fg
                             } else {
-                                rgba_or(item.detail_prefix_color, match_fg)
+                                rgba_or(det_prefix_color, match_fg)
                             };
                             let el = Self::compute_text_element(
                                 term_window,
@@ -2269,14 +2518,14 @@ impl PickerModal {
                                 sub_y,
                                 pt(64.0),
                                 101,
-                                dp.clone(),
+                                dp.to_string(),
                                 dp_col,
                             )?;
                             sx += el.bounds.width() + pt(7.0);
                             inner_elems.push(el);
                         }
                     }
-                    if let Some(dt) = &item.detail_tag {
+                    if let Some(dt) = det_tag {
                         if !dt.is_empty() {
                             let el = Self::compute_text_element(
                                 term_window,
@@ -2293,19 +2542,36 @@ impl PickerModal {
                             inner_elems.push(el);
                         }
                     }
-                    if let Some(dtxt) = &item.detail_text {
+                    if let Some(dtxt) = det_text {
                         if !dtxt.is_empty() {
                             let avail_sub_w = (sub_right_x - sx - pt(6.0)).max(pt(24.0));
                             let max_cols = (avail_sub_w
                                 / (meta_metrics.cell_size.width as f32).max(1.0))
                             .floor()
                             .max(2.0) as usize;
-                            let dcol = if invert_accent {
-                                sel_fg
+                            let disp_det = truncate_with_ellipsis(dtxt, max_cols);
+                            let det_trunc = disp_det != dtxt;
+                            let sub_indices: &[u32] = if matched_sub.is_some() {
+                                &matched.sub_indices
                             } else {
-                                rgba_or(item.detail_text_color, sel_detail)
+                                &[]
                             };
-                            inner_elems.push(Self::compute_text_element(
+                            let (base_col, hi_col) = if invert_accent {
+                                if sub_indices.is_empty() {
+                                    (sel_fg, sel_fg)
+                                } else {
+                                    (sel_meta, sel_fg)
+                                }
+                            } else {
+                                let dcol = if matched_sub.is_some() {
+                                    sel_detail
+                                } else {
+                                    rgba_or(item.detail_text_color, sel_detail)
+                                };
+                                (dcol, match_fg)
+                            };
+                            let _ = Self::push_highlighted_runs(
+                                &mut inner_elems,
                                 term_window,
                                 &fonts.meta,
                                 &meta_metrics,
@@ -2313,9 +2579,12 @@ impl PickerModal {
                                 sub_y,
                                 avail_sub_w,
                                 101,
-                                truncate_with_ellipsis(dtxt, max_cols),
-                                dcol,
-                            )?);
+                                &disp_det,
+                                det_trunc,
+                                sub_indices,
+                                base_col,
+                                hi_col,
+                            )?;
                         }
                     }
                 }
@@ -2397,7 +2666,13 @@ impl PickerModal {
         let foot_text_y = y + ((footer_h - meta_line_h) / 2.0).round();
         let active_left_hints: &[PickerFooterHint] = rows
             .get(selected_row)
-            .and_then(|r| self.opts.items[r.item_idx].footer_left.as_deref())
+            .and_then(|r| {
+                let item = &self.opts.items[r.item_idx];
+                r.sub_idx
+                    .and_then(|si| item.sub_items.get(si))
+                    .and_then(|s| s.footer_left.as_deref())
+                    .or(item.footer_left.as_deref())
+            })
             .unwrap_or(&self.opts.footer_left);
 
         let mut fx_right = inner_x0 + inner_w - footer_pad_x;
@@ -2838,6 +3113,50 @@ mod tests {
         let leading = compute_matches("/pixel", &items);
         assert_eq!(leading.len(), 1);
         assert_eq!(items[leading[0].item_idx].id.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn sub_items_rank_word_prefix_above_fuzzy_label_and_return_highlight_indices() {
+        let mut proj_open = item("dm", "alpha-market", None);
+        proj_open.sub_items = vec![
+            PickerSubItem {
+                id: Some("tab:1:17".into()),
+                text: "home redesign".into(),
+                prefix: Some("#18".into()),
+                ..Default::default()
+            },
+            PickerSubItem {
+                id: Some("tab:1:19".into()),
+                text: "posthog".into(),
+                prefix: Some("#20".into()),
+                ..Default::default()
+            },
+        ];
+        let closed_fuzzy = item("hb", "homebrew-de", None);
+        let prefix_label = item("rl", "red-ledger", None);
+        let items = vec![closed_fuzzy, proj_open, prefix_label];
+
+        // "red": prefix label (red-ledger, tier 3) > word-prefix sub_item (home redesign, tier 2)
+        // > scattered fuzzy label (homebrew-de, tier 1).
+        let matched = compute_matches("red", &items);
+        let ids: Vec<&str> = matched
+            .iter()
+            .map(|m| items[m.item_idx].id.as_deref().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["rl", "dm", "hb"]);
+        assert_eq!(matched[0].sub_idx, None);
+        assert_eq!(matched[1].sub_idx, Some(0));
+        assert_eq!(matched[1].sub_indices, vec![5, 6, 7]); // "red" inside "home redesign"
+        assert_eq!(matched[2].sub_idx, None);
+
+        // "posthog": matches sub_items[1] directly with exact char indices 0..7.
+        let ph = compute_matches("posthog", &items);
+        assert_eq!(ph.len(), 1);
+        assert_eq!(items[ph[0].item_idx].id.as_deref(), Some("dm"));
+        assert_eq!(ph[0].sub_idx, Some(1));
+        assert_eq!(ph[0].sub_indices, vec![0, 1, 2, 3, 4, 5, 6]);
+        // Ghost completion must not fire on sub_item matches.
+        assert_eq!(ghost_completion("posthog", &ph, &items), None);
     }
 
     #[test]

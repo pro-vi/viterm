@@ -11,6 +11,7 @@ bar visible and interactive), or replaces an already-open picker in place.
   When an item is chosen or a configured key binding fires, `result` is a table:
   * `key` - string name of the action (`"enter"`, or the `name` from `keys`)
   * `id` - the selected item's `id`, or `nil`
+  * `sub_id` - when the row matched via one of its `sub_items`, that sub-item's `id`, or `nil`
   * `label` - the selected item's `label`, or `nil`
   * `query` - the current filter string
   * `index` - 1-based index of the selected item in `items`, or `nil`
@@ -19,6 +20,7 @@ bar visible and interactive), or replaces an already-open picker in place.
   * `label` - required display title
   * `search_text` - optional extra text searched during fuzzy filtering when `label` does not match (and as fallback after a `/` scope separator if `scope_text` is omitted); newline-separated lines are matched independently so entries never cross-match
   * `scope_text` - optional newline-separated text searched only after a `/` scope separator (never during plain queries without `/`)
+  * `sub_items` - optional list of secondary matchable entries `{ id?, text, prefix?, prefix_color?, tag?, right_tag?, right_tag_color?, right?, footer_left? }`. When a query matches a sub-item, its matched characters are highlighted in the detail line (and inline on unselected rows), its fields replace the selected detail line and footer hints, and `result.sub_id` receives its `id`.
   * `tag`, `tag_color` - optional quiet inline label after `label`
   * `right_tag`, `right_tag_color` - optional right-aligned tag
   * `right_text` - optional right-aligned metadata text
