@@ -75,6 +75,7 @@ pub mod card_grid;
 pub mod charselect;
 pub mod clipboard;
 mod event_timing;
+mod key_to_paint;
 pub mod keyevent;
 pub mod modal;
 mod mouseevent;
@@ -512,6 +513,7 @@ pub struct TermWindow {
     created: Instant,
 
     pub last_frame_duration: Duration,
+    key_to_paint: key_to_paint::KeyToPaint,
     last_fps_check_time: Instant,
     num_frames: usize,
     pub fps: f32,
@@ -742,6 +744,7 @@ impl TermWindow {
             last_fps_check_time: Instant::now(),
             num_frames: 0,
             last_frame_duration: Duration::ZERO,
+            key_to_paint: key_to_paint::KeyToPaint::default(),
             fps: 0.,
             config_subscription: None,
             os_parameters: None,

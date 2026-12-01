@@ -473,6 +473,9 @@ impl super::TermWindow {
                             context.set_cursor(None);
                         }
                         if !keycode.is_modifier() {
+                            if is_down {
+                                self.key_to_paint.key_sent(Instant::now());
+                            }
                             context.invalidate();
                         }
 
@@ -777,6 +780,9 @@ impl super::TermWindow {
                         context.set_cursor(None);
                     }
                     if !key.is_modifier() {
+                        if window_key.key_is_down {
+                            self.key_to_paint.key_sent(Instant::now());
+                        }
                         context.invalidate();
                     }
                 }
@@ -805,6 +811,7 @@ impl super::TermWindow {
                     log::error!("failed to send composed text to pane: {err:#}");
                 }
                 self.maybe_scroll_to_bottom_for_input(&pane);
+                self.key_to_paint.key_sent(Instant::now());
                 context.invalidate();
             }
             Key::None => {}
