@@ -17,7 +17,8 @@ bar visible and interactive), or replaces an already-open picker in place.
 * `items` - required. List of item tables:
   * `id` - optional string identifier returned in `result.id`
   * `label` - required display title
-  * `search_text` - optional extra text searched during fuzzy filtering and after a `/` scope separator
+  * `search_text` - optional extra text searched during fuzzy filtering when `label` does not match (and as fallback after a `/` scope separator if `scope_text` is omitted); newline-separated lines are matched independently so entries never cross-match
+  * `scope_text` - optional newline-separated text searched only after a `/` scope separator (never during plain queries without `/`)
   * `tag`, `tag_color` - optional quiet inline label after `label`
   * `right_tag`, `right_tag_color` - optional right-aligned tag
   * `right_text` - optional right-aligned metadata text

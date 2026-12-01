@@ -141,6 +141,7 @@ pub struct PickerItem {
     pub id: Option<String>,
     pub label: String,
     pub search_text: Option<String>,
+    pub scope_text: Option<String>,
     pub tag: Option<String>,
     pub tag_color: Option<RgbaColor>,
     pub right_tag: Option<String>,
@@ -344,14 +345,30 @@ pub fn sanitize_paste_text(raw: &str) -> String {
         .collect()
 }
 
+/// Score `pat` against each non-empty line in `text` independently so letters
+/// from separate aliases or checkout names never combine into false matches.
+fn best_line_score(
+    pat: &nucleo_matcher::pattern::Pattern,
+    text: &str,
+    buf: &mut Vec<char>,
+    matcher: &mut nucleo_matcher::Matcher,
+) -> Option<u32> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| pat.score(Utf32Str::new(line, buf), matcher))
+        .max()
+}
+
 /// Compute filtered and ranked rows for `query`.
 ///
 /// Empty query preserves the caller's exact item ordering (including headers).
 /// Non-empty queries drop headers and rank matches as:
-/// exact label > prefix label > fuzzy label > fuzzy `search_text`.
+/// exact label > prefix label > fuzzy label > fuzzy `search_text` (per-line).
 /// A query containing `/` splits into `label_query/scope_query`, requiring
 /// the left part to match `label` (when non-empty) and the right part to match
-/// `search_text` or `label`.
+/// `scope_text` per-line (falling back to `label` / `search_text` when
+/// `scope_text` is unset). `scope_text` never matches queries without `/`.
 pub fn compute_matches(query: &str, items: &[PickerItem]) -> Vec<MatchedRow> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -391,14 +408,22 @@ pub fn compute_matches(query: &str, items: &[PickerItem]) -> Vec<MatchedRow> {
             let mut label_indices: Vec<u32> = Vec::new();
 
             if let Some(scope_pat) = &scope_pat {
-                let hay = match &item.search_text {
-                    Some(extra) => format!("{} {extra}", item.label),
-                    None => item.label.clone(),
+                let matched_scope = match &item.scope_text {
+                    Some(scope) => best_line_score(scope_pat, scope, &mut buf, matcher).is_some(),
+                    None => {
+                        scope_pat
+                            .score(Utf32Str::new(&item.label, &mut buf), matcher)
+                            .is_some()
+                            || item
+                                .search_text
+                                .as_deref()
+                                .and_then(|extra| {
+                                    best_line_score(scope_pat, extra, &mut buf, matcher)
+                                })
+                                .is_some()
+                    }
                 };
-                if scope_pat
-                    .score(Utf32Str::new(&hay, &mut buf), matcher)
-                    .is_none()
-                {
+                if !matched_scope {
                     continue;
                 }
             }
@@ -425,9 +450,9 @@ pub fn compute_matches(query: &str, items: &[PickerItem]) -> Vec<MatchedRow> {
                         item_idx,
                         label_indices,
                     });
-                } else if scope_pat.is_none() {
+                } else if scope_q.is_none() {
                     if let Some(extra) = &item.search_text {
-                        if let Some(score) = pat.score(Utf32Str::new(extra, &mut buf), matcher) {
+                        if let Some(score) = best_line_score(pat, extra, &mut buf, matcher) {
                             scored.push(Scored {
                                 tier: 0,
                                 score,
@@ -2781,6 +2806,38 @@ mod tests {
         let matched = compute_matches("al/s2", &items);
         assert_eq!(matched.len(), 1);
         assert_eq!(items[matched[0].item_idx].id.as_deref(), Some("dm"));
+    }
+
+    #[test]
+    fn scope_text_only_matches_after_slash_and_lines_do_not_cross_match() {
+        let mut repo_a = item("a", "terminal", Some("pass\nredesign\ndiscord"));
+        repo_a.scope_text = Some("wt pixel-bars\nwt client-orders".to_string());
+        let mut repo_b = item("b", "pico", None);
+        repo_b.scope_text = Some(String::new());
+        let items = vec![repo_a, repo_b];
+
+        // Plain query must not match across lines in search_text or into scope_text.
+        let plain = compute_matches("pico", &items);
+        assert_eq!(plain.len(), 1);
+        assert_eq!(items[plain[0].item_idx].id.as_deref(), Some("b"));
+
+        // Single-line search_text match still works cleanly.
+        let by_tab = compute_matches("discord", &items);
+        assert_eq!(by_tab.len(), 1);
+        assert_eq!(items[by_tab[0].item_idx].id.as_deref(), Some("a"));
+
+        // Slash scope searches scope_text per line without cross-line matches.
+        let scoped_ok = compute_matches("ter/pixel", &items);
+        assert_eq!(scoped_ok.len(), 1);
+        assert_eq!(items[scoped_ok[0].item_idx].id.as_deref(), Some("a"));
+
+        let scoped_cross = compute_matches("ter/pico", &items);
+        assert!(scoped_cross.is_empty());
+
+        // Empty scope_text does not match leading slash scopes.
+        let leading = compute_matches("/pixel", &items);
+        assert_eq!(leading.len(), 1);
+        assert_eq!(items[leading[0].item_idx].id.as_deref(), Some("a"));
     }
 
     #[test]
