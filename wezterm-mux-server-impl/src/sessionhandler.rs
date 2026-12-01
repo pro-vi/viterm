@@ -300,6 +300,7 @@ impl SessionHandler {
         let start = Instant::now();
         let sender = self.to_write_tx.clone();
         let serial = decoded.serial;
+        let pdu_name = decoded.pdu.pdu_name();
 
         if let Some(client_id) = &self.client_id {
             if decoded.pdu.is_user_input() {
@@ -314,7 +315,9 @@ impl SessionHandler {
                     reason: format!("Error: {err:#}"),
                 }),
             };
-            log::trace!("{} processing time {:?}", serial, start.elapsed());
+            let elapsed = start.elapsed();
+            metrics::histogram!("mux.server.pdu", "pdu" => pdu_name).record(elapsed);
+            log::trace!("{} processing time {:?}", serial, elapsed);
             sender.send(DecodedPdu { pdu, serial }).ok();
         };
 

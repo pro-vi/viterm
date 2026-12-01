@@ -50,7 +50,6 @@ mod scrollbar;
 mod selection;
 mod shapecache;
 mod spawn;
-mod stats;
 mod tabbar;
 mod termwindow;
 mod unicode_names;
@@ -1213,9 +1212,9 @@ fn run() -> anyhow::Result<()> {
     // headless mux server.
     config::lua::add_context_setup_func(window_funcs::register);
     config::lua::add_context_setup_func(crate::scripting::register);
-    config::lua::add_context_setup_func(crate::stats::register);
+    config::lua::add_context_setup_func(wezterm_stats::register);
 
-    stats::Stats::init()?;
+    wezterm_stats::Stats::init("gui")?;
     let _saver = umask::UmaskSaver::new();
 
     config::common_init(

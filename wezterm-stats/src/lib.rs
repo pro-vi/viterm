@@ -12,8 +12,6 @@ use std::time::{Duration, Instant};
 use tabout::{tabulate_output, Alignment, Column};
 
 static ENABLE_STAT_PRINT: AtomicBool = AtomicBool::new(true);
-/// Names the process in the line that opens each printed set of tables.
-const ROLE: &str = "gui";
 lazy_static::lazy_static! {
     static ref INNER: Arc<Mutex<Inner>> = make_inner();
 }
@@ -198,7 +196,7 @@ struct Inner {
 }
 
 impl Inner {
-    fn run(inner: Arc<Mutex<Inner>>) {
+    fn run(inner: Arc<Mutex<Inner>>, role: &'static str) {
         let mut last_print = Instant::now();
 
         let rate_cols = vec![
@@ -303,7 +301,7 @@ impl Inner {
                 }
                 seq += 1;
                 let mut out = std::io::stderr().lock();
-                let stamp = stamp_line(ROLE, std::process::id(), started.elapsed(), seq);
+                let stamp = stamp_line(role, std::process::id(), started.elapsed(), seq);
                 writeln!(out, "\n{}", stamp).ok();
                 for (columns, data) in [
                     (&rate_cols, &mut rates),
@@ -353,10 +351,13 @@ impl Stats {
         }
     }
 
-    pub fn init() -> anyhow::Result<()> {
+    /// Installs the recorder and starts printing its tables every
+    /// `periodic_stat_logging` seconds; `role` names the process in the line
+    /// that opens each printed set.
+    pub fn init(role: &'static str) -> anyhow::Result<()> {
         let stats = Self::new();
         let inner = Arc::clone(&stats.inner);
-        std::thread::spawn(move || Inner::run(inner));
+        std::thread::spawn(move || Inner::run(inner, role));
         metrics::set_global_recorder(stats)
             .map_err(|e| anyhow::anyhow!("Failed to set metrics recorder:{}", e))
     }
