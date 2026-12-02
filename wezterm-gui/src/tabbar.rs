@@ -578,7 +578,7 @@ impl TabBarState {
     fn integrated_title_buttons(
         mouse_x: Option<usize>,
         x: &mut usize,
-        config: &ConfigHandle,
+        config: &config::Config,
         items: &mut Vec<TabEntry>,
         line: &mut Line,
         colors: &TabBarColors,
@@ -737,6 +737,33 @@ impl TabBarState {
         right_status: &[String],
         groups: &[TabGroupSpec],
     ) -> Self {
+        Self::build_with_title_fn(
+            title_width,
+            mouse_x,
+            tab_info,
+            colors,
+            config,
+            left_status,
+            right_status,
+            groups,
+            |tab, hover, max_width| compute_tab_title(title_ctx, tab, config, hover, max_width),
+        )
+    }
+
+    fn build_with_title_fn<F>(
+        title_width: usize,
+        mouse_x: Option<usize>,
+        tab_info: &[TabInformation],
+        colors: Option<&TabBarColors>,
+        config: &config::Config,
+        left_status: &[String],
+        right_status: &[String],
+        groups: &[TabGroupSpec],
+        mut resolve_title: F,
+    ) -> Self
+    where
+        F: FnMut(&TabInformation, bool, usize) -> TitleText,
+    {
         // Row 0 is the row the single-row tab bar has always had, and is the
         // only one the retro tab bar can draw. Any further rows exist only
         // when the fancy tab bar is showing more than one.
@@ -787,7 +814,7 @@ impl TabBarState {
                     if tab.is_active {
                         active_tab_no = tab.tab_index;
                     }
-                    compute_tab_title(title_ctx, tab, config, false, config.tab_max_width)
+                    resolve_title(tab, false, config.tab_max_width)
                 })
                 .collect()
         } else {
@@ -937,10 +964,17 @@ impl TabBarState {
             let active = tab_idx == active_tab_no;
             let hover = !active && is_tab_hover(mouse_x, x, tab_title_len);
 
-            // Recompute the title so that it factors in both the hover state
-            // and the adjusted maximum tab width based on available space.
-            let tab_title =
-                compute_tab_title(title_ctx, &tab_info[tab_idx], config, hover, tab_title_len);
+            // In fancy tab bar mode tab_width_max is always config.tab_max_width
+            // and hover styling is painted at render time via Element::hover_colors,
+            // so reusing the first-pass title avoids calling format-tab-title twice
+            // per tab on every rebuild.
+            let tab_title = if config.use_fancy_tab_bar {
+                tab_title.clone()
+            } else {
+                // Recompute the title so that it factors in both the hover state
+                // and the adjusted maximum tab width based on available space.
+                resolve_title(&tab_info[tab_idx], hover, tab_title_len)
+            };
 
             let cell_attrs = if active {
                 &active_cell_attrs
@@ -1239,6 +1273,7 @@ pub fn parse_status_text(text: &str, default_cell: CellAttributes) -> Line {
 #[cfg(test)]
 mod test {
     use super::*;
+    use config::Config;
 
     fn spec(tabs: &[TabId], label: &str) -> TabGroupSpec {
         TabGroupSpec {
@@ -1257,6 +1292,29 @@ mod test {
             label: "philemon".to_string(),
             marks: marks.iter().map(|m| m.to_string()).collect(),
             busy: busy.map(str::to_string),
+        }
+    }
+
+    fn sample_tabs(count: usize) -> Vec<TabInformation> {
+        (0..count)
+            .map(|idx| TabInformation {
+                tab_id: idx,
+                tab_index: idx,
+                is_active: idx == 0,
+                is_last_active: false,
+                active_pane: None,
+                window_id: 0,
+                tab_title: format!("tab-{idx}"),
+            })
+            .collect()
+    }
+
+    fn stub_title(tab: &TabInformation) -> TitleText {
+        let text = format!(" {}: {} ", tab.tab_index + 1, tab.tab_title);
+        TitleText {
+            len: unicode_column_width(&text, None),
+            items: vec![FormatItem::Text(text)],
+            has_indeterminate: false,
         }
     }
 
@@ -1539,5 +1597,65 @@ mod test {
         assert_eq!(bar.folded().len(), 2);
         assert_eq!(bar.folded()[0].strips, vec![green, purple]);
         assert!(bar.folded()[1].strips.is_empty());
+    }
+
+    #[test]
+    fn fancy_tab_bar_computes_each_tab_title_once() {
+        let mut config = Config::default_config();
+        config.use_fancy_tab_bar = true;
+        let tabs = sample_tabs(3);
+        let mut calls = 0usize;
+
+        let state = TabBarState::build_with_title_fn(
+            120,
+            Some(12),
+            &tabs,
+            None,
+            &config,
+            &[],
+            &[],
+            &[],
+            |tab, _hover, _max_width| {
+                calls += 1;
+                stub_title(tab)
+            },
+        );
+
+        assert_eq!(calls, 3);
+        let drawn: Vec<String> = state
+            .items()
+            .iter()
+            .filter(|entry| matches!(entry.item, TabBarItem::Tab { .. }))
+            .map(|entry| entry.title.as_str().to_string())
+            .collect();
+        assert_eq!(drawn, vec![" 1: tab-0 ", " 2: tab-1 ", " 3: tab-2 "]);
+    }
+
+    #[test]
+    fn retro_tab_bar_runs_width_and_hover_passes() {
+        let mut config = Config::default_config();
+        config.use_fancy_tab_bar = false;
+        let tabs = sample_tabs(3);
+        let mut calls = 0usize;
+        let mut saw_hover = false;
+
+        let _state = TabBarState::build_with_title_fn(
+            120,
+            Some(12),
+            &tabs,
+            None,
+            &config,
+            &[],
+            &[],
+            &[],
+            |tab, hover, _max_width| {
+                calls += 1;
+                saw_hover |= hover;
+                stub_title(tab)
+            },
+        );
+
+        assert_eq!(calls, 6);
+        assert!(saw_hover);
     }
 }
