@@ -9,7 +9,10 @@ use crate::os::macos::app::create_app_delegate;
 use crate::screen::{ScreenInfo, Screens};
 use crate::spawn::*;
 use crate::Appearance;
-use cocoa::appkit::{NSApp, NSApplication, NSApplicationActivationPolicyRegular, NSScreen};
+use cocoa::appkit::{
+    NSApp, NSApplication, NSApplicationActivationPolicyAccessory,
+    NSApplicationActivationPolicyRegular, NSApplicationPresentationOptions, NSScreen,
+};
 use cocoa::base::{id, nil};
 use cocoa::foundation::{NSArray, NSInteger};
 use objc::runtime::Object;
@@ -35,7 +38,12 @@ impl Connection {
 
         unsafe {
             let ns_app = NSApp();
-            ns_app.setActivationPolicy_(NSApplicationActivationPolicyRegular);
+            let policy = if crate::connection::start_as_accessory() {
+                NSApplicationActivationPolicyAccessory
+            } else {
+                NSApplicationActivationPolicyRegular
+            };
+            ns_app.setActivationPolicy_(policy);
 
             let delegate = create_app_delegate();
             let () = msg_send![ns_app, setDelegate: delegate];
@@ -164,6 +172,24 @@ impl ConnectionOps for Connection {
     fn hide_application(&self) {
         unsafe {
             let () = msg_send![self.ns_app, hide: self.ns_app];
+        }
+    }
+
+    fn promote_to_regular_application(&self) {
+        unsafe {
+            self.ns_app
+                .setActivationPolicy_(NSApplicationActivationPolicyRegular);
+            let any_simple_fullscreen = self
+                .windows
+                .borrow()
+                .values()
+                .any(|w| w.borrow().is_simple_fullscreen());
+            if any_simple_fullscreen {
+                self.ns_app.setPresentationOptions_(
+                    NSApplicationPresentationOptions::NSApplicationPresentationAutoHideMenuBar
+                        | NSApplicationPresentationOptions::NSApplicationPresentationAutoHideDock,
+                );
+            }
         }
     }
 
