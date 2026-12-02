@@ -216,7 +216,13 @@ impl UserData for GuiWin {
             let mux = Mux::try_get().ok_or_else(|| mlua::Error::external("cannot get Mux!?"))?;
             if let Some(domain) = this.client_domain_arc(&mux) {
                 if let Some(client_domain) = domain.downcast_ref::<ClientDomain>() {
-                    return Ok(client_domain.promote_from_passive());
+                    let promoted = client_domain.promote_from_passive();
+                    if promoted {
+                        if let Some(conn) = Connection::get() {
+                            conn.promote_to_regular_application();
+                        }
+                    }
+                    return Ok(promoted);
                 }
             }
             Ok(false)

@@ -774,6 +774,10 @@ fn run_terminal_gui(opts: StartCommand, default_domain_name: Option<String>) -> 
         return Ok(());
     }
 
+    if wezterm_client::passive::is_passive() {
+        ::window::set_start_as_accessory(true);
+    }
+
     let gui = crate::frontend::try_new()?;
     wezterm_client::passive::spawn_deadline_watchdog();
     let activity = Activity::new();
