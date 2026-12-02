@@ -36,10 +36,8 @@ impl super::TermWindow {
 
     fn leave_ui_item(&mut self, item: &UIItem) {
         match item.item_type {
-            UIItemType::TabBar(_) => {
-                self.update_title_post_status();
-            }
-            UIItemType::CloseTab(_)
+            UIItemType::TabBar(_)
+            | UIItemType::CloseTab(_)
             | UIItemType::AboveScrollThumb
             | UIItemType::BelowScrollThumb
             | UIItemType::ScrollThumb
@@ -239,14 +237,20 @@ impl super::TermWindow {
             );
         }
 
-        if prior_ui_item != ui_item {
+        if should_rebuild_tab_bar_for_mouse_hover(
+            self.config.use_fancy_tab_bar,
+            prior_ui_item.as_ref().map(|item| &item.item_type),
+            ui_item.as_ref().map(|item| &item.item_type),
+        ) {
             self.update_title_post_status();
         }
     }
 
     pub fn mouse_leave_impl(&mut self, context: &dyn WindowOps) {
         self.current_mouse_event = None;
-        self.update_title();
+        if !self.config.use_fancy_tab_bar {
+            self.update_title_post_status();
+        }
         context.set_cursor(Some(CursorIcon::Default));
         context.invalidate();
     }
@@ -1044,10 +1048,93 @@ impl super::TermWindow {
     }
 }
 
+/// Whether moving the pointer between `prior` and `current` UI items requires
+/// rebuilding `TabBarState`.
+///
+/// In the fancy tab bar, hover colors are evaluated at paint time from
+/// `current_mouse_event` via `Element::hover_colors` after `context.invalidate()`,
+/// so hovering across tab bar items needs no tab bar rebuild.
+///
+/// In the retro tab bar, hover cells are baked into `TabBarState::line`, so any
+/// move that enters, leaves, or crosses within a `TabBar` item rebuilds once
+/// (and non-tab-bar UI items such as splits or scrollbars never do).
+fn should_rebuild_tab_bar_for_mouse_hover(
+    use_fancy_tab_bar: bool,
+    prior: Option<&UIItemType>,
+    current: Option<&UIItemType>,
+) -> bool {
+    if use_fancy_tab_bar {
+        return false;
+    }
+    matches!(prior, Some(UIItemType::TabBar(_))) || matches!(current, Some(UIItemType::TabBar(_)))
+}
+
 fn mouse_press_to_tmb(press: &MousePress) -> TMB {
     match press {
         MousePress::Left => TMB::Left,
         MousePress::Right => TMB::Right,
         MousePress::Middle => TMB::Middle,
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn fancy_tab_bar_never_rebuilds_on_hover_transitions() {
+        let tab0 = UIItemType::TabBar(TabBarItem::Tab {
+            tab_idx: 0,
+            active: true,
+        });
+        let tab1 = UIItemType::TabBar(TabBarItem::Tab {
+            tab_idx: 1,
+            active: false,
+        });
+        assert!(!should_rebuild_tab_bar_for_mouse_hover(
+            true,
+            Some(&tab0),
+            Some(&tab1),
+        ));
+        assert!(!should_rebuild_tab_bar_for_mouse_hover(
+            true,
+            Some(&tab0),
+            None,
+        ));
+        assert!(!should_rebuild_tab_bar_for_mouse_hover(
+            true,
+            None,
+            Some(&tab1),
+        ));
+    }
+
+    #[test]
+    fn retro_tab_bar_rebuilds_only_when_hover_touches_tab_bar() {
+        let bar = UIItemType::TabBar(TabBarItem::Tab {
+            tab_idx: 0,
+            active: false,
+        });
+        let thumb = UIItemType::ScrollThumb;
+        assert!(should_rebuild_tab_bar_for_mouse_hover(
+            false,
+            Some(&bar),
+            Some(&bar),
+        ));
+        assert!(should_rebuild_tab_bar_for_mouse_hover(
+            false,
+            Some(&bar),
+            None,
+        ));
+        assert!(should_rebuild_tab_bar_for_mouse_hover(
+            false,
+            None,
+            Some(&bar),
+        ));
+        assert!(!should_rebuild_tab_bar_for_mouse_hover(
+            false,
+            Some(&thumb),
+            None,
+        ));
+        assert!(!should_rebuild_tab_bar_for_mouse_hover(false, None, None));
     }
 }
