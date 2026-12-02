@@ -39,6 +39,26 @@ const DOT_POLY: &[Poly] = &[Poly {
     style: PolyStyle::Fill,
 }];
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, FromDynamic, ToDynamic)]
+pub enum CardGridAnchor {
+    #[default]
+    Center,
+    LeftEdge,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, FromDynamic, ToDynamic)]
+pub enum CardGridLayout {
+    #[default]
+    Grid,
+    List,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, FromDynamic, ToDynamic)]
+pub struct CardGridSegment {
+    pub text: String,
+    pub color: Option<RgbaColor>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, FromDynamic, ToDynamic)]
 pub struct CardGridChip {
     pub label: String,
@@ -52,6 +72,9 @@ pub struct CardGridCard {
     pub id: String,
     pub title: String,
     pub subtitle: Option<String>,
+    pub inline_tag: Option<String>,
+    pub detail_line: Option<String>,
+    pub section: Option<String>,
     pub hint: Option<String>,
     pub state_label: Option<String>,
     pub state_bg_color: Option<RgbaColor>,
@@ -60,6 +83,14 @@ pub struct CardGridCard {
     pub accent_color: Option<RgbaColor>,
     #[dynamic(default)]
     pub dimmed: bool,
+    #[dynamic(default)]
+    pub is_toggle: bool,
+    #[dynamic(default)]
+    pub hidden_when_unfiltered: bool,
+    #[dynamic(default)]
+    pub keep_open: bool,
+    #[dynamic(default)]
+    pub attention_segments: Vec<CardGridSegment>,
     #[dynamic(default)]
     pub chips: Vec<CardGridChip>,
     pub chips_overflow: Option<String>,
@@ -80,6 +111,8 @@ pub struct CardGridHeaderAction {
     pub hint: Option<String>,
     #[dynamic(default)]
     pub keep_open: bool,
+    #[dynamic(default)]
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, FromDynamic, ToDynamic)]
@@ -99,6 +132,10 @@ pub struct CardGridDockItem {
 #[derive(Debug, Clone, Default, PartialEq, FromDynamic, ToDynamic)]
 pub struct CardGridStyle {
     #[dynamic(default)]
+    pub anchor: CardGridAnchor,
+    #[dynamic(default)]
+    pub layout: CardGridLayout,
+    #[dynamic(default)]
     pub shape: PickerShape,
     pub card_shape: Option<PickerShape>,
     pub corner_size: Option<f32>,
@@ -107,6 +144,11 @@ pub struct CardGridStyle {
     pub max_cards_per_page: Option<usize>,
     pub columns: Option<usize>,
     pub card_height: Option<f32>,
+    pub row_padding_x: Option<f32>,
+    pub row_gap: Option<f32>,
+    #[dynamic(default)]
+    pub title_uppercase: bool,
+    pub prompt_icon: Option<String>,
 
     pub title_font: Option<TextStyle>,
     pub title_font_size: Option<f64>,
@@ -140,6 +182,13 @@ pub struct CardGridStyle {
     pub card_fg_color: Option<RgbaColor>,
     pub card_meta_color: Option<RgbaColor>,
     pub card_dimmed_fg_color: Option<RgbaColor>,
+    pub selected_fg_color: Option<RgbaColor>,
+    pub selected_meta_color: Option<RgbaColor>,
+    pub selected_left_border_color: Option<RgbaColor>,
+    pub selected_left_border_width: Option<f32>,
+    pub selected_prefix: Option<String>,
+    pub row_divider_color: Option<RgbaColor>,
+    pub accent_fg_color: Option<RgbaColor>,
 
     pub chip_bg_color: Option<RgbaColor>,
     pub chip_border_color: Option<RgbaColor>,
@@ -148,6 +197,10 @@ pub struct CardGridStyle {
     pub hint_bg_color: Option<RgbaColor>,
     pub hint_border_color: Option<RgbaColor>,
     pub hint_fg_color: Option<RgbaColor>,
+    #[dynamic(default)]
+    pub hint_bracket_keys: bool,
+    #[dynamic(default)]
+    pub hint_plain: bool,
 
     pub button_bg_color: Option<RgbaColor>,
     pub button_hover_bg_color: Option<RgbaColor>,
@@ -264,7 +317,11 @@ fn hint_matches(hint: Option<&str>, ch: char) -> bool {
 fn compute_card_matches(query: &str, cards: &[CardGridCard]) -> Vec<usize> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return (0..cards.len()).collect();
+        return cards
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, card)| (!card.hidden_when_unfiltered).then_some(idx))
+            .collect();
     }
 
     let pattern = matcher_pattern(trimmed);
@@ -274,6 +331,9 @@ fn compute_card_matches(query: &str, cards: &[CardGridCard]) -> Vec<usize> {
         let mut buf = Vec::new();
 
         for (idx, card) in cards.iter().enumerate() {
+            if card.is_toggle {
+                continue;
+            }
             let mut best: Option<u32> = None;
 
             // Title gets a slight bonus so direct workspace name matches rank above chip hits.
@@ -284,6 +344,13 @@ fn compute_card_matches(query: &str, cards: &[CardGridCard]) -> Vec<usize> {
             if let Some(sub) = card.subtitle.as_deref() {
                 if let Some(s) = pattern.score(Utf32Str::new(sub, &mut buf), &mut matcher) {
                     let s = s.saturating_add(16);
+                    best = Some(best.map_or(s, |b| b.max(s)));
+                }
+            }
+
+            if let Some(detail) = card.detail_line.as_deref() {
+                if let Some(s) = pattern.score(Utf32Str::new(detail, &mut buf), &mut matcher) {
+                    let s = s.saturating_add(8);
                     best = Some(best.map_or(s, |b| b.max(s)));
                 }
             }
@@ -334,7 +401,11 @@ impl CardGridModal {
             })
             .unwrap_or(0);
         let per_page = opts.style.max_cards_per_page.unwrap_or(6).max(1);
-        let default_cols = opts.style.columns.unwrap_or(3).clamp(1, 4);
+        let default_cols = if opts.style.layout == CardGridLayout::List {
+            1
+        } else {
+            opts.style.columns.unwrap_or(3).clamp(1, 4)
+        };
         let page = initial_sel / per_page;
 
         Ok(Self {
@@ -452,18 +523,21 @@ impl CardGridModal {
         }
     }
 
-    fn card_result(&self, display_idx: usize) -> Option<CardGridResult> {
+    fn card_result(&self, display_idx: usize) -> Option<(CardGridResult, bool)> {
         self.ensure_matches();
         let matches = self.matches.borrow();
         let card_idx = *matches.as_ref()?.indices.get(display_idx)?;
         let card = self.opts.cards.get(card_idx)?;
-        Some(CardGridResult {
-            kind: "card".to_string(),
-            id: Some(card.id.clone()),
-            action_id: None,
-            query: self.query.borrow().clone(),
-            index: Some(card_idx + 1),
-        })
+        Some((
+            CardGridResult {
+                kind: "card".to_string(),
+                id: Some(card.id.clone()),
+                action_id: None,
+                query: self.query.borrow().clone(),
+                index: Some(card_idx + 1),
+            },
+            card.keep_open,
+        ))
     }
 
     fn card_action_result(&self, display_idx: usize) -> Option<(CardGridResult, bool)> {
@@ -510,8 +584,8 @@ impl CardGridModal {
     }
 
     pub fn activate_card(&self, display_idx: usize, term_window: &mut TermWindow) {
-        if let Some(result) = self.card_result(display_idx) {
-            self.dispatch_result(result, false, term_window);
+        if let Some((result, keep_open)) = self.card_result(display_idx) {
+            self.dispatch_result(result, keep_open, term_window);
         }
     }
 
@@ -702,11 +776,8 @@ impl CardGridModal {
                 let len = self.matches.borrow().as_ref().unwrap().indices.len();
                 if len > 0 {
                     let sel = (*self.selected.borrow()).min(len - 1);
-                    if let Some(result) = self.card_result(sel) {
-                        return KeyOutcome::Emit {
-                            result,
-                            keep_open: false,
-                        };
+                    if let Some((result, keep_open)) = self.card_result(sel) {
+                        return KeyOutcome::Emit { result, keep_open };
                     }
                 } else if self.opts.allow_empty_submit {
                     let q = self.query.borrow().clone();
@@ -789,11 +860,8 @@ impl CardGridModal {
                     })
                 };
                 if let Some(disp) = visible_hit {
-                    if let Some(result) = self.card_result(disp) {
-                        return KeyOutcome::Emit {
-                            result,
-                            keep_open: false,
-                        };
+                    if let Some((result, keep_open)) = self.card_result(disp) {
+                        return KeyOutcome::Emit { result, keep_open };
                     }
                 }
 
@@ -956,10 +1024,1506 @@ impl CardGridModal {
         Ok(())
     }
 
+    fn fit_text_element(
+        term_window: &TermWindow,
+        font: &Rc<LoadedFont>,
+        metrics: &RenderMetrics,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        zindex: i8,
+        text: &str,
+        fg: LinearRgba,
+    ) -> anyhow::Result<ComputedElement> {
+        let cell_w = (metrics.cell_size.width as f32).max(1.0);
+        let char_len = text.chars().count();
+        let mut cols = ((max_w / cell_w).floor().max(1.0) as usize)
+            .saturating_add(4)
+            .min(char_len.max(1));
+        for _ in 0..5 {
+            let shown = if cols >= char_len {
+                text.to_string()
+            } else {
+                truncate_with_ellipsis(text, cols)
+            };
+            let el = PickerModal::compute_text_element(
+                term_window,
+                font,
+                metrics,
+                x,
+                y,
+                max_w,
+                zindex,
+                shown,
+                fg,
+            )?;
+            let w = el.bounds.width();
+            if w <= max_w + 0.5 || cols <= 1 {
+                return Ok(el);
+            }
+            let ratio = (max_w / w).clamp(0.2, 0.95);
+            cols = ((cols as f32 * ratio).floor() as usize)
+                .min(cols - 1)
+                .max(1);
+        }
+        PickerModal::compute_text_element(
+            term_window,
+            font,
+            metrics,
+            x,
+            y,
+            max_w,
+            zindex,
+            truncate_with_ellipsis(text, cols),
+            fg,
+        )
+    }
+
+    fn compute_list_layout(
+        &self,
+        term_window: &mut TermWindow,
+        fonts: &CachedFonts,
+    ) -> anyhow::Result<Vec<ComputedElement>> {
+        let title_metrics = RenderMetrics::with_font_metrics(&fonts.title.metrics());
+        let prompt_metrics = RenderMetrics::with_font_metrics(&fonts.prompt.metrics());
+        let meta_metrics = RenderMetrics::with_font_metrics(&fonts.meta.metrics());
+
+        let dims = term_window.dimensions;
+        let scale = (dims.dpi as f32 / 72.0).max(1.0);
+        let pt = |v: f32| (v * scale).round();
+
+        let style = &self.opts.style;
+        let is_left_edge = style.anchor == CardGridAnchor::LeftEdge;
+        let shape = if is_left_edge {
+            PickerShape::Square
+        } else {
+            style.shape
+        };
+        let card_shape = style.card_shape.unwrap_or(style.shape);
+        let corner_r = pt(style.corner_size.unwrap_or(12.0));
+        let card_corner_r = pt(style.card_corner_size.unwrap_or(10.0));
+        let border_w = pt(1.0).max(1.0);
+        let top_border_w = style.top_border_width.map(pt).unwrap_or(0.0);
+
+        let tab_bar_h = if term_window.show_tab_bar {
+            term_window.tab_bar_pixel_height().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let (top_bar_h, bottom_bar_h) = if term_window.config.tab_bar_at_bottom {
+            (0.0, tab_bar_h)
+        } else {
+            (tab_bar_h, 0.0)
+        };
+        let os_border = term_window.get_os_border();
+        let pane_top = top_bar_h + os_border.top.get() as f32;
+        let pane_bottom = (dims.pixel_height as f32 - bottom_bar_h - os_border.bottom.get() as f32)
+            .max(pane_top + 1.0);
+        let pane_h = (pane_bottom - pane_top).max(1.0);
+        let win_w = dims.pixel_width as f32;
+
+        let def_bg = term_window.config.command_palette_bg_color.to_linear();
+        let def_fg = term_window.config.command_palette_fg_color.to_linear();
+        let scrim_color = rgba_or(
+            style.scrim_color,
+            if is_left_edge {
+                LinearRgba::with_components(0.02, 0.012, 0.043, 0.24)
+            } else {
+                LinearRgba::with_components(0.02, 0.015, 0.04, 0.76)
+            },
+        );
+        let bg_color = rgba_or(style.bg_color, def_bg);
+        let border_color = rgba_or(
+            style.border_color,
+            LinearRgba::with_components(0.17, 0.13, 0.23, 1.0),
+        );
+        let header_bg = rgba_or(style.header_bg_color, bg_color);
+        let header_border = rgba_or(style.header_border_color, border_color);
+        let filter_fg = rgba_or(style.filter_fg_color, def_fg);
+        let placeholder_fg = rgba_or(
+            style.placeholder_color,
+            LinearRgba::with_components(0.43, 0.40, 0.53, 1.0),
+        );
+        let cursor_color = rgba_or(
+            style.cursor_color,
+            LinearRgba::with_components(0.88, 0.11, 0.28, 1.0),
+        );
+        let card_hover_bg = rgba_or(
+            style.card_hover_bg_color,
+            LinearRgba::with_components(0.10, 0.08, 0.16, 1.0),
+        );
+        let card_sel_bg = rgba_or(
+            style.card_selected_bg_color,
+            LinearRgba::with_components(0.13, 0.09, 0.20, 1.0),
+        );
+        let card_sel_border = style.card_selected_border_color.map(|c| c.to_linear());
+        let card_fg = rgba_or(style.card_fg_color, def_fg);
+        let card_meta = rgba_or(style.card_meta_color, placeholder_fg);
+        let card_dim_fg = rgba_or(
+            style.card_dimmed_fg_color,
+            LinearRgba::with_components(0.60, 0.57, 0.70, 1.0),
+        );
+        let selected_fg = rgba_or(style.selected_fg_color, card_fg);
+        let selected_meta = rgba_or(style.selected_meta_color, card_meta);
+        let accent_fg = rgba_or(
+            style.accent_fg_color,
+            card_sel_border.unwrap_or(LinearRgba::with_components(0.65, 0.54, 0.98, 1.0)),
+        );
+        let sel_left_w = style.selected_left_border_width.map(pt).unwrap_or(0.0);
+        let sel_left_color = style.selected_left_border_color.map(|c| c.to_linear());
+        let row_divider = style.row_divider_color.map(|c| c.to_linear());
+        let hint_bg = rgba_or(
+            style.hint_bg_color,
+            LinearRgba::with_components(0.14, 0.10, 0.22, 1.0),
+        );
+        let hint_border = style.hint_border_color.map(|c| c.to_linear());
+        let hint_fg = rgba_or(style.hint_fg_color, card_fg);
+        let footer_bg = rgba_or(style.footer_bg_color, bg_color);
+        let footer_border = rgba_or(style.footer_border_color, header_border);
+        let footer_fg = rgba_or(style.footer_fg_color, placeholder_fg);
+        let footer_key = rgba_or(style.footer_key_color, accent_fg);
+
+        let sel_luma = 0.2126 * card_sel_bg.0 + 0.7152 * card_sel_bg.1 + 0.0722 * card_sel_bg.2;
+        let invert_selected = sel_luma > 0.35;
+
+        let title_line_h = title_metrics.cell_size.height as f32;
+        let prompt_line_h = prompt_metrics.cell_size.height as f32;
+        let meta_line_h = meta_metrics.cell_size.height as f32;
+
+        let desired_w = pt(style
+            .max_width
+            .unwrap_or(if is_left_edge { 308.0 } else { 580.0 }));
+        let modal_w = if is_left_edge {
+            desired_w.min((win_w - pt(60.0)).max(pt(240.0)))
+        } else {
+            desired_w.min((win_w - pt(32.0)).max(pt(300.0)))
+        };
+        let inner_w = if is_left_edge {
+            (modal_w - border_w).max(pt(200.0))
+        } else {
+            (modal_w - 2.0 * border_w).max(pt(200.0))
+        };
+        let inner_left_x = if is_left_edge { 0.0 } else { border_w };
+        let pad_x = pt(12.0);
+        let row_inset_x = pt(style.row_padding_x.unwrap_or(10.0));
+        let row_w = (inner_w - 2.0 * row_inset_x).max(pt(120.0));
+        let row_gap = pt(style.row_gap.unwrap_or(3.0));
+
+        self.ensure_matches();
+        let query_str = self.query.borrow().clone();
+        let filter_active = *self.filter_active.borrow();
+        let total_matches = self.matches.borrow().as_ref().unwrap().indices.len();
+
+        let header_h = (prompt_line_h.max(meta_line_h) + pt(22.0)).max(pt(40.0));
+        let row_h = (title_line_h + meta_line_h + pt(16.0)).max(pt(46.0));
+        let toggle_h = (meta_line_h + pt(14.0)).max(pt(28.0));
+        let div_h = (meta_line_h + pt(10.0)).max(pt(22.0));
+        let list_pad_y = pt(8.0);
+
+        // Compute footer hints up front so we know whether the narrow drawer needs 1 or 2 footer lines.
+        let active_footer_left: Vec<PickerFooterHint>;
+        let active_footer_right: Vec<PickerFooterHint>;
+        if filter_active {
+            let enter_lbl = if total_matches == 0
+                && self.opts.allow_empty_submit
+                && !query_str.trim().is_empty()
+            {
+                "create"
+            } else {
+                "open"
+            };
+            active_footer_left = vec![
+                PickerFooterHint {
+                    key: "↵".to_string(),
+                    label: enter_lbl.to_string(),
+                    color: None,
+                    key_color: None,
+                },
+                PickerFooterHint {
+                    key: "esc".to_string(),
+                    label: "clear".to_string(),
+                    color: None,
+                    key_color: None,
+                },
+            ];
+            active_footer_right = self
+                .opts
+                .footer_right
+                .iter()
+                .filter(|h| !h.key.eq_ignore_ascii_case("esc"))
+                .cloned()
+                .collect();
+        } else {
+            active_footer_left = self.opts.footer_left.clone();
+            active_footer_right = self.opts.footer_right.clone();
+        }
+
+        let measure_hints = |hints: &[PickerFooterHint]| -> anyhow::Result<f32> {
+            let mut total = 0.0f32;
+            for (i, hint) in hints.iter().enumerate() {
+                if i > 0 {
+                    total += pt(10.0);
+                }
+                let ktxt = if style.footer_bracket_keys {
+                    format!("[{}]", hint.key)
+                } else {
+                    hint.key.clone()
+                };
+                let kel = PickerModal::compute_text_element(
+                    term_window,
+                    &fonts.meta,
+                    &meta_metrics,
+                    0.0,
+                    0.0,
+                    pt(120.0),
+                    101,
+                    ktxt,
+                    footer_key,
+                )?;
+                let lel = PickerModal::compute_text_element(
+                    term_window,
+                    &fonts.meta,
+                    &meta_metrics,
+                    0.0,
+                    0.0,
+                    pt(120.0),
+                    101,
+                    hint.label.clone(),
+                    footer_fg,
+                )?;
+                total += kel.bounds.width() + pt(4.0) + lel.bounds.width();
+            }
+            Ok(total)
+        };
+
+        let has_footer = !active_footer_left.is_empty() || !active_footer_right.is_empty();
+        let footer_avail_w = (inner_w - 2.0 * pad_x).max(pt(120.0));
+        let fl_w = measure_hints(&active_footer_left)?;
+        let fr_w = measure_hints(&active_footer_right)?;
+        let footer_two_lines = has_footer
+            && !active_footer_left.is_empty()
+            && !active_footer_right.is_empty()
+            && (fl_w + fr_w + pt(12.0) > footer_avail_w);
+        let footer_h = if !has_footer {
+            0.0
+        } else if footer_two_lines {
+            (2.0 * meta_line_h + pt(20.0)).max(pt(44.0))
+        } else {
+            (meta_line_h + pt(16.0)).max(pt(30.0))
+        };
+
+        let max_per_page_cfg = style.max_cards_per_page.unwrap_or(16).max(1);
+        let pager_reserve = meta_line_h + pt(12.0);
+        let avail_list_h = (pane_h
+            - top_border_w
+            - header_h
+            - footer_h
+            - 2.0 * list_pad_y
+            - div_h
+            - pager_reserve
+            - if is_left_edge { 0.0 } else { pt(36.0) })
+        .max(row_h);
+        let rows_fit = ((avail_list_h + row_gap) / (row_h + row_gap))
+            .floor()
+            .max(1.0) as usize;
+        let per_page = max_per_page_cfg.min(rows_fit).max(1);
+
+        *self.cols_on_screen.borrow_mut() = 1;
+        *self.per_page_on_screen.borrow_mut() = per_page;
+        self.clamp_page_and_selection();
+
+        let matches_borrow = self.matches.borrow();
+        let matched = &matches_borrow.as_ref().unwrap().indices;
+        let selected = *self.selected.borrow();
+        let page = *self.page.borrow();
+        let total_pages = if matched.is_empty() {
+            1
+        } else {
+            matched.len().div_ceil(per_page)
+        };
+        let page_start = page * per_page;
+        let page_end = (page_start + per_page).min(matched.len());
+        let page_count = page_end.saturating_sub(page_start);
+
+        // Compute exact list content height for centered list mode (LeftEdge fills pane_h).
+        let mut content_body_h = if page_count == 0 {
+            (row_h + pt(8.0)).max(pt(54.0))
+        } else {
+            let mut h = 0.0f32;
+            let mut prev_sec: Option<&str> = None;
+            for slot in 0..page_count {
+                let card = &self.opts.cards[matched[page_start + slot]];
+                if let Some(sec) = card.section.as_deref().filter(|s| !s.is_empty()) {
+                    if prev_sec != Some(sec) {
+                        h += div_h;
+                        prev_sec = Some(sec);
+                    }
+                }
+                h += if card.is_toggle { toggle_h } else { row_h };
+                if slot + 1 < page_count {
+                    h += row_gap;
+                }
+            }
+            h
+        };
+        if total_pages > 1 {
+            content_body_h += meta_line_h + pt(12.0);
+        }
+
+        let modal_h = if is_left_edge {
+            pane_h
+        } else {
+            (top_border_w + header_h + 2.0 * list_pad_y + content_body_h + footer_h)
+                .min((pane_h - pt(24.0)).max(header_h + row_h + footer_h))
+        };
+
+        let mut inner_elems: Vec<ComputedElement> = Vec::new();
+        let mut y = top_border_w;
+
+        // ── 1. Prompt Bar (merged filter left + quiet inline `n + New` right) ──
+        inner_elems.push(PickerModal::compute_rect_element(
+            term_window,
+            &fonts.meta,
+            &meta_metrics,
+            inner_left_x,
+            y,
+            inner_w,
+            header_h,
+            100,
+            ElementColors {
+                border: BorderColor {
+                    left: LinearRgba::TRANSPARENT,
+                    right: LinearRgba::TRANSPARENT,
+                    top: LinearRgba::TRANSPARENT,
+                    bottom: header_border,
+                },
+                bg: header_bg.into(),
+                text: LinearRgba::TRANSPARENT.into(),
+            },
+            None,
+            BoxDimension {
+                left: Dimension::Pixels(0.0),
+                right: Dimension::Pixels(0.0),
+                top: Dimension::Pixels(0.0),
+                bottom: Dimension::Pixels(border_w),
+            },
+            None,
+            Some(UIItemType::CardGridFilter),
+        )?);
+
+        // Right inline visible header actions (hidden during filter mode; `hidden = true` actions stay key-only).
+        let mut prompt_right_x = inner_left_x + inner_w - pad_x;
+        if !filter_active {
+            for (idx, hact) in self.opts.header_actions.iter().enumerate().rev() {
+                if hact.hidden {
+                    continue;
+                }
+                let lbl_raw = if style.title_uppercase {
+                    hact.label.to_uppercase()
+                } else {
+                    hact.label.clone()
+                };
+                let key_str = hact.hint.as_deref().map(|h| {
+                    if style.hint_bracket_keys {
+                        format!("[{}]", h)
+                    } else {
+                        h.to_string()
+                    }
+                });
+                let act_h = (meta_line_h + pt(8.0)).max(pt(22.0));
+                let act_y = y + ((header_h - act_h) / 2.0).round();
+                let mut key_el = match key_str {
+                    Some(ks) => Some(PickerModal::compute_text_element(
+                        term_window,
+                        &fonts.meta,
+                        &meta_metrics,
+                        0.0,
+                        act_y + ((act_h - meta_line_h) / 2.0).round(),
+                        pt(40.0),
+                        102,
+                        ks,
+                        accent_fg,
+                    )?),
+                    None => None,
+                };
+                let mut lbl_el = PickerModal::compute_text_element(
+                    term_window,
+                    &fonts.meta,
+                    &meta_metrics,
+                    0.0,
+                    act_y + ((act_h - meta_line_h) / 2.0).round(),
+                    pt(100.0),
+                    102,
+                    lbl_raw,
+                    card_meta,
+                )?;
+                let kw = key_el.as_ref().map_or(0.0, |e| e.bounds.width() + pt(5.0));
+                let act_w = (pt(7.0) + kw + lbl_el.bounds.width() + pt(7.0)).round();
+                let ax = prompt_right_x - act_w;
+                prompt_right_x = ax - pt(6.0);
+
+                // z=101 hoverable hit target pushed AFTER z=100 CardGridFilter -> wins click hit-test.
+                PickerModal::push_panel(
+                    &mut inner_elems,
+                    term_window,
+                    &fonts.meta,
+                    &meta_metrics,
+                    ax,
+                    act_y,
+                    act_w,
+                    act_h,
+                    101,
+                    card_shape,
+                    pt(5.0),
+                    false,
+                    LinearRgba::TRANSPARENT,
+                    Some(card_hover_bg),
+                    0.0,
+                    None,
+                    0.0,
+                    None,
+                    0.0,
+                    None,
+                    0.0,
+                    None,
+                    Some(UIItemType::CardGridHeaderAction(idx)),
+                )?;
+                let mut tx = ax + pt(7.0);
+                if let Some(mut kel) = key_el.take() {
+                    let w = kel.bounds.width();
+                    kel.translate(euclid::vec2(tx, 0.0));
+                    inner_elems.push(kel);
+                    tx += w + pt(5.0);
+                }
+                lbl_el.translate(euclid::vec2(tx, 0.0));
+                inner_elems.push(lbl_el);
+            }
+        }
+
+        // Left prompt icon (custom `>` for statusline or search icon poly).
+        let mut px = inner_left_x + pad_x;
+        if let Some(ico) = style.prompt_icon.as_deref().filter(|s| !s.is_empty()) {
+            let iel = PickerModal::compute_text_element(
+                term_window,
+                &fonts.prompt,
+                &prompt_metrics,
+                px,
+                y + ((header_h - prompt_line_h) / 2.0).round(),
+                pt(20.0),
+                101,
+                ico.to_string(),
+                if filter_active {
+                    accent_fg
+                } else {
+                    placeholder_fg
+                },
+            )?;
+            px += iel.bounds.width() + pt(7.0);
+            inner_elems.push(iel);
+        } else {
+            let icon_sz = pt(12.0);
+            inner_elems.push(PickerModal::compute_poly_element(
+                term_window,
+                &fonts.meta,
+                &meta_metrics,
+                px,
+                y + ((header_h - icon_sz) / 2.0).round(),
+                icon_sz,
+                icon_sz,
+                101,
+                SEARCH_ICON_POLY,
+                1,
+                if filter_active {
+                    accent_fg
+                } else {
+                    placeholder_fg
+                },
+            )?);
+            px += icon_sz + pt(8.0);
+        }
+
+        let prompt_avail_w = (prompt_right_x - px).max(pt(40.0));
+        let prompt_text_y = y + ((header_h - prompt_line_h) / 2.0).round();
+        if !filter_active && query_str.is_empty() {
+            let ph = self
+                .opts
+                .filter_placeholder
+                .as_deref()
+                .unwrap_or("/ filter or new space…");
+            inner_elems.push(Self::fit_text_element(
+                term_window,
+                &fonts.prompt,
+                &prompt_metrics,
+                px,
+                prompt_text_y,
+                prompt_avail_w,
+                101,
+                ph,
+                placeholder_fg,
+            )?);
+        } else {
+            // Keep `/` visible in filter mode so mode transition is unmistakable.
+            let slash_el = PickerModal::compute_text_element(
+                term_window,
+                &fonts.prompt,
+                &prompt_metrics,
+                px,
+                prompt_text_y,
+                pt(16.0),
+                101,
+                "/".to_string(),
+                accent_fg,
+            )?;
+            let slash_w = slash_el.bounds.width();
+            inner_elems.push(slash_el);
+            let qx = px + slash_w + pt(4.0);
+            let q_avail = (prompt_right_x - qx - pt(8.0)).max(pt(16.0));
+            let cursor_x = if query_str.is_empty() {
+                qx
+            } else {
+                let qel = Self::fit_text_element(
+                    term_window,
+                    &fonts.prompt,
+                    &prompt_metrics,
+                    qx,
+                    prompt_text_y,
+                    q_avail,
+                    101,
+                    &query_str,
+                    filter_fg,
+                )?;
+                let cx = (qx + qel.bounds.width() + pt(1.0)).min(prompt_right_x - pt(4.0));
+                inner_elems.push(qel);
+                cx
+            };
+            let cw = match style.cursor_style.unwrap_or(PickerCursorStyle::Bar) {
+                PickerCursorStyle::Bar => pt(2.0).max(2.0),
+                PickerCursorStyle::Block => (prompt_metrics.cell_size.width as f32).max(pt(6.0)),
+            };
+            inner_elems.push(PickerModal::compute_poly_element(
+                term_window,
+                &fonts.prompt,
+                &prompt_metrics,
+                cursor_x,
+                prompt_text_y + pt(1.0),
+                cw,
+                (prompt_line_h - pt(2.0)).max(pt(8.0)),
+                101,
+                SOLID_RECT_POLY,
+                1,
+                cursor_color,
+            )?);
+            if query_str.is_empty() {
+                if let Some(ph) = self.opts.filter_placeholder.as_deref() {
+                    let ph_clean = ph.trim_start_matches('/').trim_start();
+                    let ph_x = cursor_x + cw + pt(5.0);
+                    let ph_avail = (prompt_right_x - ph_x).max(0.0);
+                    if !ph_clean.is_empty() && ph_avail > pt(24.0) {
+                        inner_elems.push(Self::fit_text_element(
+                            term_window,
+                            &fonts.prompt,
+                            &prompt_metrics,
+                            ph_x,
+                            prompt_text_y,
+                            ph_avail,
+                            101,
+                            ph_clean,
+                            placeholder_fg,
+                        )?);
+                    }
+                }
+            }
+        }
+
+        y += header_h + list_pad_y;
+
+        // ── 2. De-Boxed Space List ────────────────────────────────────────
+        let list_bottom_limit = modal_h - footer_h - pt(4.0);
+        let row_x = inner_left_x + row_inset_x;
+
+        if page_count == 0 {
+            let create_row_h = (prompt_line_h + pt(16.0)).max(pt(36.0));
+            if self.opts.allow_empty_submit && !query_str.trim().is_empty() {
+                PickerModal::push_panel(
+                    &mut inner_elems,
+                    term_window,
+                    &fonts.meta,
+                    &meta_metrics,
+                    row_x,
+                    y,
+                    row_w,
+                    create_row_h,
+                    100,
+                    card_shape,
+                    card_corner_r,
+                    false,
+                    card_sel_bg,
+                    None,
+                    if card_sel_border.is_some() {
+                        border_w
+                    } else {
+                        0.0
+                    },
+                    card_sel_border,
+                    0.0,
+                    None,
+                    sel_left_w,
+                    sel_left_color,
+                    0.0,
+                    None,
+                    None,
+                )?;
+                let msg = format!("↵  Create space \"{}\"", query_str.trim());
+                inner_elems.push(Self::fit_text_element(
+                    term_window,
+                    &fonts.prompt,
+                    &prompt_metrics,
+                    row_x + pt(12.0),
+                    y + ((create_row_h - prompt_line_h) / 2.0).round(),
+                    (row_w - pt(24.0)).max(pt(40.0)),
+                    101,
+                    &msg,
+                    selected_fg,
+                )?);
+            } else {
+                let empty_msg = self
+                    .opts
+                    .empty_text
+                    .as_deref()
+                    .unwrap_or("No matching spaces");
+                inner_elems.push(Self::fit_text_element(
+                    term_window,
+                    &fonts.meta,
+                    &meta_metrics,
+                    row_x + pt(12.0),
+                    y + pt(12.0),
+                    (row_w - pt(24.0)).max(pt(40.0)),
+                    101,
+                    empty_msg,
+                    card_meta,
+                )?);
+            }
+        } else {
+            let mut cy = y;
+            let mut prev_sec: Option<&str> = None;
+            let in_pad = pt(10.0) + if row_inset_x < 1.0 { sel_left_w } else { 0.0 };
+            let gutter_w = if style.selected_prefix.is_some() {
+                pt(34.0)
+            } else {
+                pt(22.0)
+            };
+
+            for slot in 0..page_count {
+                let display_idx = page_start + slot;
+                let card_idx = matched[display_idx];
+                let card = &self.opts.cards[card_idx];
+                let is_sel = display_idx == selected;
+
+                // Section divider (`─ parked ────────`) when section changes.
+                if let Some(sec) = card.section.as_deref().filter(|s| !s.is_empty()) {
+                    if prev_sec != Some(sec) {
+                        if cy + div_h > list_bottom_limit {
+                            break;
+                        }
+                        let sec_lbl = if style.footer_bracket_keys {
+                            format!("─ {}", sec.to_lowercase())
+                        } else {
+                            sec.to_uppercase()
+                        };
+                        let div_x = inner_left_x + pad_x;
+                        let div_text_y = cy + ((div_h - meta_line_h) / 2.0).round();
+                        let sel_el = PickerModal::compute_text_element(
+                            term_window,
+                            &fonts.meta,
+                            &meta_metrics,
+                            div_x,
+                            div_text_y,
+                            pt(120.0),
+                            101,
+                            sec_lbl,
+                            placeholder_fg,
+                        )?;
+                        let rule_x = div_x + sel_el.bounds.width() + pt(8.0);
+                        let rule_w = (inner_left_x + inner_w - pad_x - rule_x).max(0.0);
+                        inner_elems.push(sel_el);
+                        if rule_w > pt(8.0) {
+                            inner_elems.push(PickerModal::compute_poly_element(
+                                term_window,
+                                &fonts.meta,
+                                &meta_metrics,
+                                rule_x,
+                                (cy + div_h / 2.0).round(),
+                                rule_w,
+                                border_w,
+                                101,
+                                SOLID_RECT_POLY,
+                                1,
+                                header_border,
+                            )?);
+                        }
+                        cy += div_h;
+                        prev_sec = Some(sec);
+                    }
+                }
+
+                let this_h = if card.is_toggle { toggle_h } else { row_h };
+                if cy + this_h > list_bottom_limit {
+                    break;
+                }
+
+                let row_fg = if is_sel {
+                    selected_fg
+                } else if card.dimmed {
+                    card_dim_fg
+                } else {
+                    card_fg
+                };
+                let row_meta = if is_sel { selected_meta } else { card_meta };
+                let row_accent = if is_sel && invert_selected {
+                    selected_fg
+                } else {
+                    accent_fg
+                };
+
+                // Row background: completely bare when unselected; theme-native highlight ONLY when selected!
+                let (r_bg, r_hover, r_bw, r_bc, r_lw, r_lc, r_dw, r_dc) = if is_sel {
+                    (
+                        card_sel_bg,
+                        None,
+                        if card_sel_border.is_some() {
+                            border_w
+                        } else {
+                            0.0
+                        },
+                        card_sel_border,
+                        sel_left_w,
+                        sel_left_color,
+                        if row_divider.is_some() { border_w } else { 0.0 },
+                        row_divider,
+                    )
+                } else {
+                    (
+                        LinearRgba::TRANSPARENT,
+                        Some(card_hover_bg),
+                        0.0,
+                        None,
+                        sel_left_w,
+                        if sel_left_w > 0.0 {
+                            Some(LinearRgba::TRANSPARENT)
+                        } else {
+                            None
+                        },
+                        if row_divider.is_some() { border_w } else { 0.0 },
+                        row_divider,
+                    )
+                };
+
+                PickerModal::push_panel(
+                    &mut inner_elems,
+                    term_window,
+                    &fonts.meta,
+                    &meta_metrics,
+                    row_x,
+                    cy,
+                    row_w,
+                    this_h,
+                    100,
+                    card_shape,
+                    card_corner_r,
+                    false,
+                    r_bg,
+                    r_hover,
+                    r_bw,
+                    r_bc,
+                    0.0,
+                    None,
+                    r_lw,
+                    r_lc,
+                    r_dw,
+                    r_dc,
+                    Some(UIItemType::CardGridCard(display_idx)),
+                )?;
+
+                if card.is_toggle {
+                    // Compact 1-line quiet fold toggle row (`▸ 4 quiet parked    ↵ show`).
+                    let ty = cy + ((this_h - meta_line_h) / 2.0).round();
+                    let mut tr = row_x + row_w - in_pad;
+                    if let Some(m) = card.meta.as_deref().filter(|s| !s.is_empty()) {
+                        let mut mel = PickerModal::compute_text_element(
+                            term_window,
+                            &fonts.meta,
+                            &meta_metrics,
+                            0.0,
+                            ty,
+                            pt(70.0),
+                            101,
+                            m.to_string(),
+                            row_meta,
+                        )?;
+                        tr -= mel.bounds.width();
+                        mel.translate(euclid::vec2(tr, 0.0));
+                        inner_elems.push(mel);
+                        tr -= pt(8.0);
+                    }
+                    let tl = row_x + in_pad;
+                    inner_elems.push(Self::fit_text_element(
+                        term_window,
+                        &fonts.meta,
+                        &meta_metrics,
+                        tl,
+                        ty,
+                        (tr - tl).max(pt(40.0)),
+                        101,
+                        &card.title,
+                        if is_sel { selected_fg } else { placeholder_fg },
+                    )?);
+                    cy += this_h + row_gap;
+                    continue;
+                }
+
+                // ── Normal 2-line Space Row ──────────────────────────────────
+                let two_line_h = title_line_h + pt(3.0) + meta_line_h;
+                let r1_y = cy + ((this_h - two_line_h) / 2.0).round().max(pt(4.0));
+                let mut r1_left = row_x + in_pad;
+                let mut r1_right = row_x + row_w - in_pad;
+
+                // Gutter (hint key or neutral `·` on HERE; `> [key]` on statusline selected).
+                let gutter_x = r1_left;
+                let has_hint =
+                    !filter_active && card.hint.as_deref().map_or(false, |h| !h.is_empty());
+                if let Some(prefix) = style.selected_prefix.as_deref() {
+                    let gtxt = match (is_sel, has_hint) {
+                        (true, true) => {
+                            format!("{} [{}]", prefix, card.hint.as_deref().unwrap_or(""))
+                        }
+                        (true, false) => prefix.to_string(),
+                        (false, true) => {
+                            format!("  [{}]", card.hint.as_deref().unwrap_or(""))
+                        }
+                        (false, false) => "  ·".to_string(),
+                    };
+                    let gfg = if is_sel {
+                        selected_fg
+                    } else if has_hint {
+                        hint_fg
+                    } else {
+                        placeholder_fg
+                    };
+                    inner_elems.push(PickerModal::compute_text_element(
+                        term_window,
+                        &fonts.meta,
+                        &meta_metrics,
+                        gutter_x,
+                        r1_y + ((title_line_h - meta_line_h) / 2.0).round(),
+                        gutter_w,
+                        101,
+                        gtxt,
+                        gfg,
+                    )?);
+                } else if has_hint {
+                    let h = card.hint.as_deref().unwrap_or("");
+                    if style.hint_plain {
+                        let mut hel = PickerModal::compute_text_element(
+                            term_window,
+                            &fonts.meta,
+                            &meta_metrics,
+                            0.0,
+                            r1_y + ((title_line_h - meta_line_h) / 2.0).round(),
+                            gutter_w,
+                            101,
+                            h.to_string(),
+                            if is_sel && invert_selected {
+                                selected_fg
+                            } else {
+                                hint_fg
+                            },
+                        )?;
+                        hel.translate(euclid::vec2(
+                            gutter_x + ((gutter_w - hel.bounds.width()) / 2.0).max(0.0),
+                            0.0,
+                        ));
+                        inner_elems.push(hel);
+                    } else {
+                        let hb_w = pt(18.0);
+                        let hb_h = (meta_line_h + pt(4.0)).max(pt(18.0));
+                        let hb_y = r1_y + ((title_line_h - hb_h) / 2.0).round();
+                        let hb_r = match card_shape {
+                            PickerShape::Rounded => (hb_h / 2.0).round(),
+                            PickerShape::Slant => pt(4.0),
+                            PickerShape::Square => pt(4.0),
+                        };
+                        Self::push_hint_badge(
+                            &mut inner_elems,
+                            term_window,
+                            &fonts.meta,
+                            &meta_metrics,
+                            gutter_x + ((gutter_w - hb_w) / 2.0).max(0.0),
+                            hb_y,
+                            hb_w,
+                            hb_h,
+                            101,
+                            card_shape,
+                            hb_r,
+                            if hint_border.is_some() { border_w } else { 0.0 },
+                            hint_bg,
+                            hint_border.unwrap_or(LinearRgba::TRANSPARENT),
+                            hint_fg,
+                            h,
+                        )?;
+                    }
+                } else {
+                    let mut dot = PickerModal::compute_text_element(
+                        term_window,
+                        &fonts.meta,
+                        &meta_metrics,
+                        0.0,
+                        r1_y + ((title_line_h - meta_line_h) / 2.0).round(),
+                        gutter_w,
+                        101,
+                        "·".to_string(),
+                        row_meta,
+                    )?;
+                    dot.translate(euclid::vec2(
+                        gutter_x + ((gutter_w - dot.bounds.width()) / 2.0).max(0.0),
+                        0.0,
+                    ));
+                    inner_elems.push(dot);
+                }
+
+                r1_left += gutter_w + pt(6.0);
+                let title_x = r1_left;
+
+                // Right side of Line 1: tab count (`68t`), then per-segment attention (`1! 2✓ 1⚑ 4◌`).
+                if let Some(meta_s) = card.meta.as_deref().filter(|s| !s.is_empty()) {
+                    let mut mel = PickerModal::compute_text_element(
+                        term_window,
+                        &fonts.meta,
+                        &meta_metrics,
+                        0.0,
+                        r1_y + ((title_line_h - meta_line_h) / 2.0).round(),
+                        pt(60.0),
+                        101,
+                        meta_s.to_string(),
+                        row_meta,
+                    )?;
+                    let mw = mel.bounds.width();
+                    if r1_right - mw > r1_left + pt(44.0) {
+                        r1_right -= mw;
+                        mel.translate(euclid::vec2(r1_right, 0.0));
+                        inner_elems.push(mel);
+                        r1_right -= pt(8.0);
+                    }
+                }
+
+                if !card.attention_segments.is_empty() {
+                    for seg in card.attention_segments.iter().rev() {
+                        if seg.text.is_empty() {
+                            continue;
+                        }
+                        let seg_fg = if is_sel && invert_selected {
+                            selected_fg
+                        } else {
+                            rgba_or(seg.color, row_meta)
+                        };
+                        let mut sel_el = PickerModal::compute_text_element(
+                            term_window,
+                            &fonts.meta,
+                            &meta_metrics,
+                            0.0,
+                            r1_y + ((title_line_h - meta_line_h) / 2.0).round(),
+                            pt(48.0),
+                            101,
+                            seg.text.clone(),
+                            seg_fg,
+                        )?;
+                        let sw = sel_el.bounds.width();
+                        if r1_right - sw > r1_left + pt(44.0) {
+                            r1_right -= sw;
+                            sel_el.translate(euclid::vec2(r1_right, 0.0));
+                            inner_elems.push(sel_el);
+                            r1_right -= pt(6.0);
+                        }
+                    }
+                }
+
+                // Title + optional inline `here` tag right beside it.
+                let tag_el = match card.inline_tag.as_deref().filter(|s| !s.is_empty()) {
+                    Some(tag) => Some(PickerModal::compute_text_element(
+                        term_window,
+                        &fonts.meta,
+                        &meta_metrics,
+                        0.0,
+                        r1_y + ((title_line_h - meta_line_h) / 2.0).round(),
+                        pt(50.0),
+                        101,
+                        tag.to_string(),
+                        if is_sel && invert_selected {
+                            selected_meta
+                        } else {
+                            row_accent
+                        },
+                    )?),
+                    None => None,
+                };
+                let tag_reserve = tag_el.as_ref().map_or(0.0, |e| e.bounds.width() + pt(6.0));
+                let title_avail = (r1_right - r1_left - tag_reserve).max(pt(30.0));
+                let title_raw = if style.title_uppercase {
+                    card.title.to_uppercase()
+                } else {
+                    card.title.clone()
+                };
+                let tel = Self::fit_text_element(
+                    term_window,
+                    &fonts.title,
+                    &title_metrics,
+                    r1_left,
+                    r1_y,
+                    title_avail,
+                    101,
+                    &title_raw,
+                    row_fg,
+                )?;
+                let title_w = tel.bounds.width();
+                inner_elems.push(tel);
+                if let Some(mut tg) = tag_el {
+                    let tx = r1_left + title_w + pt(6.0);
+                    if tx + tg.bounds.width() <= r1_right + 1.0 {
+                        tg.translate(euclid::vec2(tx, 0.0));
+                        inner_elems.push(tg);
+                    }
+                }
+
+                // ── Line 2: Detail line (left) + quiet inline Park action (right) ──
+                let r2_y = r1_y + title_line_h + pt(3.0);
+                let mut r2_right = row_x + row_w - in_pad;
+
+                if let (Some(albl), Some(_aid)) = (
+                    card.action_label.as_deref().filter(|s| !s.is_empty()),
+                    card.action_id.as_deref(),
+                ) {
+                    let show_ahint =
+                        !filter_active && is_sel && card.action_hint.as_deref().is_some();
+                    let ahint = card.action_hint.as_deref().unwrap_or("");
+                    let key_part = if show_ahint {
+                        Some(if style.hint_bracket_keys {
+                            format!("[{}]", ahint)
+                        } else {
+                            ahint.to_string()
+                        })
+                    } else {
+                        None
+                    };
+                    let lbl_part = if style.hint_bracket_keys {
+                        albl.to_lowercase()
+                    } else {
+                        albl.to_string()
+                    };
+                    let act_h = (meta_line_h + pt(4.0)).max(pt(16.0));
+                    let act_y = r2_y - pt(2.0);
+                    let mut kel = match key_part {
+                        Some(kp) => Some(PickerModal::compute_text_element(
+                            term_window,
+                            &fonts.meta,
+                            &meta_metrics,
+                            0.0,
+                            r2_y,
+                            pt(36.0),
+                            102,
+                            kp,
+                            row_accent,
+                        )?),
+                        None => None,
+                    };
+                    let mut lel = PickerModal::compute_text_element(
+                        term_window,
+                        &fonts.meta,
+                        &meta_metrics,
+                        0.0,
+                        r2_y,
+                        pt(56.0),
+                        102,
+                        lbl_part,
+                        if is_sel { row_meta } else { placeholder_fg },
+                    )?;
+                    let kw = kel.as_ref().map_or(0.0, |e| e.bounds.width() + pt(4.0));
+                    let act_w = (pt(4.0) + kw + lel.bounds.width() + pt(4.0)).round();
+                    let ax = r2_right - act_w;
+                    r2_right = ax - pt(8.0);
+
+                    // z=101 hit target pushed AFTER z=100 row shell -> wins click hit-test.
+                    PickerModal::push_panel(
+                        &mut inner_elems,
+                        term_window,
+                        &fonts.meta,
+                        &meta_metrics,
+                        ax,
+                        act_y,
+                        act_w,
+                        act_h,
+                        101,
+                        card_shape,
+                        pt(4.0),
+                        false,
+                        LinearRgba::TRANSPARENT,
+                        if is_sel && invert_selected {
+                            None
+                        } else {
+                            Some(card_hover_bg)
+                        },
+                        0.0,
+                        None,
+                        0.0,
+                        None,
+                        0.0,
+                        None,
+                        0.0,
+                        None,
+                        Some(UIItemType::CardGridCardAction(display_idx)),
+                    )?;
+                    let mut tx = ax + pt(4.0);
+                    if let Some(mut k) = kel.take() {
+                        let w = k.bounds.width();
+                        k.translate(euclid::vec2(tx, 0.0));
+                        inner_elems.push(k);
+                        tx += w + pt(4.0);
+                    }
+                    lel.translate(euclid::vec2(tx, 0.0));
+                    inner_elems.push(lel);
+                }
+
+                if let Some(det) = card
+                    .detail_line
+                    .as_deref()
+                    .or(card.subtitle.as_deref())
+                    .filter(|s| !s.is_empty())
+                {
+                    let det_avail = (r2_right - title_x).max(pt(24.0));
+                    inner_elems.push(Self::fit_text_element(
+                        term_window,
+                        &fonts.meta,
+                        &meta_metrics,
+                        title_x,
+                        r2_y,
+                        det_avail,
+                        101,
+                        det,
+                        row_meta,
+                    )?);
+                }
+
+                cy += this_h + row_gap;
+            }
+
+            if total_pages > 1 && cy + meta_line_h + pt(6.0) <= list_bottom_limit {
+                let p_lbl = format!("page {} / {}  ([ / ])", page + 1, total_pages);
+                inner_elems.push(Self::fit_text_element(
+                    term_window,
+                    &fonts.meta,
+                    &meta_metrics,
+                    inner_left_x + pad_x,
+                    cy + pt(2.0),
+                    (inner_w - 2.0 * pad_x).max(pt(60.0)),
+                    101,
+                    &p_lbl,
+                    placeholder_fg,
+                )?);
+            }
+        }
+
+        // ── 3. Dynamic Curated Footer (1 or 2 clean lines) ────────────────
+        if has_footer {
+            let fy_box = modal_h - footer_h;
+            inner_elems.push(PickerModal::compute_rect_element(
+                term_window,
+                &fonts.meta,
+                &meta_metrics,
+                inner_left_x,
+                fy_box,
+                inner_w,
+                footer_h,
+                100,
+                ElementColors {
+                    border: BorderColor {
+                        left: LinearRgba::TRANSPARENT,
+                        right: LinearRgba::TRANSPARENT,
+                        top: footer_border,
+                        bottom: LinearRgba::TRANSPARENT,
+                    },
+                    bg: footer_bg.into(),
+                    text: LinearRgba::TRANSPARENT.into(),
+                },
+                None,
+                BoxDimension {
+                    left: Dimension::Pixels(0.0),
+                    right: Dimension::Pixels(0.0),
+                    top: Dimension::Pixels(border_w),
+                    bottom: Dimension::Pixels(0.0),
+                },
+                None,
+                None,
+            )?);
+
+            let line1_y = if footer_two_lines {
+                fy_box + pt(7.0)
+            } else {
+                fy_box + ((footer_h - meta_line_h) / 2.0).round()
+            };
+            let line2_y = line1_y + meta_line_h + pt(4.0);
+
+            let mut fx = inner_left_x + pad_x;
+            let fmax_x = inner_left_x + inner_w - pad_x;
+            for hint in &active_footer_left {
+                let ktxt = if style.footer_bracket_keys {
+                    format!("[{}]", hint.key)
+                } else {
+                    hint.key.clone()
+                };
+                let kel = PickerModal::compute_text_element(
+                    term_window,
+                    &fonts.meta,
+                    &meta_metrics,
+                    fx,
+                    line1_y,
+                    pt(100.0),
+                    101,
+                    ktxt,
+                    rgba_or(hint.key_color, footer_key),
+                )?;
+                let kw = kel.bounds.width();
+                let lel = PickerModal::compute_text_element(
+                    term_window,
+                    &fonts.meta,
+                    &meta_metrics,
+                    fx + kw + pt(4.0),
+                    line1_y,
+                    pt(100.0),
+                    101,
+                    hint.label.clone(),
+                    rgba_or(hint.color, footer_fg),
+                )?;
+                let item_w = kw + pt(4.0) + lel.bounds.width();
+                if fx + item_w > fmax_x + 1.0 {
+                    break;
+                }
+                inner_elems.push(kel);
+                inner_elems.push(lel);
+                fx += item_w + pt(10.0);
+            }
+
+            if footer_two_lines {
+                let mut rx = inner_left_x + pad_x;
+                for hint in &active_footer_right {
+                    let ktxt = if style.footer_bracket_keys {
+                        format!("[{}]", hint.key)
+                    } else {
+                        hint.key.clone()
+                    };
+                    let kel = PickerModal::compute_text_element(
+                        term_window,
+                        &fonts.meta,
+                        &meta_metrics,
+                        rx,
+                        line2_y,
+                        pt(100.0),
+                        101,
+                        ktxt,
+                        rgba_or(hint.key_color, footer_key),
+                    )?;
+                    let kw = kel.bounds.width();
+                    let lel = PickerModal::compute_text_element(
+                        term_window,
+                        &fonts.meta,
+                        &meta_metrics,
+                        rx + kw + pt(4.0),
+                        line2_y,
+                        pt(100.0),
+                        101,
+                        hint.label.clone(),
+                        rgba_or(hint.color, footer_fg),
+                    )?;
+                    let item_w = kw + pt(4.0) + lel.bounds.width();
+                    if rx + item_w > fmax_x + 1.0 {
+                        break;
+                    }
+                    inner_elems.push(kel);
+                    inner_elems.push(lel);
+                    rx += item_w + pt(10.0);
+                }
+            } else {
+                let mut frx = fmax_x;
+                for hint in active_footer_right.iter().rev() {
+                    let mut lel = PickerModal::compute_text_element(
+                        term_window,
+                        &fonts.meta,
+                        &meta_metrics,
+                        0.0,
+                        line1_y,
+                        pt(100.0),
+                        101,
+                        hint.label.clone(),
+                        rgba_or(hint.color, footer_fg),
+                    )?;
+                    frx -= lel.bounds.width();
+                    lel.translate(euclid::vec2(frx, 0.0));
+                    inner_elems.push(lel);
+                    frx -= pt(4.0);
+
+                    let ktxt = if style.footer_bracket_keys {
+                        format!("[{}]", hint.key)
+                    } else {
+                        hint.key.clone()
+                    };
+                    let mut kel = PickerModal::compute_text_element(
+                        term_window,
+                        &fonts.meta,
+                        &meta_metrics,
+                        0.0,
+                        line1_y,
+                        pt(100.0),
+                        101,
+                        ktxt,
+                        rgba_or(hint.key_color, footer_key),
+                    )?;
+                    frx -= kel.bounds.width();
+                    kel.translate(euclid::vec2(frx, 0.0));
+                    inner_elems.push(kel);
+                    frx -= pt(10.0);
+                }
+            }
+        }
+
+        // ── Assemble layers: Scrim (98) -> Drawer/Modal shell (99) -> Inner (100/101/102) ──
+        let (modal_x, modal_y) = if is_left_edge {
+            (os_border.left.get() as f32, pane_top)
+        } else {
+            let mx = ((win_w - modal_w) / 2.0).round().max(pt(8.0));
+            let my = (pane_top + ((pane_h - modal_h) * 0.36).max(pt(12.0)))
+                .min((pane_bottom - modal_h - pt(10.0)).max(pane_top + pt(6.0)))
+                .round();
+            (mx, my)
+        };
+
+        let mut out: Vec<ComputedElement> = Vec::with_capacity(inner_elems.len() + 4);
+
+        // Layer 0: Scrim over panes (leaves tab bar uncovered and clickable; clicking right side dismisses drawer).
+        out.push(PickerModal::compute_rect_element(
+            term_window,
+            &fonts.meta,
+            &meta_metrics,
+            0.0,
+            pane_top,
+            win_w,
+            pane_h,
+            98,
+            ElementColors {
+                border: BorderColor::default(),
+                bg: scrim_color.into(),
+                text: LinearRgba::TRANSPARENT.into(),
+            },
+            None,
+            BoxDimension::default(),
+            None,
+            Some(UIItemType::CardGridScrim),
+        )?);
+
+        // Layer 1: Outer shell.
+        if is_left_edge {
+            // Note: box_model draws right border using border.left width; paint
+            // the 1px right edge and optional top accent bar as dedicated rects.
+            out.push(PickerModal::compute_rect_element(
+                term_window,
+                &fonts.meta,
+                &meta_metrics,
+                modal_x,
+                modal_y,
+                modal_w,
+                modal_h,
+                99,
+                ElementColors {
+                    border: BorderColor::default(),
+                    bg: bg_color.into(),
+                    text: LinearRgba::TRANSPARENT.into(),
+                },
+                None,
+                BoxDimension::default(),
+                None,
+                Some(UIItemType::CardGridModal),
+            )?);
+            out.push(PickerModal::compute_poly_element(
+                term_window,
+                &fonts.meta,
+                &meta_metrics,
+                modal_x + modal_w - border_w,
+                modal_y,
+                border_w,
+                modal_h,
+                100,
+                SOLID_RECT_POLY,
+                1,
+                border_color,
+            )?);
+            if top_border_w > 0.0 {
+                if let Some(tcol) = style.top_border_color {
+                    out.push(PickerModal::compute_poly_element(
+                        term_window,
+                        &fonts.meta,
+                        &meta_metrics,
+                        modal_x,
+                        modal_y,
+                        modal_w,
+                        top_border_w,
+                        101,
+                        SOLID_RECT_POLY,
+                        1,
+                        tcol.to_linear(),
+                    )?);
+                }
+            }
+        } else {
+            PickerModal::push_panel(
+                &mut out,
+                term_window,
+                &fonts.meta,
+                &meta_metrics,
+                modal_x,
+                modal_y,
+                modal_w,
+                modal_h,
+                99,
+                shape,
+                corner_r,
+                false,
+                bg_color,
+                None,
+                border_w,
+                Some(border_color),
+                top_border_w,
+                style.top_border_color.map(|c| c.to_linear()),
+                0.0,
+                None,
+                0.0,
+                None,
+                Some(UIItemType::CardGridModal),
+            )?;
+        }
+
+        let shift = euclid::vec2(modal_x, modal_y);
+        for mut el in inner_elems {
+            el.translate(shift);
+            out.push(el);
+        }
+
+        Ok(out)
+    }
+
     fn compute(&self, term_window: &mut TermWindow) -> anyhow::Result<Vec<ComputedElement>> {
         self.resolve_fonts(term_window)?;
         let fonts_borrow = self.fonts.borrow();
         let fonts = fonts_borrow.as_ref().unwrap();
+
+        if self.opts.style.layout == CardGridLayout::List {
+            return self.compute_list_layout(term_window, fonts);
+        }
 
         let title_metrics = RenderMetrics::with_font_metrics(&fonts.title.metrics());
         let prompt_metrics = RenderMetrics::with_font_metrics(&fonts.prompt.metrics());
@@ -2611,6 +4175,7 @@ mod tests {
                     label: "Refresh".to_string(),
                     hint: Some("r".to_string()),
                     keep_open: false,
+                    hidden: false,
                 },
             ],
             dock_items: vec![
@@ -2864,5 +4429,87 @@ mod tests {
         assert!(modal.paste_text_pure("  my-space\nsecond line\x07"));
         assert!(*modal.filter_active.borrow());
         assert_eq!(*modal.query.borrow(), "my-space");
+    }
+
+    #[test]
+    fn folded_cards_stay_hidden_unfiltered_but_surface_when_filtering() {
+        let mut open = sample_card("win:0", "default", None);
+        open.detail_line = Some("bootstrap 5 · viterm 4".to_string());
+
+        let mut toggle = sample_card("__quiet_fold__", "▸ 3 quiet parked", None);
+        toggle.is_toggle = true;
+        toggle.keep_open = true;
+        toggle.section = Some("parked".to_string());
+
+        let mut folded = sample_card("win:3", "notes-scratch", Some("g"));
+        folded.hidden_when_unfiltered = true;
+        folded.detail_line = Some("wiki 6 · drafts 3".to_string());
+        folded.section = Some("parked".to_string());
+
+        let mut opts = sample_opts(vec![open, toggle, folded]);
+        opts.style.anchor = CardGridAnchor::LeftEdge;
+        opts.style.layout = CardGridLayout::List;
+        opts.header_actions = vec![CardGridHeaderAction {
+            id: "reload_gui".to_string(),
+            label: "Reload".to_string(),
+            hint: Some("r".to_string()),
+            keep_open: false,
+            hidden: true,
+        }];
+
+        let modal = CardGridModal::new(opts).unwrap();
+        assert_eq!(*modal.cols_on_screen.borrow(), 1);
+        // Unfiltered: folded card is excluded and its hint 'g' cannot fire.
+        assert_eq!(modal.matches.borrow().as_ref().unwrap().indices, vec![0, 1]);
+        assert_eq!(
+            modal.handle_key_pure(KeyCode::Char('g'), KeyModifiers::NONE),
+            KeyOutcome::Ignored
+        );
+
+        // Hidden header action 'r' still dispatches in hint mode.
+        assert_eq!(
+            modal.handle_key_pure(KeyCode::Char('r'), KeyModifiers::NONE),
+            KeyOutcome::Emit {
+                result: CardGridResult {
+                    kind: "header_action".to_string(),
+                    id: Some("reload_gui".to_string()),
+                    action_id: None,
+                    query: String::new(),
+                    index: Some(1),
+                },
+                keep_open: false,
+            }
+        );
+
+        // Down arrow moves to toggle (1-col list), Enter emits keep_open = true.
+        assert_eq!(
+            modal.handle_key_pure(KeyCode::DownArrow, KeyModifiers::NONE),
+            KeyOutcome::Redraw
+        );
+        assert_eq!(*modal.selected.borrow(), 1);
+        assert_eq!(
+            modal.handle_key_pure(KeyCode::Enter, KeyModifiers::NONE),
+            KeyOutcome::Emit {
+                result: CardGridResult {
+                    kind: "card".to_string(),
+                    id: Some("__quiet_fold__".to_string()),
+                    action_id: None,
+                    query: String::new(),
+                    index: Some(2),
+                },
+                keep_open: true,
+            }
+        );
+
+        // Filtering skips toggle and matches folded card via detail_line ("wiki").
+        modal.handle_key_pure(KeyCode::Char('/'), KeyModifiers::NONE);
+        for ch in "wiki".chars() {
+            modal.handle_key_pure(KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        assert_eq!(modal.matches.borrow().as_ref().unwrap().indices, vec![2]);
+
+        // Esc clears filter and restores folded unfiltered view.
+        modal.handle_key_pure(KeyCode::Escape, KeyModifiers::NONE);
+        assert_eq!(modal.matches.borrow().as_ref().unwrap().indices, vec![0, 1]);
     }
 }

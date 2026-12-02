@@ -23,13 +23,14 @@ place.
 * `initial_selected_id` - optional card `id` to highlight initially
 * `allow_empty_submit` - optional boolean; when `true`, pressing `Enter` with zero matching cards and a non-empty query emits `kind = "empty_submit"`
 * `dock_title` - optional label for the bottom dock strip
-* `cards` - list of card tables `{ id, title, subtitle?, hint?, state_label?, state_bg_color?, state_fg_color?, meta?, accent_color?, dimmed?, chips?, chips_overflow?, footer?, footer_color?, action_label?, action_id?, action_hint?, action_keep_open?, search_text? }`
+* `cards` - list of card tables `{ id, title, subtitle?, inline_tag?, detail_line?, section?, hint?, state_label?, state_bg_color?, state_fg_color?, meta?, accent_color?, dimmed?, is_toggle?, hidden_when_unfiltered?, keep_open?, attention_segments?, chips?, chips_overflow?, footer?, footer_color?, action_label?, action_id?, action_hint?, action_keep_open?, search_text? }`
+  * `attention_segments` - optional list of `{ text, color? }` rendered in `List` layout
   * `chips` - optional list of `{ label, dot_color?, accent?, accent_color? }`
-* `header_actions` - optional list of `{ id, label, hint?, keep_open? }`
+* `header_actions` - optional list of `{ id, label, hint?, keep_open?, hidden? }`
 * `dock_items` - optional list of `{ id, title, hint?, status_label?, status_color?, meta?, footer?, footer_color?, dimmed? }`
 * `keys` - optional list of `{ key, mods?, name, keep_open? }` custom bindings
 * `footer_left`, `footer_right` - optional lists of `{ key, label, color?, key_color? }` hints
-* `style` - optional table controlling `shape` / `card_shape` (`"Rounded"`, `"Slant"`, `"Square"`), radii, `max_width`, `max_cards_per_page`, `columns`, `card_height`, fonts, and colors.
+* `style` - optional table controlling `anchor` (`"Center"` | `"LeftEdge"`), `layout` (`"Grid"` | `"List"`), `shape` / `card_shape` (`"Rounded"`, `"Slant"`, `"Square"`), radii, `max_width`, `max_cards_per_page`, `columns`, `card_height`, `row_padding_x`, `row_gap`, `title_uppercase`, `prompt_icon`, `selected_prefix`, `selected_left_border_*`, `row_divider_color`, `hint_plain`, `hint_bracket_keys`, `footer_bracket_keys`, fonts, and colors.
 
 Built-in controls: in default hint mode, single-character hints activate cards,
 selected card actions, header actions, or dock items immediately; `/` enters
