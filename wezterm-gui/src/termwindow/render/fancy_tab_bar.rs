@@ -720,6 +720,24 @@ pub struct TabBarFit {
     pub tabs_per_row: Vec<usize>,
 }
 
+/// Returns true when the tab bar fit report changed in a way that can affect
+/// a config's row-count decision (`rows`, `rows_min`, or item count), or when
+/// a fit report first becomes available after invalidation.
+pub(crate) fn tab_bar_fit_layout_changed(
+    prev: Option<&TabBarFit>,
+    next: Option<&TabBarFit>,
+) -> bool {
+    match (prev, next) {
+        (None, Some(_)) => true,
+        (Some(a), Some(b)) => {
+            let a_items: usize = a.tabs_per_row.iter().sum();
+            let b_items: usize = b.tabs_per_row.iter().sum();
+            a.rows != b.rows || a.rows_min != b.rows_min || a_items != b_items
+        }
+        _ => false,
+    }
+}
+
 /// The tab with its title cut to `cells` cells, the last two being an
 /// ellipsis and a space. A title that already fits is returned unchanged. A
 /// folded tab group's item is cut by `GroupTitle::fit`, which shortens its
@@ -887,6 +905,28 @@ impl crate::TermWindow {
         self.fancy_tab_bar.take();
     }
 
+    pub(crate) fn tab_bar_fit_is_current(&self) -> bool {
+        let Some(fit) = self.tab_bar_fit.as_ref() else {
+            return false;
+        };
+        if fit.rows != self.effective_tab_bar_rows() {
+            return false;
+        }
+        let fit_items: usize = fit.tabs_per_row.iter().sum();
+        let bar_items = self
+            .tab_bar
+            .items()
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.item,
+                    TabBarItem::Tab { .. } | TabBarItem::TabGroup { .. }
+                )
+            })
+            .count();
+        fit_items == bar_items
+    }
+
     /// The tab bar, how it fitted its tabs, and the open tab group popup laid
     /// out against it, if one is open.
     pub fn build_fancy_tab_bar(
@@ -909,7 +949,7 @@ impl crate::TermWindow {
             .cloned()
             .unwrap_or_else(TabBarColors::default);
 
-        let rows = self.config.tab_bar_rows.max(1);
+        let rows = self.effective_tab_bar_rows();
         // One left and one right status bucket per row; only the first is
         // reachable when the bar is a single row.
         let mut row_left_status: Vec<Vec<Element>> = vec![vec![]; rows];
@@ -2520,5 +2560,56 @@ mod test {
         let outer_at_bottom = slant.corner_x * (TAB_BORDER / h);
         assert!(sl_outer.left + inner_run > outer_at_top);
         assert!(sl_outer.left > outer_at_bottom);
+    }
+
+    #[test]
+    fn tab_bar_fit_layout_changed_detects_row_and_item_transitions_only() {
+        let base = TabBarFit {
+            rows: 2,
+            rows_min: Some(2),
+            rows_full: Some(3),
+            title_width: 18,
+            tabs_per_row: vec![10, 8],
+        };
+        assert!(!tab_bar_fit_layout_changed(None, None));
+        assert!(tab_bar_fit_layout_changed(None, Some(&base)));
+        assert!(!tab_bar_fit_layout_changed(Some(&base), None));
+        assert!(!tab_bar_fit_layout_changed(Some(&base), Some(&base)));
+
+        // Cosmetic width/rows_full shifts do not schedule extra status ticks.
+        let title_shifted = TabBarFit {
+            title_width: 16,
+            rows_full: Some(4),
+            ..base.clone()
+        };
+        assert!(!tab_bar_fit_layout_changed(
+            Some(&base),
+            Some(&title_shifted)
+        ));
+
+        // Row count, minimum rows, or total item count changes do notify.
+        let rows_changed = TabBarFit {
+            rows: 3,
+            ..base.clone()
+        };
+        assert!(tab_bar_fit_layout_changed(Some(&base), Some(&rows_changed)));
+
+        let rows_min_changed = TabBarFit {
+            rows_min: Some(3),
+            ..base.clone()
+        };
+        assert!(tab_bar_fit_layout_changed(
+            Some(&base),
+            Some(&rows_min_changed)
+        ));
+
+        let items_changed = TabBarFit {
+            tabs_per_row: vec![10, 7],
+            ..base.clone()
+        };
+        assert!(tab_bar_fit_layout_changed(
+            Some(&base),
+            Some(&items_changed)
+        ));
     }
 }
