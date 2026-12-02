@@ -27,9 +27,11 @@ group's tabs drawn as the tab bar draws tabs; see
 holds, and the tab numbers do not change: key assignments such as
 `ActivateTab` reach every tab as before.
 
-Each call replaces the groups set before; an empty list removes them all. The
-groups are kept for this window only, until the window closes. Calling it again
-with the same groups does not redraw the tab bar.
+Each call replaces the groups set before for this mux window; an empty list
+removes them all. The groups are cached per mux window until that mux window
+closes, so switching workspaces in the same GUI window restores each
+workspace's groups immediately without waiting for `update-status`. Calling it
+again with the same groups does not redraw the tab bar.
 
 ```lua
 wezterm.on('update-status', function(window)

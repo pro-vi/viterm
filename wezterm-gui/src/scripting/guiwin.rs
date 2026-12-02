@@ -125,7 +125,10 @@ impl UserData for GuiWin {
         );
         methods.add_method("set_tab_groups", |_, this, groups: mlua::Value| {
             let groups = parse_tab_groups(groups)?;
-            this.window.notify(TermWindowNotif::SetTabGroups(groups));
+            this.window.notify(TermWindowNotif::SetTabGroups {
+                mux_window_id: this.mux_window_id,
+                groups,
+            });
             Ok(())
         });
         methods.add_method("set_left_status", |_, this, status: String| {

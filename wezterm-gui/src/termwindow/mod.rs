@@ -126,7 +126,10 @@ pub enum TermWindowNotif {
     },
     SetLeftStatus(String),
     SetRightStatus(String),
-    SetTabGroups(Vec<crate::tabbar::TabGroupSpec>),
+    SetTabGroups {
+        mux_window_id: MuxWindowId,
+        groups: Vec<crate::tabbar::TabGroupSpec>,
+    },
     ToggleTabGroupPopup(Sender<bool>),
     TabGroupLastActive(usize, Sender<usize>),
     GetDimensions(Sender<(Dimensions, WindowState)>),
@@ -404,8 +407,9 @@ pub struct TermWindow {
     fancy_tab_bar: Option<box_model::ComputedElement>,
     pub right_status: String,
     pub left_status: String,
-    /// The groups `window:set_tab_groups` asked the tab bar to fold.
-    tab_groups: Vec<crate::tabbar::TabGroupSpec>,
+    /// The groups `window:set_tab_groups` asked the tab bar to fold, keyed by
+    /// mux window so switching workspaces keeps each window's groups intact.
+    tab_groups: HashMap<MuxWindowId, Vec<crate::tabbar::TabGroupSpec>>,
     /// Monotonic activation stamp per tab id, so clicking or stepping into a
     /// folded group returns to whichever tab in that group was active last.
     tab_last_active: HashMap<TabId, u64>,
@@ -736,7 +740,7 @@ impl TermWindow {
             fancy_tab_bar: None,
             right_status: String::new(),
             left_status: String::new(),
-            tab_groups: vec![],
+            tab_groups: HashMap::new(),
             tab_last_active: HashMap::new(),
             tab_activation_seq: 0,
             last_observed_active_tab: None,
@@ -1191,9 +1195,20 @@ impl TermWindow {
                     self.schedule_next_status_update();
                 }
             }
-            TermWindowNotif::SetTabGroups(groups) => {
-                if groups != self.tab_groups {
-                    self.tab_groups = groups;
+            TermWindowNotif::SetTabGroups {
+                mux_window_id,
+                groups,
+            } => {
+                let current_mux_window_id = self.mux_window_id;
+                let mux = Mux::get();
+                self.tab_groups.retain(|&id, _| {
+                    id == current_mux_window_id
+                        || id == mux_window_id
+                        || mux.get_window(id).is_some()
+                });
+                if set_tab_groups_for_window(&mut self.tab_groups, mux_window_id, groups)
+                    && mux_window_id == current_mux_window_id
+                {
                     self.update_title_post_status();
                 }
             }
@@ -1387,6 +1402,8 @@ impl TermWindow {
                 self.invalidate_modal();
 
                 let mux = Mux::get();
+                self.tab_groups
+                    .retain(|&id, _| id == mux_window_id || mux.get_window(id).is_some());
                 if let Some(window) = mux.get_window(self.mux_window_id) {
                     for tab in window.iter_tabs() {
                         tab.resize(self.terminal_size);
@@ -2215,7 +2232,7 @@ impl TermWindow {
             // Only the fancy tab bar draws a group as one item and opens its
             // popup; with the retro tab bar, or none, every tab is drawn.
             if self.config.use_fancy_tab_bar && self.config.enable_tab_bar {
-                &self.tab_groups
+                self.active_tab_groups()
             } else {
                 &[]
             },
@@ -3832,6 +3849,10 @@ impl TermWindow {
         self.update_title();
     }
 
+    fn active_tab_groups(&self) -> &[crate::tabbar::TabGroupSpec] {
+        tab_groups_for_window(&self.tab_groups, self.mux_window_id)
+    }
+
     fn resolve_search_pattern(&self, pattern: Pattern, pane: &Arc<dyn Pane>) -> MuxPattern {
         match pattern {
             Pattern::CaseSensitiveString(s) => MuxPattern::CaseSensitiveString(s),
@@ -3862,5 +3883,50 @@ impl Drop for TermWindow {
                 fe.forget_known_window(&window);
             }
         }
+    }
+}
+
+fn tab_groups_for_window<T>(
+    map: &HashMap<MuxWindowId, Vec<T>>,
+    mux_window_id: MuxWindowId,
+) -> &[T] {
+    map.get(&mux_window_id).map(Vec::as_slice).unwrap_or(&[])
+}
+
+fn set_tab_groups_for_window<T: PartialEq>(
+    map: &mut HashMap<MuxWindowId, Vec<T>>,
+    mux_window_id: MuxWindowId,
+    groups: Vec<T>,
+) -> bool {
+    if groups.is_empty() {
+        return map.remove(&mux_window_id).is_some();
+    }
+    if map.get(&mux_window_id) == Some(&groups) {
+        return false;
+    }
+    map.insert(mux_window_id, groups);
+    true
+}
+
+#[cfg(test)]
+mod tab_groups_cache_tests {
+    use super::*;
+
+    #[test]
+    fn tab_groups_cache_is_isolated_per_mux_window() {
+        let mut cache: HashMap<MuxWindowId, Vec<&str>> = HashMap::new();
+        assert!(set_tab_groups_for_window(&mut cache, 1, vec!["alpha"]));
+        assert!(!set_tab_groups_for_window(&mut cache, 1, vec!["alpha"]));
+        assert!(set_tab_groups_for_window(&mut cache, 2, vec!["beta"]));
+
+        assert_eq!(tab_groups_for_window(&cache, 1), &["alpha"]);
+        assert_eq!(tab_groups_for_window(&cache, 2), &["beta"]);
+        assert!(tab_groups_for_window(&cache, 3).is_empty());
+
+        // Clearing one mux window leaves the other workspace's groups intact.
+        assert!(set_tab_groups_for_window(&mut cache, 1, vec![]));
+        assert!(!set_tab_groups_for_window(&mut cache, 1, vec![]));
+        assert!(tab_groups_for_window(&cache, 1).is_empty());
+        assert_eq!(tab_groups_for_window(&cache, 2), &["beta"]);
     }
 }
