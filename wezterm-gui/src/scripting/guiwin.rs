@@ -353,6 +353,10 @@ impl UserData for GuiWin {
                 Ok(())
             },
         );
+        methods.add_method("redraw_tab_bar", |_, this, _: ()| {
+            this.window.notify(TermWindowNotif::RedrawTabBar);
+            Ok(())
+        });
         methods.add_async_method("get_dimensions", |_, this, _: ()| async move {
             let (tx, rx) = smol::channel::bounded(1);
             this.window.notify(TermWindowNotif::GetDimensions(tx));

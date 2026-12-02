@@ -175,6 +175,7 @@ pub enum TermWindowNotif {
         width: usize,
         height: usize,
     },
+    RedrawTabBar,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1548,6 +1549,9 @@ impl TermWindow {
             }
             TermWindowNotif::SetInnerSize { width, height } => {
                 self.set_inner_size(window, width, height);
+            }
+            TermWindowNotif::RedrawTabBar => {
+                self.schedule_title_update_post_status();
             }
         }
 
@@ -4489,5 +4493,12 @@ mod title_update_coalesce_test {
         let mut with_status = Some(PendingTitleUpdate::WithStatus);
         clear_pending_post_status(&mut with_status);
         assert_eq!(with_status, Some(PendingTitleUpdate::WithStatus));
+    }
+
+    #[test]
+    fn redraw_tab_bar_notif_variant_is_distinct_from_status_update() {
+        let notif = TermWindowNotif::RedrawTabBar;
+        assert!(matches!(notif, TermWindowNotif::RedrawTabBar));
+        assert!(!matches!(notif, TermWindowNotif::EmitStatusUpdate));
     }
 }
