@@ -500,8 +500,9 @@ pub struct TermWindow {
     line_quad_cache: RefCell<LfuCache<LineQuadCacheKey, LineQuadCacheValue>>,
 
     last_status_call: Instant,
-    /// schedule_title_update has an update waiting; update_title clears it.
-    title_update_pending: bool,
+    /// Pending coalesced tab bar update; cleared when the scheduled update runs
+    /// or when a direct update supersedes it.
+    pending_title_update: Option<PendingTitleUpdate>,
     cursor_blink_state: RefCell<ColorEase>,
     blink_state: RefCell<ColorEase>,
     rapid_blink_state: RefCell<ColorEase>,
@@ -838,7 +839,7 @@ impl TermWindow {
                 &config,
             )),
             last_status_call: Instant::now(),
-            title_update_pending: false,
+            pending_title_update: None,
             cursor_blink_state: RefCell::new(ColorEase::new(
                 config.cursor_blink_rate,
                 config.cursor_blink_ease_in,
@@ -1465,7 +1466,7 @@ impl TermWindow {
                 }
                 MuxNotification::WindowInvalidated(_) => {
                     window.invalidate();
-                    self.update_title_post_status();
+                    self.schedule_title_update_post_status();
                 }
                 MuxNotification::WindowRemoved(_window_id) => {
                     // Handled by frontend
@@ -1482,10 +1483,10 @@ impl TermWindow {
                 }
                 MuxNotification::TabResized(_) => {
                     // Also handled by wezterm-client
-                    self.update_title_post_status();
+                    self.schedule_title_update_post_status();
                 }
                 MuxNotification::TabTitleChanged { .. } => {
-                    self.update_title_post_status();
+                    self.schedule_title_update_post_status();
                 }
                 MuxNotification::PaneAdded(_)
                 | MuxNotification::WorkspaceRenamed { .. }
@@ -2448,7 +2449,7 @@ impl TermWindow {
     /// Let's also trigger the status event so that it can choose
     /// to update the right-status.
     fn update_title(&mut self) {
-        self.title_update_pending = false;
+        self.pending_title_update = None;
         self.schedule_status_update();
         self.update_title_impl();
     }
@@ -2461,21 +2462,37 @@ impl TermWindow {
     /// that arrive within one frame share one update, rather than each
     /// rebuilding the tab bar.
     fn schedule_title_update(&mut self) {
-        if self.title_update_pending {
+        self.schedule_title_update_kind(PendingTitleUpdate::WithStatus);
+    }
+
+    /// Like schedule_title_update, without scheduling `update-status`: for
+    /// bursty layout/title notifications such as `TabResized` (one per tab on
+    /// a window resize) that previously called `update_title_post_status`.
+    fn schedule_title_update_post_status(&mut self) {
+        self.schedule_title_update_kind(PendingTitleUpdate::PostStatus);
+    }
+
+    fn schedule_title_update_kind(&mut self, kind: PendingTitleUpdate) {
+        if !queue_pending_title_update(&mut self.pending_title_update, kind) {
             return;
         }
         if let Some(window) = self.window.clone() {
-            self.title_update_pending = true;
-            let frame = Duration::from_millis(1000 / self.config.max_fps);
+            let frame = Duration::from_millis(1000 / self.config.max_fps.max(1));
             promise::spawn::spawn(async move {
                 Timer::after(frame).await;
-                window.notify(TermWindowNotif::Apply(Box::new(|term_window| {
-                    if term_window.title_update_pending {
-                        term_window.update_title();
-                    }
-                })));
+                window.notify(TermWindowNotif::Apply(Box::new(
+                    |term_window| match term_window.pending_title_update.take() {
+                        Some(PendingTitleUpdate::WithStatus) => term_window.update_title(),
+                        Some(PendingTitleUpdate::PostStatus) => {
+                            term_window.update_title_post_status();
+                        }
+                        None => {}
+                    },
+                )));
             })
             .detach();
+        } else {
+            self.pending_title_update = None;
         }
     }
 
@@ -2521,7 +2538,7 @@ impl TermWindow {
             window
                 .window
                 .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
-                    term_window.update_title();
+                    term_window.schedule_title_update();
                 })));
 
             Ok(())
@@ -2536,6 +2553,7 @@ impl TermWindow {
     /// Called by window:set_right_status after the status has
     /// been updated; let's update the bar
     pub fn update_title_post_status(&mut self) {
+        clear_pending_post_status(&mut self.pending_title_update);
         self.update_title_impl();
     }
 
@@ -4387,5 +4405,89 @@ mod tab_bar_rows_override_tests {
         assert!(!set_tab_bar_rows_override(&mut overrides, 1, None));
         assert_eq!(tab_bar_rows_for_window(&overrides, 1, 2), 2);
         assert_eq!(tab_bar_rows_for_window(&overrides, 2, 2), 1);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingTitleUpdate {
+    PostStatus,
+    WithStatus,
+}
+
+/// Queue a coalesced title update, returning `true` only when the caller needs
+/// to arm the one-frame timer. Upgrading `PostStatus` to `WithStatus` reuses
+/// the already-armed timer.
+fn queue_pending_title_update(
+    slot: &mut Option<PendingTitleUpdate>,
+    kind: PendingTitleUpdate,
+) -> bool {
+    match (*slot, kind) {
+        (None, _) => {
+            *slot = Some(kind);
+            true
+        }
+        (Some(PendingTitleUpdate::PostStatus), PendingTitleUpdate::WithStatus) => {
+            *slot = Some(PendingTitleUpdate::WithStatus);
+            false
+        }
+        (Some(_), _) => false,
+    }
+}
+
+/// Clear a pending `PostStatus` update when a synchronous post-status rebuild
+/// already ran, while preserving a pending `WithStatus` update so its status
+/// event is not dropped.
+fn clear_pending_post_status(slot: &mut Option<PendingTitleUpdate>) {
+    if *slot == Some(PendingTitleUpdate::PostStatus) {
+        *slot = None;
+    }
+}
+
+#[cfg(test)]
+mod title_update_coalesce_test {
+    use super::*;
+
+    #[test]
+    fn post_status_burst_arms_timer_once_without_status_upgrade() {
+        let mut slot = None;
+        assert!(queue_pending_title_update(
+            &mut slot,
+            PendingTitleUpdate::PostStatus,
+        ));
+        assert!(!queue_pending_title_update(
+            &mut slot,
+            PendingTitleUpdate::PostStatus,
+        ));
+        assert_eq!(slot, Some(PendingTitleUpdate::PostStatus));
+    }
+
+    #[test]
+    fn with_status_upgrades_pending_post_status_without_second_timer() {
+        let mut slot = None;
+        assert!(queue_pending_title_update(
+            &mut slot,
+            PendingTitleUpdate::PostStatus,
+        ));
+        assert!(!queue_pending_title_update(
+            &mut slot,
+            PendingTitleUpdate::WithStatus,
+        ));
+        assert_eq!(slot, Some(PendingTitleUpdate::WithStatus));
+        assert!(!queue_pending_title_update(
+            &mut slot,
+            PendingTitleUpdate::PostStatus,
+        ));
+        assert_eq!(slot, Some(PendingTitleUpdate::WithStatus));
+    }
+
+    #[test]
+    fn post_status_clear_preserves_pending_with_status() {
+        let mut post = Some(PendingTitleUpdate::PostStatus);
+        clear_pending_post_status(&mut post);
+        assert_eq!(post, None);
+
+        let mut with_status = Some(PendingTitleUpdate::WithStatus);
+        clear_pending_post_status(&mut with_status);
+        assert_eq!(with_status, Some(PendingTitleUpdate::WithStatus));
     }
 }
