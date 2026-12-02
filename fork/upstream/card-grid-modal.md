@@ -32,18 +32,26 @@ exposed to Lua via `window:show_card_grid(options)` and
 - Supports `allow_empty_submit`, clipboard paste (`PasteFrom`), IME
   `composed_text`, `unfocuses_pane`, custom `keys` bindings with `keep_open`,
   and passes `SwitchToWorkspace` through `perform_assignment`.
+- Supports a flush `LeftEdge` anchor and single-column `List` drawer layout
+  alongside the centered 2D card grid, with de-boxed rows, theme-native
+  selection shells (`Rounded`, `Slant`, `Square`, left-bar, or inverted),
+  section dividers, per-segment attention counters, `inline_tag`, `detail_line`,
+  `hidden` key-only header actions, `is_toggle` + `hidden_when_unfiltered` fold
+  rows (hidden in hint mode, surfaced when filtering via `/`), `keep_open` on
+  cards, and pixel-measured text truncation for proportional fonts.
 - Reuses `PickerModal`'s panel, rect/text/poly, truncation, and word deletion
   helpers at `pub(super)` visibility.
 
-Validation on `unit/card-grid-modal` (`0828e80bf`):
+Validation on `unit/card-grid-modal` (`cb52ee33d`):
 
 - `cargo fmt --all -- --check`: clean.
-- `cargo test -p wezterm-gui --bin wezterm-gui card_grid`: 6 passed, 0 failed
-  (covering action validation, hint-mode dispatch across cards/actions/header/dock,
-  `/` filter mode hint suppression and two-stage `Escape`, `nucleo_matcher`
-  filtering across title/chips/`search_text` + `empty_submit`, 2D navigation
-  and pagination clamping, and clipboard paste sanitization).
-- `cargo test -p wezterm-gui --bin wezterm-gui picker`: 10 passed, 0 failed.
+- `cargo test -p wezterm-gui -- --skip bench_shaping`: 34 passed, 0 failed
+  (including 7 `card_grid` tests covering action validation, hint-mode dispatch
+  across cards/actions/header/dock, `/` filter mode hint suppression and
+  two-stage `Escape`, `nucleo_matcher` filtering across title/chips/detail/
+  `search_text` + `empty_submit`, folded-card hiding when unfiltered and
+  surfacing when filtering, 2D navigation and pagination clamping, and clipboard
+  paste sanitization; plus 10 `picker` tests).
 
 An AI coding agent implemented the modal, unit tests, and Lua docs, and ran the
 automated checks. No upstream submission has been made.
