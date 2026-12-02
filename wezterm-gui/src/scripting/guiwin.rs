@@ -260,9 +260,17 @@ impl UserData for GuiWin {
         });
         methods.add_async_method("tab_bar_fit", |_, this, _: ()| async move {
             let (tx, rx) = smol::channel::bounded(1);
+            let mux_window_id = this.mux_window_id;
             this.window
                 .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
-                    tx.try_send(term_window.tab_bar_fit.clone()).ok();
+                    let fit = if term_window.mux_window_id == mux_window_id
+                        && term_window.tab_bar_fit_is_current()
+                    {
+                        term_window.tab_bar_fit.clone()
+                    } else {
+                        None
+                    };
+                    tx.try_send(fit).ok();
                 })));
             let fit = rx
                 .recv()
@@ -287,6 +295,29 @@ impl UserData for GuiWin {
                 title_width: fit.title_width,
                 tabs_per_row: fit.tabs_per_row,
             }))
+        });
+        methods.add_method("set_tab_bar_rows", |_, this, rows: mlua::Value| {
+            let rows = parse_tab_bar_rows(rows)?;
+            this.window.notify(TermWindowNotif::SetTabBarRows {
+                mux_window_id: this.mux_window_id,
+                rows,
+            });
+            Ok(())
+        });
+        methods.add_async_method("get_tab_bar_rows", |_, this, _: ()| async move {
+            let (tx, rx) = smol::channel::bounded(1);
+            let mux_window_id = this.mux_window_id;
+            this.window
+                .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+                    tx.try_send(term_window.tab_bar_rows_for(mux_window_id))
+                        .ok();
+                })));
+            let rows = rx
+                .recv()
+                .await
+                .map_err(|e| anyhow::anyhow!("{:#}", e))
+                .map_err(luaerr)?;
+            Ok(rows)
         });
         methods.add_async_method("active_key_table", |_, this, _: ()| async move {
             let (tx, rx) = smol::channel::bounded(1);
@@ -379,5 +410,48 @@ impl UserData for GuiWin {
                 Ok(result)
             },
         );
+    }
+}
+
+fn parse_tab_bar_rows(value: mlua::Value) -> mlua::Result<Option<usize>> {
+    match value {
+        mlua::Value::Nil => Ok(None),
+        mlua::Value::Integer(n) if n >= 1 => Ok(Some(n as usize)),
+        mlua::Value::Number(f)
+            if f.is_finite() && f >= 1.0 && f.fract() == 0.0 && f <= usize::MAX as f64 =>
+        {
+            Ok(Some(f as usize))
+        }
+        _ => Err(mlua::Error::external(
+            "set_tab_bar_rows: expected a positive integer or nil",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tab_bar_rows_tests {
+    use super::*;
+
+    #[test]
+    fn parse_tab_bar_rows_accepts_nil_and_positive_whole_numbers() {
+        let lua = mlua::Lua::new();
+        assert_eq!(parse_tab_bar_rows(mlua::Value::Nil).unwrap(), None);
+        assert_eq!(
+            parse_tab_bar_rows(mlua::Value::Integer(1)).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            parse_tab_bar_rows(mlua::Value::Integer(4)).unwrap(),
+            Some(4)
+        );
+        assert_eq!(
+            parse_tab_bar_rows(mlua::Value::Number(3.0)).unwrap(),
+            Some(3)
+        );
+        assert!(parse_tab_bar_rows(mlua::Value::Integer(0)).is_err());
+        assert!(parse_tab_bar_rows(mlua::Value::Integer(-2)).is_err());
+        assert!(parse_tab_bar_rows(mlua::Value::Number(1.5)).is_err());
+        assert!(parse_tab_bar_rows(mlua::Value::Number(f64::NAN)).is_err());
+        assert!(parse_tab_bar_rows(mlua::Value::String(lua.create_string("2").unwrap())).is_err());
     }
 }

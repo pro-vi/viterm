@@ -76,6 +76,24 @@ pub struct TabBarFit {
     pub tabs_per_row: Vec<usize>,
 }
 
+/// Returns true when the tab bar fit report changed in a way that can affect
+/// a config's row-count decision (`rows`, `rows_min`, or item count), or when
+/// a fit report first becomes available after invalidation.
+pub(crate) fn tab_bar_fit_layout_changed(
+    prev: Option<&TabBarFit>,
+    next: Option<&TabBarFit>,
+) -> bool {
+    match (prev, next) {
+        (None, Some(_)) => true,
+        (Some(a), Some(b)) => {
+            let a_items: usize = a.tabs_per_row.iter().sum();
+            let b_items: usize = b.tabs_per_row.iter().sum();
+            a.rows != b.rows || a.rows_min != b.rows_min || a_items != b_items
+        }
+        _ => false,
+    }
+}
+
 /// The tab with its title cut to `cells` cells, the last two being an
 /// ellipsis and a space. A title that already fits is returned unchanged.
 fn cut_title(item: &TabEntry, cells: usize) -> TabEntry {
@@ -97,8 +115,10 @@ fn cut_title(item: &TabEntry, cells: usize) -> TabEntry {
             .map(|cell| cell.attrs().clone())
             .unwrap_or_else(CellAttributes::default);
         item.title.resize(keep, SEQ_ZERO);
-        item.title
-            .append_line(Line::from_text("\u{2026} ", &attrs, SEQ_ZERO, None), SEQ_ZERO);
+        item.title.append_line(
+            Line::from_text("\u{2026} ", &attrs, SEQ_ZERO, None),
+            SEQ_ZERO,
+        );
     }
     item
 }
@@ -170,6 +190,23 @@ impl crate::TermWindow {
         self.fancy_tab_bar.take();
     }
 
+    pub(crate) fn tab_bar_fit_is_current(&self) -> bool {
+        let Some(fit) = self.tab_bar_fit.as_ref() else {
+            return false;
+        };
+        if fit.rows != self.effective_tab_bar_rows() {
+            return false;
+        }
+        let fit_items: usize = fit.tabs_per_row.iter().sum();
+        let bar_items = self
+            .tab_bar
+            .items()
+            .iter()
+            .filter(|entry| matches!(entry.item, TabBarItem::Tab { .. }))
+            .count();
+        fit_items == bar_items
+    }
+
     pub fn build_fancy_tab_bar(
         &self,
         palette: &ColorPalette,
@@ -186,7 +223,7 @@ impl crate::TermWindow {
             .cloned()
             .unwrap_or_else(TabBarColors::default);
 
-        let rows = self.config.tab_bar_rows.max(1);
+        let rows = self.effective_tab_bar_rows();
         // One left and one right status bucket per row; only the first is
         // reachable when the bar is a single row.
         let mut row_left_status: Vec<Vec<Element>> = vec![vec![]; rows];
@@ -238,23 +275,25 @@ impl crate::TermWindow {
             let is_bottom = self.config.tab_bar_at_bottom;
 
             match item.item {
-                TabBarItem::RightStatus(_) | TabBarItem::LeftStatus(_) | TabBarItem::None => element
-                    .item_type(UIItemType::TabBar(TabBarItem::None))
-                    .line_height(Some(1.75))
-                    .margin(BoxDimension {
-                        left: Dimension::Cells(0.),
-                        right: Dimension::Cells(0.),
-                        top: Dimension::Cells(0.0),
-                        bottom: Dimension::Cells(0.),
-                    })
-                    .padding(BoxDimension {
-                        left: Dimension::Cells(0.5),
-                        right: Dimension::Cells(0.),
-                        top: Dimension::Cells(0.),
-                        bottom: Dimension::Cells(0.),
-                    })
-                    .border(BoxDimension::new(Dimension::Pixels(0.)))
-                    .colors(bar_colors.clone()),
+                TabBarItem::RightStatus(_) | TabBarItem::LeftStatus(_) | TabBarItem::None => {
+                    element
+                        .item_type(UIItemType::TabBar(TabBarItem::None))
+                        .line_height(Some(1.75))
+                        .margin(BoxDimension {
+                            left: Dimension::Cells(0.),
+                            right: Dimension::Cells(0.),
+                            top: Dimension::Cells(0.0),
+                            bottom: Dimension::Cells(0.),
+                        })
+                        .padding(BoxDimension {
+                            left: Dimension::Cells(0.5),
+                            right: Dimension::Cells(0.),
+                            top: Dimension::Cells(0.),
+                            bottom: Dimension::Cells(0.),
+                        })
+                        .border(BoxDimension::new(Dimension::Pixels(0.)))
+                        .colors(bar_colors.clone())
+                }
                 TabBarItem::NewTabButton => Element::new(
                     &font,
                     ElementContent::Poly {
@@ -625,16 +664,16 @@ impl crate::TermWindow {
         };
 
         let measure = |ele: Element| -> anyhow::Result<f32> {
-            Ok(self
-                .compute_element(&layout_context, &ele)?
-                .bounds
-                .width())
+            Ok(self.compute_element(&layout_context, &ele)?.bounds.width())
         };
         let status_width = |status: &Vec<Element>| -> anyhow::Result<f32> {
             if status.is_empty() {
                 Ok(0.)
             } else {
-                measure(Element::new(&font, ElementContent::Children(status.clone())))
+                measure(Element::new(
+                    &font,
+                    ElementContent::Children(status.clone()),
+                ))
             }
         };
         // The status of one row as elements: its entries, then any window
@@ -754,8 +793,10 @@ impl crate::TermWindow {
                     .map(|ele| measure(ele.clone()))
                     .sum::<anyhow::Result<f32>>()?;
                 caps[0] -= lead_width;
-                let title_len: Vec<usize> =
-                    tab_items.iter().map(|(item, _, _)| item.title.len()).collect();
+                let title_len: Vec<usize> = tab_items
+                    .iter()
+                    .map(|(item, _, _)| item.title.len())
+                    .collect();
                 let max_len = title_len.iter().copied().max().unwrap_or(0);
                 let floor = self.config.tab_min_width.min(max_len);
                 let mut measured: HashMap<(usize, usize), f32> = HashMap::new();
@@ -890,8 +931,7 @@ impl crate::TermWindow {
             let left = std::mem::take(&mut row_left_status[0]);
             if !left.is_empty() {
                 children.push(
-                    Element::new(&font, ElementContent::Children(left))
-                        .colors(bar_colors.clone()),
+                    Element::new(&font, ElementContent::Children(left)).colors(bar_colors.clone()),
                 );
             }
 
@@ -1055,9 +1095,63 @@ mod test {
     #[test]
     fn fit_titles_keeps_every_title_in_full_when_they_fit() {
         let widths_at = |cells: usize| -> anyhow::Result<Vec<f32>> {
-            Ok([5usize, 5].iter().map(|&len| len.min(cells) as f32).collect())
+            Ok([5usize, 5]
+                .iter()
+                .map(|&len| len.min(cells) as f32)
+                .collect())
         };
         let fit = fit_titles(widths_at, &vec![14.; FIT_ROWS_LIMIT], 1, 3, 5).unwrap();
         assert_eq!(fit, (5, Some(1), Some(1)));
+    }
+
+    #[test]
+    fn tab_bar_fit_layout_changed_detects_row_and_item_transitions_only() {
+        let base = TabBarFit {
+            rows: 2,
+            rows_min: Some(2),
+            rows_full: Some(3),
+            title_width: 18,
+            tabs_per_row: vec![10, 8],
+        };
+        assert!(!tab_bar_fit_layout_changed(None, None));
+        assert!(tab_bar_fit_layout_changed(None, Some(&base)));
+        assert!(!tab_bar_fit_layout_changed(Some(&base), None));
+        assert!(!tab_bar_fit_layout_changed(Some(&base), Some(&base)));
+
+        // Cosmetic width/rows_full shifts do not schedule extra status ticks.
+        let title_shifted = TabBarFit {
+            title_width: 16,
+            rows_full: Some(4),
+            ..base.clone()
+        };
+        assert!(!tab_bar_fit_layout_changed(
+            Some(&base),
+            Some(&title_shifted)
+        ));
+
+        // Row count, minimum rows, or total item count changes do notify.
+        let rows_changed = TabBarFit {
+            rows: 3,
+            ..base.clone()
+        };
+        assert!(tab_bar_fit_layout_changed(Some(&base), Some(&rows_changed)));
+
+        let rows_min_changed = TabBarFit {
+            rows_min: Some(3),
+            ..base.clone()
+        };
+        assert!(tab_bar_fit_layout_changed(
+            Some(&base),
+            Some(&rows_min_changed)
+        ));
+
+        let items_changed = TabBarFit {
+            tabs_per_row: vec![10, 7],
+            ..base.clone()
+        };
+        assert!(tab_bar_fit_layout_changed(
+            Some(&base),
+            Some(&items_changed)
+        ));
     }
 }

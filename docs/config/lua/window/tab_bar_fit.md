@@ -3,8 +3,9 @@
 {{since('nightly')}}
 
 Returns how the fancy tab bar last fitted its tabs into its rows, or `nil`
-when [tab_min_width](../config/tab_min_width.md) is not set or the tab bar has
-not been drawn yet. The value is a table with these fields:
+when [tab_min_width](../config/tab_min_width.md) is not set, the tab bar has
+not been drawn yet for the current tab set or row count, or the window switched
+workspaces since the last paint. The value is a table with these fields:
 
 * `rows` - the number of rows the tab bar has now
 * `rows_min` - the fewest rows that hold every tab with long titles cut to
@@ -13,6 +14,12 @@ not been drawn yet. The value is a table with these fields:
   or `nil` when that would take more than 8 rows
 * `title_width` - the number of cells that long titles are cut to now
 * `tabs_per_row` - an array with the number of tabs on each row, top row first
+
+When the painted fit changes in `rows`, `rows_min`, or item count (or first
+becomes available), the window schedules an immediate `update-status` event so
+a handler can adjust rows right away via
+[window:set_tab_bar_rows](set_tab_bar_rows.md) without waiting for
+`status_update_interval`.
 
 This example uses the fewest rows that hold every tab whenever the number of
 tabs changes:
@@ -35,11 +42,12 @@ wezterm.on('update-status', function(window, pane)
   end
   last_count[id] = count
   if fit.rows ~= fit.rows_min then
-    local overrides = window:get_config_overrides() or {}
-    overrides.tab_bar_rows = fit.rows_min
-    window:set_config_overrides(overrides)
+    window:set_tab_bar_rows(fit.rows_min)
   end
 end)
 
 return config
 ```
+
+See also [window:set_tab_bar_rows](set_tab_bar_rows.md) and
+[window:get_tab_bar_rows](get_tab_bar_rows.md).

@@ -123,8 +123,18 @@ pub enum TermWindowNotif {
         assignment: KeyAssignment,
         tx: Option<Sender<anyhow::Result<()>>>,
     },
-    SetLeftStatus { status: String, row: usize },
-    SetRightStatus { status: String, row: usize },
+    SetLeftStatus {
+        status: String,
+        row: usize,
+    },
+    SetRightStatus {
+        status: String,
+        row: usize,
+    },
+    SetTabBarRows {
+        mux_window_id: MuxWindowId,
+        rows: Option<usize>,
+    },
     GetDimensions(Sender<(Dimensions, WindowState)>),
     GetSelectionForPane {
         pane_id: PaneId,
@@ -398,6 +408,10 @@ pub struct TermWindow {
     /// How the last fancy tab bar build fitted the tabs into its rows; None
     /// unless tab_min_width is set.
     pub tab_bar_fit: Option<render::fancy_tab_bar::TabBarFit>,
+    /// Per-mux-window override for the fancy tab bar row count, set by
+    /// `window:set_tab_bar_rows`. Restored immediately on workspace switch
+    /// without reloading Lua config.
+    tab_bar_rows_override: HashMap<MuxWindowId, usize>,
     /// Status text per tab bar row; index 0 is the first row, which is the
     /// only one the retro tab bar and a single-row fancy tab bar can show.
     pub right_status: Vec<String>,
@@ -723,6 +737,7 @@ impl TermWindow {
             tab_bar: TabBarState::default(),
             fancy_tab_bar: None,
             tab_bar_fit: None,
+            tab_bar_rows_override: HashMap::new(),
             right_status: vec![String::new()],
             left_status: vec![String::new()],
             last_mouse_coords: (0, -1),
@@ -1173,6 +1188,32 @@ impl TermWindow {
                     self.schedule_next_status_update();
                 }
             }
+            TermWindowNotif::SetTabBarRows {
+                mux_window_id,
+                rows,
+            } => {
+                let current_mux_window_id = self.mux_window_id;
+                let prev_rows = self.effective_tab_bar_rows();
+                let mux = Mux::get();
+                self.tab_bar_rows_override.retain(|&id, _| {
+                    id == current_mux_window_id
+                        || id == mux_window_id
+                        || mux.get_window(id).is_some()
+                });
+                set_tab_bar_rows_override(&mut self.tab_bar_rows_override, mux_window_id, rows);
+                if mux_window_id == current_mux_window_id
+                    && self.effective_tab_bar_rows() != prev_rows
+                {
+                    self.tab_bar_fit.take();
+                    self.invalidate_fancy_tab_bar();
+                    let dimensions = self.dimensions;
+                    if dimensions.pixel_width > 0 && dimensions.pixel_height > 0 {
+                        self.apply_dimensions(&dimensions, None, window);
+                    }
+                    self.invalidate_modal();
+                    window.invalidate();
+                }
+            }
             TermWindowNotif::GetDimensions(tx) => {
                 tx.try_send((self.dimensions, self.window_state))
                     .map_err(chan_err)
@@ -1342,21 +1383,33 @@ impl TermWindow {
                 func(self);
             }
             TermWindowNotif::SwitchToMuxWindow(mux_window_id) => {
+                let prev_rows = self.effective_tab_bar_rows();
                 self.mux_window_id = mux_window_id;
                 *self.mux_window_id_for_subscriptions.lock().unwrap() = mux_window_id;
 
                 self.clear_all_overlays();
                 self.current_highlight.take();
+                self.tab_bar_fit.take();
                 self.invalidate_fancy_tab_bar();
                 self.invalidate_modal();
 
                 let mux = Mux::get();
-                if let Some(window) = mux.get_window(self.mux_window_id) {
-                    for tab in window.iter_tabs() {
-                        tab.resize(self.terminal_size);
-                    }
-                };
-                self.update_title();
+                self.tab_bar_rows_override
+                    .retain(|&id, _| id == mux_window_id || mux.get_window(id).is_some());
+                if self.effective_tab_bar_rows() != prev_rows
+                    && self.dimensions.pixel_width > 0
+                    && self.dimensions.pixel_height > 0
+                {
+                    let dimensions = self.dimensions;
+                    self.apply_dimensions(&dimensions, None, window);
+                } else {
+                    if let Some(window) = mux.get_window(self.mux_window_id) {
+                        for tab in window.iter_tabs() {
+                            tab.resize(self.terminal_size);
+                        }
+                    };
+                    self.update_title();
+                }
                 window.invalidate();
             }
             TermWindowNotif::SetInnerSize { width, height } => {
@@ -3617,6 +3670,18 @@ impl TermWindow {
         self.update_title();
     }
 
+    pub fn tab_bar_rows_for(&self, mux_window_id: MuxWindowId) -> usize {
+        tab_bar_rows_for_window(
+            &self.tab_bar_rows_override,
+            mux_window_id,
+            self.config.tab_bar_rows,
+        )
+    }
+
+    pub fn effective_tab_bar_rows(&self) -> usize {
+        self.tab_bar_rows_for(self.mux_window_id)
+    }
+
     fn resolve_search_pattern(&self, pattern: Pattern, pane: &Arc<dyn Pane>) -> MuxPattern {
         match pattern {
             Pattern::CaseSensitiveString(s) => MuxPattern::CaseSensitiveString(s),
@@ -3647,5 +3712,62 @@ impl Drop for TermWindow {
                 fe.forget_known_window(&window);
             }
         }
+    }
+}
+
+fn tab_bar_rows_for_window(
+    overrides: &HashMap<MuxWindowId, usize>,
+    mux_window_id: MuxWindowId,
+    default_rows: usize,
+) -> usize {
+    overrides
+        .get(&mux_window_id)
+        .copied()
+        .unwrap_or(default_rows)
+        .max(1)
+}
+
+fn set_tab_bar_rows_override(
+    overrides: &mut HashMap<MuxWindowId, usize>,
+    mux_window_id: MuxWindowId,
+    rows: Option<usize>,
+) -> bool {
+    match rows {
+        None => overrides.remove(&mux_window_id).is_some(),
+        Some(n) => {
+            let n = n.max(1);
+            if overrides.get(&mux_window_id).copied() == Some(n) {
+                false
+            } else {
+                overrides.insert(mux_window_id, n);
+                true
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tab_bar_rows_override_tests {
+    use super::*;
+
+    #[test]
+    fn tab_bar_rows_override_is_scoped_per_mux_window() {
+        let mut overrides = HashMap::new();
+        assert_eq!(tab_bar_rows_for_window(&overrides, 1, 2), 2);
+        assert_eq!(tab_bar_rows_for_window(&overrides, 2, 2), 2);
+
+        assert!(set_tab_bar_rows_override(&mut overrides, 1, Some(3)));
+        assert!(!set_tab_bar_rows_override(&mut overrides, 1, Some(3)));
+        assert!(set_tab_bar_rows_override(&mut overrides, 2, Some(1)));
+
+        assert_eq!(tab_bar_rows_for_window(&overrides, 1, 2), 3);
+        assert_eq!(tab_bar_rows_for_window(&overrides, 2, 2), 1);
+        assert_eq!(tab_bar_rows_for_window(&overrides, 3, 2), 2);
+
+        // Clearing window 1 restores the config default without touching window 2.
+        assert!(set_tab_bar_rows_override(&mut overrides, 1, None));
+        assert!(!set_tab_bar_rows_override(&mut overrides, 1, None));
+        assert_eq!(tab_bar_rows_for_window(&overrides, 1, 2), 2);
+        assert_eq!(tab_bar_rows_for_window(&overrides, 2, 2), 1);
     }
 }
