@@ -794,6 +794,9 @@ pub struct Config {
     pub status_update_interval: u64,
 
     #[dynamic(default)]
+    pub unfocused_status_update_interval: Option<u64>,
+
+    #[dynamic(default)]
     pub experimental_pixel_positioning: bool,
 
     #[dynamic(default)]
@@ -2211,4 +2214,26 @@ fn default_macos_forward_mods() -> Modifiers {
 
 fn default_colr_rasterizer() -> FontRasterizerSelection {
     FontRasterizerSelection::Harfbuzz
+}
+
+#[cfg(test)]
+mod unfocused_status_update_interval_tests {
+    use super::*;
+    use wezterm_dynamic::{FromDynamic, FromDynamicOptions, Value};
+
+    #[test]
+    fn defaults_to_none_and_parses_explicit_milliseconds() {
+        let default_cfg = Config::default_config();
+        assert_eq!(default_cfg.unfocused_status_update_interval, None);
+
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            Value::String("unfocused_status_update_interval".to_string()),
+            Value::U64(5000),
+        );
+        let parsed =
+            Config::from_dynamic(&Value::Object(map.into()), FromDynamicOptions::default())
+                .unwrap();
+        assert_eq!(parsed.unfocused_status_update_interval, Some(5000));
+    }
 }

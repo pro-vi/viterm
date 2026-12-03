@@ -58,7 +58,7 @@ use std::cell::{RefCell, RefMut};
 use std::collections::{HashMap, LinkedList};
 use std::ops::Add;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use termwiz::hyperlink::Hyperlink;
@@ -436,6 +436,7 @@ pub struct TermWindow {
     line_quad_cache: RefCell<LfuCache<LineQuadCacheKey, LineQuadCacheValue>>,
 
     last_status_call: Instant,
+    status_timer_generation: Arc<AtomicU64>,
     cursor_blink_state: RefCell<ColorEase>,
     blink_state: RefCell<ColorEase>,
     rapid_blink_state: RefCell<ColorEase>,
@@ -551,6 +552,17 @@ impl TermWindow {
 
         if let Some(pane) = self.get_active_pane_or_overlay() {
             pane.focus_changed(focused);
+        }
+
+        if self.config.unfocused_status_update_interval.is_some()
+            && self.config.unfocused_status_update_interval
+                != Some(self.config.status_update_interval)
+        {
+            reschedule_status_timer(
+                &mut self.last_status_call,
+                &self.status_timer_generation,
+                Instant::now(),
+            );
         }
 
         self.update_title();
@@ -759,6 +771,7 @@ impl TermWindow {
                 &config,
             )),
             last_status_call: Instant::now(),
+            status_timer_generation: Arc::new(AtomicU64::new(0)),
             cursor_blink_state: RefCell::new(ColorEase::new(
                 config.cursor_blink_rate,
                 config.cursor_blink_ease_in,
@@ -1839,6 +1852,20 @@ impl TermWindow {
         );
 
         self.invalidate_modal();
+        let now = Instant::now();
+        let effective = Duration::from_millis(effective_status_update_interval_ms(
+            self.focused.is_some(),
+            self.config.status_update_interval,
+            self.config.unfocused_status_update_interval,
+        ));
+        if self.last_status_call > now + effective {
+            reschedule_status_timer(
+                &mut self.last_status_call,
+                &self.status_timer_generation,
+                now,
+            );
+            self.schedule_next_status_update();
+        }
         self.emit_window_event("window-config-reloaded", None);
     }
 
@@ -2096,14 +2123,22 @@ impl TermWindow {
         if let Some(window) = self.window.as_ref() {
             let now = Instant::now();
             if self.last_status_call <= now {
-                let interval = Duration::from_millis(self.config.status_update_interval);
+                let interval = Duration::from_millis(effective_status_update_interval_ms(
+                    self.focused.is_some(),
+                    self.config.status_update_interval,
+                    self.config.unfocused_status_update_interval,
+                ));
                 let target = now + interval;
                 self.last_status_call = target;
 
+                let generation = self.status_timer_generation.load(Ordering::Acquire);
+                let generation_cell = Arc::clone(&self.status_timer_generation);
                 let window = window.clone();
                 promise::spawn::spawn(async move {
                     Timer::at(target).await;
-                    window.notify(TermWindowNotif::EmitStatusUpdate);
+                    if generation_cell.load(Ordering::Acquire) == generation {
+                        window.notify(TermWindowNotif::EmitStatusUpdate);
+                    }
                 })
                 .detach();
             }
@@ -3630,5 +3665,58 @@ impl Drop for TermWindow {
                 fe.forget_known_window(&window);
             }
         }
+    }
+}
+
+fn effective_status_update_interval_ms(
+    focused: bool,
+    status_update_interval: u64,
+    unfocused_status_update_interval: Option<u64>,
+) -> u64 {
+    if focused {
+        status_update_interval
+    } else {
+        unfocused_status_update_interval.unwrap_or(status_update_interval)
+    }
+}
+
+fn reschedule_status_timer(
+    last_status_call: &mut Instant,
+    generation: &AtomicU64,
+    now: Instant,
+) -> u64 {
+    *last_status_call = now;
+    generation.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+#[cfg(test)]
+mod status_update_interval_tests {
+    use super::*;
+
+    #[test]
+    fn effective_interval_respects_focus_and_option() {
+        assert_eq!(effective_status_update_interval_ms(true, 1500, None), 1500);
+        assert_eq!(effective_status_update_interval_ms(false, 1500, None), 1500);
+        assert_eq!(
+            effective_status_update_interval_ms(true, 1500, Some(5000)),
+            1500
+        );
+        assert_eq!(
+            effective_status_update_interval_ms(false, 1500, Some(5000)),
+            5000
+        );
+    }
+
+    #[test]
+    fn reschedule_resets_deadline_and_invalidates_prior_generation() {
+        let now = Instant::now();
+        let mut last_status_call = now + Duration::from_secs(5);
+        let generation = AtomicU64::new(0);
+        let stale_gen = generation.load(Ordering::Acquire);
+
+        let next_gen = reschedule_status_timer(&mut last_status_call, &generation, now);
+        assert_eq!(last_status_call, now);
+        assert_eq!(next_gen, 1);
+        assert_ne!(generation.load(Ordering::Acquire), stale_gen);
     }
 }
