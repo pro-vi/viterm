@@ -169,6 +169,13 @@ Named `tabbar-title-memo` until 2026-10-02; plans written before then use that n
 - why: A top level split into a tab with two or more panes shrinks the tab's recorded size (`TabInner.size`) and nothing restores it (wezterm/wezterm#4984). `split-checks-first` checks a split against that size, so a pane moved within such a tab can pass the check and still fail once it is removed, which leaves it in no tab. Reproduced 2026-11-05 on engine `20261105-002721-86455274`, on a throwaway mux server: A, then B split below A, then C from `split-pane --pane-id A --top-level --right`; `split-pane --pane-id A --bottom --move-pane-id C` fails "No space for split!" and C drops out of `cli list`.
 - notes: `2026-11-04-failed-move-split-strands-pane.md`
 
+### `guiwin-sync-is-focused`
+
+- side: gui
+- state: proposed
+- needs: none (independent unit on `upstream/main`)
+- why: `GuiWin`'s `"is_focused"` method in `wezterm-gui/src/scripting/guiwin.rs` is registered via `add_async_method` and sends a boxed `TermWindowNotif::Apply` + `smol::channel::bounded(1)` round-trip to read `term_window.focused.is_some()`. In a 9.56-hour live session on engine `20261202-013719-3055b692` (`seq 560`), four separate `update-status` handlers (`bootstrap`'s `configs/wezterm.lua`, `configs/wezterm/tab_attention.lua`, and `wezterm-attention`'s `plugin/runtime.lua`) called `window:is_focused()` `82,902` times (`4.11` async `Apply` round-trips per tick — `52%` of all `158,252` `Apply` notifications), inflating `update-status` wall-minus-busy coroutine wait (`7,780.67 s` wall vs `5,563.09 s` busy). Keeping an `Arc<AtomicBool>` synced in `TermWindow::focus_changed` and reading it synchronously on `GuiWin` eliminates all four async round-trips per tick with zero Lua changes. Signal: `gui.lua.window_call [method = is_focused]` and the gap between `gui.lua.event [name = update-status]` and `gui.lua.event.busy [name = update-status]` in GUI `STATS`. Promote when focused `update-status` wall-minus-busy wait (`~20 ms` p50 after `sync-read-dir` and `unfocused-status-interval`, engine `20261202-224111-758c9fe4`, `seq 8`) becomes the next dominant tail in live telemetry.
+
 ## Deferred
 
 Decided against for now; each entry's `needs` line says what would bring it back. Not retired; the row returns to Open if the need does.
