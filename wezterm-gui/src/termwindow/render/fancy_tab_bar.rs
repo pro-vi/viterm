@@ -1,9 +1,10 @@
 use crate::customglyph::*;
-use crate::tabbar::{TabBarItem, TabEntry};
+use crate::tabbar::{FoldedTabGroup, TabBarItem, TabEntry};
 use crate::termwindow::box_model::*;
 use crate::termwindow::render::corners::*;
 
 use crate::termwindow::render::window_buttons::window_button_element;
+use crate::termwindow::tabgrouppopup;
 use crate::termwindow::{UIItem, UIItemType};
 use crate::utilsprites::RenderMetrics;
 use config::{
@@ -71,9 +72,11 @@ struct TabLook {
     padding_x: f32,
     padding_y: f32,
     corner_x: f32,
+    corner_y: f32,
     /// The border box height of an unmarked tab.
     height: f32,
     marker_width: f32,
+    tab_gap_px: f32,
 }
 
 impl TabLook {
@@ -90,8 +93,10 @@ impl TabLook {
             padding_x: style.tab_padding_x.evaluate_as_pixels(width),
             padding_y,
             corner_x: style.tab_corner_size.evaluate_as_pixels(width),
+            corner_y: style.tab_corner_size.evaluate_as_pixels(height),
             height: height.pixel_cell + 2. * (padding_y + TAB_BORDER),
             marker_width: style.active_tab_marker_width.evaluate_as_pixels(height),
+            tab_gap_px: style.tab_gap.evaluate_as_pixels(width),
         }
     }
 
@@ -132,6 +137,28 @@ impl TabLook {
                 Dimension::Cells(0.)
             },
         }
+    }
+
+    /// Margin for a folded tab group: preserves a negative `tab_gap` on
+    /// slanted tabs while it fits within the complementary slant cut
+    /// (`-corner_x`, leaving zero pixel overlap with the trailing stack), and
+    /// clamps deeper negative pulls (or any negative gap on non-slanted tabs)
+    /// so the following tab cannot cover the group's trailing layers.
+    fn group_margin(&self) -> BoxDimension {
+        let mut margin = self.margin();
+        match self.style.tab_shape {
+            TabShape::Slant => {
+                if self.tab_gap_px < -self.corner_x {
+                    margin.right = Dimension::Pixels(-self.corner_x);
+                }
+            }
+            _ => {
+                if self.tab_gap_px < 0. {
+                    margin.right = Dimension::Pixels(1.);
+                }
+            }
+        }
+        margin
     }
 
     /// The corners of a tab whose border box is `height` pixels tall.
@@ -229,21 +256,51 @@ impl TabLook {
                 bottom: w,
             },
         };
-        let inner = PixelDimension {
+        Some((outer, self.inner_of(&outer)))
+    }
+
+    /// The tab's own padding inside a marker of width `outer`.
+    fn inner_of(&self, outer: &PixelDimension) -> PixelDimension {
+        PixelDimension {
             left: (self.padding_x - outer.left).max(0.),
             right: (self.padding_x - outer.right).max(0.),
             top: (self.padding_y - outer.top).max(0.),
             bottom: (self.padding_y - outer.bottom).max(0.),
-        };
-        Some((outer, inner))
+        }
     }
 
     /// Puts the active tab inside an element of the marker color that
     /// shows around it on the marker's sides.
-    fn mark(&self, mut tab: Element, font: &Rc<LoadedFont>, color: LinearRgba) -> Element {
-        let Some((outer, inner)) = self.marker_split() else {
-            return tab;
+    fn mark(&self, tab: Element, font: &Rc<LoadedFont>, color: LinearRgba) -> Element {
+        match self.marker_split() {
+            Some((outer, inner)) => self.surround(tab, font, color, outer, inner),
+            None => tab,
+        }
+    }
+
+    /// Puts a tab inside a ring of `color`, whatever marker the style gives
+    /// the active tab, so it shows in a style whose active tab is marked by
+    /// its fill alone.
+    fn ring(&self, tab: Element, font: &Rc<LoadedFont>, color: LinearRgba) -> Element {
+        let w = self.marker_width.max(2.);
+        let outer = PixelDimension {
+            left: w,
+            right: w,
+            top: w,
+            bottom: w,
         };
+        let inner = self.inner_of(&outer);
+        self.surround(tab, font, color, outer, inner)
+    }
+
+    fn surround(
+        &self,
+        mut tab: Element,
+        font: &Rc<LoadedFont>,
+        color: LinearRgba,
+        outer: PixelDimension,
+        inner: PixelDimension,
+    ) -> Element {
         // One hover region per tab: two would make crossing the marker a
         // hover change, and each hover change rebuilds every tab title.
         let item_type = tab.item_type.take();
@@ -264,6 +321,342 @@ impl TabLook {
             });
         marked.item_type = item_type;
         marked
+    }
+
+    /// Horizontal padding for an outline shell of `thickness` pixels around a
+    /// box of `outer_height` pixels. Slanted edges need enough horizontal
+    /// clearance that the inset inner parallelogram clears both angled sides.
+    fn outline_pad_x(&self, outer_height: f32, thickness: f32) -> f32 {
+        match self.style.tab_shape {
+            TabShape::Slant if outer_height > 0. => {
+                ((thickness * outer_height.hypot(self.corner_x) + self.corner_x * thickness)
+                    / outer_height)
+                    .ceil()
+                    .max(thickness)
+            }
+            _ => thickness,
+        }
+    }
+
+    /// Outer shell padding and inner content padding for a `TAB_BORDER`-thick
+    /// outline around a box of height `outer_height` whose unoutlined padding
+    /// is `(padding_x, padding_y)` and border is `TAB_BORDER`.
+    fn outline_split(
+        &self,
+        outer_height: f32,
+        padding_x: f32,
+        padding_y: f32,
+    ) -> (PixelDimension, PixelDimension) {
+        let pad_x = self.outline_pad_x(outer_height, TAB_BORDER);
+        let extra_x = (pad_x - TAB_BORDER).max(0.);
+        let outer = PixelDimension {
+            left: pad_x,
+            right: pad_x,
+            top: TAB_BORDER,
+            bottom: TAB_BORDER,
+        };
+        let inner = PixelDimension {
+            left: (padding_x - extra_x).max(0.),
+            right: (padding_x - extra_x).max(0.),
+            top: padding_y,
+            bottom: padding_y,
+        };
+        (outer, inner)
+    }
+
+    /// The corners of an inner card inset by `inset` pixels from a box of
+    /// height `outer_height`, keeping rounded and pill arcs concentric and
+    /// slanted edges parallel to the outer shell.
+    fn inset_corners(&self, active: bool, outer_height: f32, inset: f32) -> Option<Corners> {
+        let inner_height = (outer_height - 2. * inset).max(0.);
+        match self.style.tab_shape {
+            TabShape::Square => None,
+            TabShape::Pill => self.corners(active, inner_height),
+            TabShape::Rounded => {
+                let width = Dimension::Pixels((self.corner_x - inset).max(0.));
+                let height = Dimension::Pixels((self.corner_y - inset).max(0.));
+                let round = |poly| SizedPoly {
+                    width,
+                    height,
+                    poly,
+                };
+                let near = SizedPoly::none();
+                Some(if self.is_bottom {
+                    Corners {
+                        top_left: near,
+                        top_right: near,
+                        bottom_left: round(BOTTOM_LEFT_ROUNDED_CORNER),
+                        bottom_right: round(BOTTOM_RIGHT_ROUNDED_CORNER),
+                    }
+                } else {
+                    Corners {
+                        top_left: round(TOP_LEFT_ROUNDED_CORNER),
+                        top_right: round(TOP_RIGHT_ROUNDED_CORNER),
+                        bottom_left: near,
+                        bottom_right: near,
+                    }
+                })
+            }
+            TabShape::Slant => {
+                let run = if outer_height > 0. {
+                    (self.corner_x * (inner_height / outer_height)).round()
+                } else {
+                    0.
+                };
+                let run = Dimension::Pixels(run.max(0.));
+                let cut = |poly| SizedPoly {
+                    width: run,
+                    height: Dimension::Pixels(inner_height),
+                    poly,
+                };
+                let uncut = SizedPoly {
+                    width: run,
+                    height: Dimension::Pixels(0.),
+                    poly: &[],
+                };
+                Some(Corners {
+                    top_left: cut(TOP_LEFT_SLANT_CORNER),
+                    top_right: uncut,
+                    bottom_left: uncut,
+                    bottom_right: cut(BOTTOM_RIGHT_SLANT_CORNER),
+                })
+            }
+        }
+    }
+
+    /// Wraps a tab in a `TAB_BORDER`-wide outline shell of `color` matching the
+    /// tab's own shape while keeping its outer border-box size unchanged.
+    ///
+    /// `box_model` paints `border_corners` fill polygons with `colors.border`,
+    /// so differentiating `colors.border` from `colors.bg` on a rounded, pill,
+    /// or slanted element fills its entire corner quads solid. Nesting an
+    /// inset card (whose border matches its fill) inside an outline-colored
+    /// shell keeps the outline uniform across every `TabShape`.
+    fn outline(&self, mut tab: Element, font: &Rc<LoadedFont>, color: LinearRgba) -> Element {
+        let item_type = tab.item_type.take();
+        let (outer, inner) = self.outline_split(self.height, self.padding_x, self.padding_y);
+        if let InheritableColor::Color(bg) = tab.colors.bg {
+            tab.colors.border = BorderColor::new(bg);
+        }
+        let outer_hover = tab.hover_colors.as_ref().and_then(|hc| match hc.bg {
+            InheritableColor::Color(hbg) => Some(ElementColors {
+                border: BorderColor::new(hbg),
+                bg: hbg.into(),
+                text: InheritableColor::Inherited,
+            }),
+            _ => None,
+        });
+        if let Some(Dimension::Pixels(max_w)) = tab.max_width {
+            tab.max_width = Some(Dimension::Pixels(
+                (max_w - outer.left - outer.right).max(0.),
+            ));
+        }
+        let tab = tab
+            .margin(BoxDimension::new(Dimension::Pixels(0.)))
+            .border(BoxDimension::new(Dimension::Pixels(0.)))
+            .padding(pixel_box(inner))
+            .border_corners(self.inset_corners(false, self.height, TAB_BORDER))
+            .vertical_align(VerticalAlign::Top);
+        let mut outlined = Element::new(font, ElementContent::Children(vec![tab]))
+            .vertical_align(self.vertical_align())
+            .margin(self.margin())
+            .padding(pixel_box(outer))
+            .border(BoxDimension::new(Dimension::Pixels(0.)))
+            .border_corners(self.corners(false, self.height))
+            .colors(ElementColors {
+                border: BorderColor::new(color),
+                bg: color.into(),
+                text: InheritableColor::Inherited,
+            })
+            .hover_colors(outer_hover);
+        outlined.item_type = item_type;
+        outlined
+    }
+
+    /// A folded tab group: its item with layers showing past its trailing
+    /// edge, the nearest first, each separated from the card in front by a
+    /// narrow bar-colored seam so adjacent cards read distinctly in every tab
+    /// shape. The layers take the tab's own corners, so they follow the shape
+    /// the style draws.
+    fn stack(
+        &self,
+        mut tab: Element,
+        font: &Rc<LoadedFont>,
+        active: bool,
+        layers: &[LinearRgba],
+        seam_color: LinearRgba,
+    ) -> Element {
+        let item_type = tab.item_type.take();
+        let mut stacked = tab.margin(BoxDimension::new(Dimension::Pixels(0.)));
+        let corners = self.corners(active, self.height);
+        for &color in layers {
+            // A narrow spacer wrapper in the bar background carves a crisp
+            // seam following the tab's own corners (slant, pill, or square).
+            stacked = Element::new(font, ElementContent::Children(vec![stacked]))
+                .vertical_align(VerticalAlign::Top)
+                .padding(BoxDimension {
+                    left: Dimension::Pixels(0.),
+                    right: Dimension::Pixels(STACK_SEAM_PX),
+                    top: Dimension::Pixels(0.),
+                    bottom: Dimension::Pixels(0.),
+                })
+                .border_corners(corners.clone())
+                .colors(ElementColors {
+                    border: BorderColor::new(seam_color),
+                    bg: seam_color.into(),
+                    text: InheritableColor::Inherited,
+                });
+            stacked = Element::new(font, ElementContent::Children(vec![stacked]))
+                .vertical_align(VerticalAlign::Top)
+                .padding(BoxDimension {
+                    left: Dimension::Pixels(0.),
+                    right: Dimension::Cells(STACK_STEP),
+                    top: Dimension::Pixels(0.),
+                    bottom: Dimension::Pixels(0.),
+                })
+                .border_corners(corners.clone())
+                .colors(ElementColors {
+                    border: BorderColor::new(color),
+                    bg: color.into(),
+                    text: InheritableColor::Inherited,
+                });
+        }
+        stacked = stacked
+            .vertical_align(self.vertical_align())
+            .margin(self.group_margin());
+        stacked.item_type = item_type;
+        stacked
+    }
+}
+
+/// Colors for the two trailing layers of a folded tab group, nearest first.
+///
+/// `strips` lists the group's status colors in descending priority order, with
+/// index 0 matching the primary tint on the front face. When the front face
+/// already shows that tint (`face_shows_primary`), the deck starts at
+/// `strips[1]` so secondary statuses surface without repeating the primary;
+/// when an active style drops title backgrounds (`!face_shows_primary`), the
+/// deck starts at `strips[0]` so the primary status stays visible. Always
+/// returns two layers (filling remaining slots from `neutral`) so highlighting
+/// or activating a folded group never changes its width.
+fn deck_layer_colors(
+    strips: &[termwiz::color::SrgbaTuple],
+    face_shows_primary: bool,
+    neutral: [LinearRgba; 2],
+) -> [LinearRgba; 2] {
+    let shown = if strips.is_empty() {
+        &[][..]
+    } else if face_shows_primary {
+        &strips[1..]
+    } else {
+        strips
+    };
+    [
+        shown.first().map(|c| c.to_linear()).unwrap_or(neutral[0]),
+        shown.get(1).map(|c| c.to_linear()).unwrap_or(neutral[1]),
+    ]
+}
+
+/// How far each layer of a folded tab group shows past the one in front, in
+/// cells of the tab bar font.
+const STACK_STEP: f32 = 0.3;
+
+/// Width in pixels of the bar-colored cut seam separating stacked group cards.
+const STACK_SEAM_PX: f32 = 2.0;
+
+/// Cool neutral slate palette for folded group chrome (two trailing deck
+/// layers and an idle outline on bar-colored looks). Uses cool slate rather
+/// than a theme's purple-leaning edge or hover fill so idle folders read
+/// clearly against both dark and light bars without mimicking status tints.
+fn neutral_group_palette(bar_bg: LinearRgba) -> ([LinearRgba; 2], LinearRgba) {
+    let luminance = 0.2126 * bar_bg.0 + 0.7152 * bar_bg.1 + 0.0722 * bar_bg.2;
+    if luminance < 0.2 {
+        (
+            [
+                config::RgbaColor::from((0x2A, 0x2E, 0x3E)).to_linear(),
+                config::RgbaColor::from((0x1B, 0x1E, 0x29)).to_linear(),
+            ],
+            config::RgbaColor::from((0x32, 0x37, 0x4A)).to_linear(),
+        )
+    } else {
+        (
+            [
+                config::RgbaColor::from((0xB8, 0xBE, 0xCB)).to_linear(),
+                config::RgbaColor::from((0xCF, 0xD4, 0xDF)).to_linear(),
+            ],
+            config::RgbaColor::from((0x9B, 0xA3, 0xB5)).to_linear(),
+        )
+    }
+}
+
+/// The default two neutral layers drawn past a folded tab group's trailing
+/// edge.
+fn stack_layer_colors(_colors: &TabBarColors, bar_bg: LinearRgba) -> [LinearRgba; 2] {
+    neutral_group_palette(bar_bg).0
+}
+
+/// Outline color for an inactive folded tab group whose front card shares its
+/// fill with the bar background (looks such as pills, strip, or statusline,
+/// including text-tint mode), so it reads as a container without adding a dark
+/// fill box.
+fn inactive_group_outline(
+    has_title_bg: bool,
+    bg: LinearRgba,
+    bar_bg: LinearRgba,
+    colors: &TabBarColors,
+) -> Option<LinearRgba> {
+    if !has_title_bg && (bg == bar_bg || bg == colors.background().to_linear()) {
+        Some(neutral_group_palette(bar_bg).1)
+    } else {
+        None
+    }
+}
+
+impl TabLook {
+    /// The corners of the popup a folded group opens, a box `height` pixels
+    /// tall: the tab's own shape, on all four corners where a rounded tab
+    /// rounds only the two away from the terminal.
+    fn popup_corners(&self, height: f32) -> Option<Corners> {
+        match self.style.tab_shape {
+            TabShape::Rounded => {
+                let size = self.style.tab_corner_size;
+                let round = |poly| SizedPoly {
+                    width: size,
+                    height: size,
+                    poly,
+                };
+                Some(Corners {
+                    top_left: round(TOP_LEFT_ROUNDED_CORNER),
+                    top_right: round(TOP_RIGHT_ROUNDED_CORNER),
+                    bottom_left: round(BOTTOM_LEFT_ROUNDED_CORNER),
+                    bottom_right: round(BOTTOM_RIGHT_ROUNDED_CORNER),
+                })
+            }
+            _ => self.corners(true, height),
+        }
+    }
+
+    /// Inset corners for the inner fill of the tab group popup box, matching
+    /// `popup_corners` while keeping arcs concentric and slants parallel.
+    fn popup_corners_inset(&self, outer_height: f32, inset: f32) -> Option<Corners> {
+        match self.style.tab_shape {
+            TabShape::Rounded => {
+                let width = Dimension::Pixels((self.corner_x - inset).max(0.));
+                let height = Dimension::Pixels((self.corner_y - inset).max(0.));
+                let round = |poly| SizedPoly {
+                    width,
+                    height,
+                    poly,
+                };
+                Some(Corners {
+                    top_left: round(TOP_LEFT_ROUNDED_CORNER),
+                    top_right: round(TOP_RIGHT_ROUNDED_CORNER),
+                    bottom_left: round(BOTTOM_LEFT_ROUNDED_CORNER),
+                    bottom_right: round(BOTTOM_RIGHT_ROUNDED_CORNER),
+                })
+            }
+            _ => self.inset_corners(true, outer_height, inset),
+        }
     }
 }
 
@@ -322,14 +715,47 @@ pub struct TabBarFit {
     pub rows_full: Option<usize>,
     /// The cells a title is cut to now; a shorter title is shown in full.
     pub title_width: usize,
-    /// How many tabs each row holds now, top row first.
+    /// How many items each row holds now, top row first; a folded tab group
+    /// is one.
     pub tabs_per_row: Vec<usize>,
 }
 
+/// Returns true when the tab bar fit report changed in a way that can affect
+/// a config's row-count decision (`rows`, `rows_min`, or item count), or when
+/// a fit report first becomes available after invalidation.
+pub(crate) fn tab_bar_fit_layout_changed(
+    prev: Option<&TabBarFit>,
+    next: Option<&TabBarFit>,
+) -> bool {
+    match (prev, next) {
+        (None, Some(_)) => true,
+        (Some(a), Some(b)) => {
+            let a_items: usize = a.tabs_per_row.iter().sum();
+            let b_items: usize = b.tabs_per_row.iter().sum();
+            a.rows != b.rows || a.rows_min != b.rows_min || a_items != b_items
+        }
+        _ => false,
+    }
+}
+
 /// The tab with its title cut to `cells` cells, the last two being an
-/// ellipsis and a space. A title that already fits is returned unchanged.
-fn cut_title(item: &TabEntry, cells: usize) -> TabEntry {
+/// ellipsis and a space. A title that already fits is returned unchanged. A
+/// folded tab group's item is cut by `GroupTitle::fit`, which shortens its
+/// label before any of its marks, and only what that cannot fit is cut here.
+fn cut_title(item: &TabEntry, cells: usize, folded: &[FoldedTabGroup]) -> TabEntry {
     let mut item = item.clone();
+    if let TabBarItem::TabGroup { group_idx, .. } = item.item {
+        if let Some(group) = folded.get(group_idx) {
+            if item.title.len() > cells {
+                let attrs = item
+                    .title
+                    .get_cell(0)
+                    .map(|cell| cell.attrs().clone())
+                    .unwrap_or_else(CellAttributes::default);
+                item.title = Line::from_text(&group.text.fit(cells), &attrs, SEQ_ZERO, None);
+            }
+        }
+    }
     if item.title.len() > cells {
         let mut keep = cells.saturating_sub(2).max(1);
         // Do not split a double-width character from the cell after it.
@@ -347,8 +773,10 @@ fn cut_title(item: &TabEntry, cells: usize) -> TabEntry {
             .map(|cell| cell.attrs().clone())
             .unwrap_or_else(CellAttributes::default);
         item.title.resize(keep, SEQ_ZERO);
-        item.title
-            .append_line(Line::from_text("\u{2026} ", &attrs, SEQ_ZERO, None), SEQ_ZERO);
+        item.title.append_line(
+            Line::from_text("\u{2026} ", &attrs, SEQ_ZERO, None),
+            SEQ_ZERO,
+        );
     }
     item
 }
@@ -415,15 +843,100 @@ fn fit_titles(
     Ok((title_width, rows_min, rows_full))
 }
 
+/// How far a dimmed tab's title stays from the tab bar's background while
+/// tab group hints are shown: enough that the folded groups stand out, not so
+/// little that the other titles cannot be read.
+const HINT_DIM: f32 = 0.35;
+
+/// The color of a dimmed tab's title: the inactive tabs' text color, moved
+/// toward the tab bar's background until `HINT_DIM` of it is left.
+fn dim_color(colors: &TabBarColors) -> ColorAttribute {
+    let fg: termwiz::color::SrgbaTuple = colors.inactive_tab().fg_color.into();
+    let bg: termwiz::color::SrgbaTuple = colors.background().into();
+    ColorAttribute::TrueColorWithDefaultFallback(bg.interpolate(fg, HINT_DIM as f64))
+}
+
+/// A folded group's title with `hint` where its tab numbers were: its first
+/// `prefix_cells` cells, its leading space and numbers (`GroupTitle::prefix`),
+/// become ` <hint>: `, the hint in the hint colors. With no numbers to
+/// replace (tab numbers turned off) the hint is added and the title grows.
+fn hinted_title(
+    title: &Line,
+    prefix_cells: usize,
+    hint: char,
+    fg: ColorAttribute,
+    bg: ColorAttribute,
+) -> Line {
+    let lead = title
+        .get_cell(0)
+        .map(|cell| cell.attrs().clone())
+        .unwrap_or_default();
+    let mut hint_attrs = lead.clone();
+    hint_attrs
+        .set_foreground(fg)
+        .set_background(bg)
+        .set_intensity(termwiz::cell::Intensity::Bold);
+    let len = title.len();
+    let prefix = prefix_cells.clamp(1, len.max(1));
+    let seq = termwiz::surface::SEQ_ZERO;
+    let mut line = Line::from_text(" ", &lead, seq, None);
+    line.append_line(
+        Line::from_text(&hint.to_string(), &hint_attrs, seq, None),
+        seq,
+    );
+    line.append_line(Line::from_text(": ", &lead, seq, None), seq);
+    line.append_line(title.columns_as_line(prefix..len), seq);
+    line
+}
+
+/// A tab's title in `dim`, without the background its own title gives it.
+fn dimmed_title(title: &Line, dim: ColorAttribute) -> Line {
+    let mut out = title.clone();
+    for cell in out.cells_mut_for_attr_changes_only() {
+        let attrs = cell.attrs_mut();
+        attrs.set_foreground(dim);
+        attrs.set_background(ColorAttribute::Default);
+    }
+    out
+}
+
 impl crate::TermWindow {
     pub fn invalidate_fancy_tab_bar(&mut self) {
         self.fancy_tab_bar.take();
     }
 
+    pub(crate) fn tab_bar_fit_is_current(&self) -> bool {
+        let Some(fit) = self.tab_bar_fit.as_ref() else {
+            return false;
+        };
+        if fit.rows != self.effective_tab_bar_rows() {
+            return false;
+        }
+        let fit_items: usize = fit.tabs_per_row.iter().sum();
+        let bar_items = self
+            .tab_bar
+            .items()
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.item,
+                    TabBarItem::Tab { .. } | TabBarItem::TabGroup { .. }
+                )
+            })
+            .count();
+        fit_items == bar_items
+    }
+
+    /// The tab bar, how it fitted its tabs, and the open tab group popup laid
+    /// out against it, if one is open.
     pub fn build_fancy_tab_bar(
         &self,
         palette: &ColorPalette,
-    ) -> anyhow::Result<(ComputedElement, Option<TabBarFit>)> {
+    ) -> anyhow::Result<(
+        ComputedElement,
+        Option<TabBarFit>,
+        Option<Vec<ComputedElement>>,
+    )> {
         let tab_bar_height = self.tab_bar_pixel_height()?;
         let font = self.fonts.title_font()?;
         let metrics = RenderMetrics::with_font_metrics(&font.metrics());
@@ -436,20 +949,35 @@ impl crate::TermWindow {
             .cloned()
             .unwrap_or_else(TabBarColors::default);
 
-        let rows = self.config.tab_bar_rows.max(1);
+        let rows = self.effective_tab_bar_rows();
         // One left and one right status bucket per row; only the first is
         // reachable when the bar is a single row.
         let mut row_left_status: Vec<Vec<Element>> = vec![vec![]; rows];
         let mut row_right_status: Vec<Vec<Element>> = vec![vec![]; rows];
+
+        // While the tab group hints are shown, each folded group's item reads
+        // its hint where its tab numbers were, at the width its title has
+        // without it, and every other tab is dimmed (tab_elem).
+        let hinting = self.tab_group_hints_open();
+        let hints = if hinting {
+            tabgrouppopup::hints(
+                &self.config.quick_select_alphabet,
+                self.tab_bar.folded().len(),
+            )
+        } else {
+            vec![]
+        };
+        let (hint_fg, hint_bg) = tabgrouppopup::hint_attributes(&self.config);
+        let dim = dim_color(&colors);
+        let bar_bg = if self.focused.is_some() {
+            self.config.window_frame.active_titlebar_bg
+        } else {
+            self.config.window_frame.inactive_titlebar_bg
+        }
+        .to_linear();
         let bar_colors = ElementColors {
             border: BorderColor::default(),
-            bg: if self.focused.is_some() {
-                self.config.window_frame.active_titlebar_bg
-            } else {
-                self.config.window_frame.inactive_titlebar_bg
-            }
-            .to_linear()
-            .into(),
+            bg: bar_bg.into(),
             text: if self.focused.is_some() {
                 self.config.window_frame.active_titlebar_fg
             } else {
@@ -482,11 +1010,13 @@ impl crate::TermWindow {
 
         let item_to_elem = |item: &TabEntry| -> Element {
             let title = match item.item {
-                TabBarItem::Tab { active, .. } => paint_title(
-                    &item.title,
-                    style.title_background_paints,
-                    !active || style.active_tab_title_background,
-                ),
+                TabBarItem::Tab { active, .. } | TabBarItem::TabGroup { active, .. } => {
+                    paint_title(
+                        &item.title,
+                        style.title_background_paints,
+                        !active || style.active_tab_title_background,
+                    )
+                }
                 _ => Cow::Borrowed(&item.title),
             };
             let element = Element::with_line(&font, &title, palette);
@@ -564,7 +1094,8 @@ impl crate::TermWindow {
                     bg: new_tab_hover.bg_color.to_linear().into(),
                     text: new_tab_hover.fg_color.to_linear().into(),
                 })),
-                TabBarItem::Tab { active, .. } if active => {
+                TabBarItem::Tab { active: true, .. }
+                | TabBarItem::TabGroup { active: true, .. } => {
                     let bg = bg_color
                         .unwrap_or_else(|| active_tab.bg_color.into())
                         .to_linear();
@@ -584,7 +1115,7 @@ impl crate::TermWindow {
                                 .into(),
                         })
                 }
-                TabBarItem::Tab { .. } => element
+                TabBarItem::Tab { .. } | TabBarItem::TabGroup { .. } => element
                     .vertical_align(look.vertical_align())
                     .item_type(UIItemType::TabBar(item.item.clone()))
                     .margin(look.margin())
@@ -642,7 +1173,9 @@ impl crate::TermWindow {
         let num_tabs: f32 = items
             .iter()
             .map(|item| match item.item {
-                TabBarItem::NewTabButton | TabBarItem::Tab { .. } => 1.,
+                TabBarItem::NewTabButton | TabBarItem::Tab { .. } | TabBarItem::TabGroup { .. } => {
+                    1.
+                }
                 _ => 0.,
             })
             .sum();
@@ -671,21 +1204,102 @@ impl crate::TermWindow {
             );
         }
 
+        let stack_layers = stack_layer_colors(&colors, bar_bg);
         let tab_elem = |item: &TabEntry, tab_idx: usize, active: bool, max_width: f32| {
-            let mut elem = item_to_elem(item);
+            let is_group = matches!(item.item, TabBarItem::TabGroup { .. });
+            let retitled = match item.item {
+                TabBarItem::TabGroup { group_idx, .. } if hinting => hints
+                    .get(group_idx)
+                    .zip(self.tab_bar.folded().get(group_idx))
+                    .map(|(&hint, group)| {
+                        hinted_title(
+                            &item.title,
+                            termwiz::cell::unicode_column_width(&group.text.prefix, None),
+                            hint,
+                            hint_fg,
+                            hint_bg,
+                        )
+                    }),
+                TabBarItem::Tab { .. } if hinting => Some(dimmed_title(&item.title, dim)),
+                _ => None,
+            };
+            let hinted = is_group && retitled.is_some();
+            let mut elem = match retitled {
+                Some(title) => {
+                    let mut shown = item.clone();
+                    shown.title = title;
+                    item_to_elem(&shown)
+                }
+                None => item_to_elem(item),
+            };
+            // The tab bar's font may be proportional, so the hinted item keeps
+            // its title's width as it was, cut or not, measured rather than
+            // counted in cells: nothing in the bar moves when the hints show.
+            if hinted {
+                if let Ok(measured) = self.compute_element(
+                    &LayoutContext {
+                        height: height_context,
+                        width: width_context,
+                        bounds: euclid::rect(
+                            0.,
+                            0.,
+                            self.dimensions.pixel_width as f32,
+                            tab_bar_height,
+                        ),
+                        metrics: &metrics,
+                        gl_state: self.render_state.as_ref().unwrap(),
+                        zindex: 10,
+                    },
+                    &Element::with_line(&font, &item.title, palette),
+                ) {
+                    elem.min_width = Some(Dimension::Pixels(measured.bounds.width()));
+                }
+            }
             elem.max_width = Some(Dimension::Pixels(max_width));
             elem.content = match elem.content {
                 ElementContent::Text(_) => unreachable!(),
                 ElementContent::Poly { .. } => unreachable!(),
                 ElementContent::Children(mut kids) => {
-                    if self.config.show_close_tab_button_in_tabs {
+                    // A group closes no tab: its tabs are closed one by one.
+                    if self.config.show_close_tab_button_in_tabs && !is_group {
                         kids.push(make_x_button(&font, &metrics, &colors, tab_idx, active));
                     }
                     ElementContent::Children(kids)
                 }
             };
+            // Mark or outline the front card before adding trailing stack
+            // layers so the shell wraps only the front card instead of
+            // overwriting the stack's right padding.
             if active {
                 elem = look.mark(elem, &font, marker_color);
+            } else if is_group {
+                let has_painted_bg = style.title_background_paints == TitleBackgroundPaint::Fill
+                    && item
+                        .title
+                        .get_cell(0)
+                        .map_or(false, |c| c.attrs().background() != ColorAttribute::Default);
+                if let InheritableColor::Color(bg) = elem.colors.bg {
+                    if let Some(outline) =
+                        inactive_group_outline(has_painted_bg, bg, bar_bg, &colors)
+                    {
+                        elem = look.outline(elem, &font, outline);
+                    }
+                }
+            }
+            if let TabBarItem::TabGroup { group_idx, .. } = item.item {
+                let strips = self
+                    .tab_bar
+                    .folded()
+                    .get(group_idx)
+                    .map(|g| g.strips.as_slice())
+                    .unwrap_or(&[]);
+                let has_bg = item
+                    .title
+                    .get_cell(0)
+                    .map_or(false, |c| c.attrs().background() != ColorAttribute::Default);
+                let face_shows_primary = has_bg && (!active || style.active_tab_title_background);
+                let layers = deck_layer_colors(strips, face_shows_primary, stack_layers);
+                elem = look.stack(elem, &font, active, &layers, bar_bg);
             }
             elem
         };
@@ -720,6 +1334,9 @@ impl crate::TermWindow {
                     }
                 }
                 TabBarItem::Tab { tab_idx, active } => tab_items.push((item, tab_idx, active)),
+                // A group's tab index would only number a close button, which
+                // a group does not have.
+                TabBarItem::TabGroup { active, .. } => tab_items.push((item, 0, active)),
                 TabBarItem::NewTabButton => new_tab_ele = Some(item_to_elem(item)),
             }
         }
@@ -777,16 +1394,16 @@ impl crate::TermWindow {
         };
 
         let measure = |ele: Element| -> anyhow::Result<f32> {
-            Ok(self
-                .compute_element(&layout_context, &ele)?
-                .bounds
-                .width())
+            Ok(self.compute_element(&layout_context, &ele)?.bounds.width())
         };
         let status_width = |status: &Vec<Element>| -> anyhow::Result<f32> {
             if status.is_empty() {
                 Ok(0.)
             } else {
-                measure(Element::new(&font, ElementContent::Children(status.clone())))
+                measure(Element::new(
+                    &font,
+                    ElementContent::Children(status.clone()),
+                ))
             }
         };
         // The status of one row as elements: its entries, then any window
@@ -906,8 +1523,10 @@ impl crate::TermWindow {
                     .map(|ele| measure(ele.clone()))
                     .sum::<anyhow::Result<f32>>()?;
                 caps[0] -= lead_width;
-                let title_len: Vec<usize> =
-                    tab_items.iter().map(|(item, _, _)| item.title.len()).collect();
+                let title_len: Vec<usize> = tab_items
+                    .iter()
+                    .map(|(item, _, _)| item.title.len())
+                    .collect();
                 let max_len = title_len.iter().copied().max().unwrap_or(0);
                 let floor = self.config.tab_min_width.min(max_len);
                 let mut measured: HashMap<(usize, usize), f32> = HashMap::new();
@@ -918,8 +1537,12 @@ impl crate::TermWindow {
                         let width = match measured.get(&(i, cells)) {
                             Some(width) => *width,
                             None => {
-                                let ele =
-                                    tab_elem(&cut_title(item, cells), *tab_idx, *active, f32::MAX);
+                                let ele = tab_elem(
+                                    &cut_title(item, cells, self.tab_bar.folded()),
+                                    *tab_idx,
+                                    *active,
+                                    f32::MAX,
+                                );
                                 let width = measure(ele)?;
                                 measured.insert((i, cells), width);
                                 width
@@ -953,7 +1576,7 @@ impl crate::TermWindow {
                     }
                     for i in range.clone() {
                         let (item, tab_idx, active) = tab_items[i];
-                        let item = cut_title(item, title_width);
+                        let item = cut_title(item, title_width, self.tab_bar.folded());
                         mine.push(tab_elem(&item, tab_idx, active, caps[row].max(0.)));
                     }
                     if new_tab_row == Some(row) {
@@ -1042,8 +1665,7 @@ impl crate::TermWindow {
             let left = std::mem::take(&mut row_left_status[0]);
             if !left.is_empty() {
                 children.push(
-                    Element::new(&font, ElementContent::Children(left))
-                        .colors(bar_colors.clone()),
+                    Element::new(&font, ElementContent::Children(left)).colors(bar_colors.clone()),
                 );
             }
 
@@ -1074,7 +1696,7 @@ impl crate::TermWindow {
             .min_width(Some(Dimension::Pixels(self.dimensions.pixel_width as f32)))
             .min_height(Some(Dimension::Pixels(tab_bar_height)))
             .vertical_align(look.vertical_align())
-            .colors(bar_colors);
+            .colors(bar_colors.clone());
 
         let mut computed = self.compute_element(&layout_context, &tabs)?;
 
@@ -1088,7 +1710,179 @@ impl crate::TermWindow {
             },
         ));
 
-        Ok((computed, fit_report))
+        // The open popup: the group's tabs, drawn by the same element code as
+        // the bar's tabs, in a box of the bar's color with the style's
+        // corners, next to the group's item, with a point aimed at it.
+        let open_group = self.open_popup_tab().and_then(|open| {
+            let group_idx = self.tab_bar.folded_group_of(open)?;
+            let anchor = computed.ui_items().into_iter().find(|item| {
+                matches!(item.item_type,
+                    UIItemType::TabBar(TabBarItem::TabGroup { group_idx: g, .. }) if g == group_idx)
+            })?;
+            Some((group_idx, anchor))
+        });
+        let popup = match open_group {
+            Some((group_idx, anchor)) => {
+                let group = &self.tab_bar.folded()[group_idx];
+                let active_tab = mux::Mux::get()
+                    .get_window(self.mux_window_id)
+                    .map(|window| window.get_active_tab_idx());
+                // Each tab is led by its hint, a key that activates it, in
+                // quick select's label colors; the tab it was opened for is
+                // marked in those colors too.
+                let hints =
+                    tabgrouppopup::hints(&self.config.quick_select_alphabet, group.tabs.len());
+                let (hint_fg, hint_bg) = tabgrouppopup::hint_colors(&self.config, palette);
+                let marked = self.get_modal().and_then(|modal| {
+                    modal
+                        .downcast_ref::<tabgrouppopup::TabGroupPopup>()
+                        .and_then(|popup| popup.marked)
+                });
+                let mut entries = vec![];
+                for (k, (tab_idx, active, entry)) in
+                    group.entries(active_tab).into_iter().enumerate()
+                {
+                    if let Some(hint) = hints.get(k) {
+                        entries.push(
+                            Element::new(&font, ElementContent::Text(hint.to_string()))
+                                .vertical_align(VerticalAlign::Middle)
+                                .margin(BoxDimension {
+                                    left: Dimension::Cells(0.3),
+                                    right: Dimension::Cells(0.15),
+                                    top: Dimension::Pixels(0.),
+                                    bottom: Dimension::Pixels(0.),
+                                })
+                                .padding(BoxDimension {
+                                    left: Dimension::Cells(0.25),
+                                    right: Dimension::Cells(0.25),
+                                    top: Dimension::Pixels(0.),
+                                    bottom: Dimension::Pixels(0.),
+                                })
+                                .colors(ElementColors {
+                                    border: BorderColor::new(hint_bg),
+                                    bg: hint_bg.into(),
+                                    text: hint_fg.into(),
+                                })
+                                .item_type(UIItemType::TabGroupPopup(Some(tab_idx))),
+                        );
+                    }
+                    let mut elem = item_to_elem(&entry);
+                    if active {
+                        elem = look.mark(elem, &font, marker_color);
+                    } else if marked == group.ids.get(k).copied() {
+                        elem = look.ring(elem, &font, hint_bg);
+                    }
+                    elem.item_type = Some(UIItemType::TabGroupPopup(Some(tab_idx)));
+                    entries.push(elem);
+                }
+                let edge = colors.inactive_tab_hover().bg_color.to_linear();
+                let cell_height = metrics.cell_size.height as f32;
+                let popup_pad_x = Dimension::Cells(0.4).evaluate_as_pixels(width_context);
+                let popup_pad_y = Dimension::Cells(0.2).evaluate_as_pixels(height_context);
+                let entry_margin_y = match look.style.tab_vertical_align {
+                    TabVerticalAlign::TerminalEdge => {
+                        Dimension::Cells(0.2).evaluate_as_pixels(height_context)
+                    }
+                    TabVerticalAlign::Middle => 0.,
+                };
+                let popup_height =
+                    look.height + entry_margin_y + 2. * popup_pad_y + 2. * TAB_BORDER;
+                let (outer_pad, inner_pad) =
+                    look.outline_split(popup_height, popup_pad_x, popup_pad_y);
+                let inner_popup = Element::new(&font, ElementContent::Children(entries))
+                    .vertical_align(VerticalAlign::Top)
+                    .padding(pixel_box(inner_pad))
+                    .border(BoxDimension::new(Dimension::Pixels(0.)))
+                    .border_corners(look.popup_corners_inset(popup_height, TAB_BORDER))
+                    .colors(ElementColors {
+                        border: BorderColor::new(bar_bg),
+                        bg: bar_colors.bg.clone(),
+                        text: bar_colors.text.clone(),
+                    });
+                let popup_box = Element::new(&font, ElementContent::Children(vec![inner_popup]))
+                    .item_type(UIItemType::TabGroupPopup(None))
+                    .vertical_align(VerticalAlign::Middle)
+                    .padding(pixel_box(outer_pad))
+                    .border(BoxDimension::new(Dimension::Pixels(0.)))
+                    .border_corners(look.popup_corners(popup_height))
+                    .colors(ElementColors {
+                        border: BorderColor::new(edge),
+                        bg: edge.into(),
+                        text: bar_colors.text.clone(),
+                    });
+                let window_width = self.dimensions.pixel_width as f32;
+                let popup_context = LayoutContext {
+                    height: height_context,
+                    width: width_context,
+                    bounds: euclid::rect(
+                        0.,
+                        0.,
+                        (window_width - 8.).max(1.),
+                        self.dimensions.pixel_height as f32,
+                    ),
+                    metrics: &metrics,
+                    gl_state: self.render_state.as_ref().unwrap(),
+                    zindex: 100,
+                };
+                let mut boxed = self.compute_element(&popup_context, &popup_box)?;
+                let item = euclid::rect(
+                    anchor.x as f32,
+                    anchor.y as f32,
+                    anchor.width as f32,
+                    anchor.height as f32,
+                );
+                let point_height = (cell_height * 0.5).round().max(4.);
+                let point_width = (point_height * 1.6).round();
+                let (origin, above) = tabgrouppopup::popup_origin(
+                    item,
+                    boxed.bounds.size.to_untyped(),
+                    window_width,
+                    computed.bounds.to_untyped(),
+                    self.config.tab_bar_at_bottom,
+                    point_height,
+                    4.,
+                );
+                boxed.translate(euclid::vec2(origin.x, origin.y));
+                let point = Element::new(
+                    &font,
+                    ElementContent::Poly {
+                        line_width: metrics.underline_height.max(1),
+                        poly: SizedPoly {
+                            poly: if above {
+                                TAB_GROUP_POINT_DOWN
+                            } else {
+                                TAB_GROUP_POINT_UP
+                            },
+                            width: Dimension::Pixels(point_width),
+                            height: Dimension::Pixels(point_height),
+                        },
+                    },
+                )
+                .colors(ElementColors {
+                    border: BorderColor::default(),
+                    bg: LinearRgba::TRANSPARENT.into(),
+                    text: edge.into(),
+                });
+                let mut point = self.compute_element(&popup_context, &point)?;
+                let point_x = tabgrouppopup::point_x(
+                    item,
+                    origin.x,
+                    boxed.bounds.width(),
+                    point_width,
+                    look.corner_x.max(cell_height / 2.),
+                );
+                let point_y = if above {
+                    origin.y + boxed.bounds.height() - 1.
+                } else {
+                    origin.y - point_height + 1.
+                };
+                point.translate(euclid::vec2(point_x, point_y));
+                Some(vec![boxed, point])
+            }
+            None => None,
+        };
+
+        Ok((computed, fit_report, popup))
     }
 
     pub fn paint_fancy_tab_bar(&self) -> anyhow::Result<Vec<UIItem>> {
@@ -1413,6 +2207,74 @@ mod test {
         assert_eq!(pixels(look.margin()), sides(0., -3., 0., 0.));
     }
 
+    fn text(line: &Line) -> String {
+        (0..line.len())
+            .filter_map(|i| line.get_cell(i).map(|c| c.str().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_hint_takes_the_place_of_a_groups_numbers() {
+        let seq = termwiz::surface::SEQ_ZERO;
+        let plain = termwiz::cell::CellAttributes::default();
+        let title = Line::from_text(" 3\u{2013}5: philemon ", &plain, seq, None);
+        let fg = ColorAttribute::PaletteIndex(0);
+        let bg = ColorAttribute::PaletteIndex(1);
+        let hinted = hinted_title(&title, 6, 's', fg, bg);
+        assert_eq!(text(&hinted), " s: philemon ");
+        let hint = hinted.get_cell(1).unwrap();
+        assert_eq!(
+            (hint.attrs().foreground(), hint.attrs().background()),
+            (fg, bg)
+        );
+        assert_eq!(
+            hinted.get_cell(0).unwrap().attrs().background(),
+            ColorAttribute::Default
+        );
+    }
+
+    #[test]
+    fn a_hint_with_no_numbers_to_replace_is_added_in_front_of_the_label() {
+        let seq = termwiz::surface::SEQ_ZERO;
+        let plain = termwiz::cell::CellAttributes::default();
+        let title = Line::from_text(" philemon ", &plain, seq, None);
+        let hinted = hinted_title(
+            &title,
+            1,
+            'a',
+            ColorAttribute::Default,
+            ColorAttribute::Default,
+        );
+        assert_eq!(text(&hinted), " a: philemon ");
+    }
+
+    #[test]
+    fn a_dimmed_title_loses_its_own_background_and_takes_the_dim_color() {
+        let seq = termwiz::surface::SEQ_ZERO;
+        let tint = ColorAttribute::PaletteIndex(2);
+        let mut attrs = termwiz::cell::CellAttributes::default();
+        attrs.set_background(tint);
+        let title = Line::from_text(" 7: braid ", &attrs, seq, None);
+        let dim = ColorAttribute::PaletteIndex(8);
+        let dimmed = dimmed_title(&title, dim);
+        assert_eq!(text(&dimmed), " 7: braid ");
+        for i in 0..dimmed.len() {
+            let cell = dimmed.get_cell(i).unwrap();
+            assert_eq!(cell.attrs().foreground(), dim);
+            assert_eq!(cell.attrs().background(), ColorAttribute::Default);
+        }
+    }
+
+    #[test]
+    fn hint_letters_follow_quick_select_alphabet() {
+        assert_eq!(
+            tabgrouppopup::hints("ASdf", 3)
+                .into_iter()
+                .collect::<String>(),
+            "asd"
+        );
+    }
+
     #[test]
     fn a_title_background_paints_where_the_style_says() {
         let tint = ColorAttribute::TrueColorWithDefaultFallback(termwiz::color::SrgbaTuple(
@@ -1451,6 +2313,303 @@ mod test {
         assert!(matches!(
             paint_title(&plain, TitleBackgroundPaint::Text, true),
             Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn group_margin_keeps_slant_nesting_within_cut_and_clamps_deeper_overlaps() {
+        // Slant whose negative gap fits inside the slant cut keeps its native seam.
+        let mut slant = FancyTabBarStyle::default();
+        slant.tab_shape = TabShape::Slant;
+        slant.tab_corner_size = Dimension::Cells(0.6);
+        slant.tab_gap = Dimension::Cells(-0.5);
+        let slant_look = look(slant, true);
+        assert!(pixels(slant_look.margin()).right < 0.);
+        assert_eq!(
+            pixels(slant_look.group_margin()).right,
+            pixels(slant_look.margin()).right
+        );
+
+        // Slant whose negative gap exceeds the slant cut clamps at -corner_x.
+        let mut deep_slant = FancyTabBarStyle::default();
+        deep_slant.tab_shape = TabShape::Slant;
+        deep_slant.tab_corner_size = Dimension::Cells(0.6);
+        deep_slant.tab_gap = Dimension::Cells(-0.9);
+        let deep_look = look(deep_slant, true);
+        assert_eq!(pixels(deep_look.group_margin()).right, -deep_look.corner_x);
+
+        // Non-slant negative gap clamps to 1px clearance; positive gap passes through.
+        let mut square = FancyTabBarStyle::default();
+        square.tab_shape = TabShape::Square;
+        square.tab_gap = Dimension::Cells(-0.3);
+        let square_look = look(square, true);
+        assert_eq!(pixels(square_look.group_margin()).right, 1.);
+
+        let mut pill = FancyTabBarStyle::default();
+        pill.tab_shape = TabShape::Pill;
+        pill.tab_gap = Dimension::Cells(0.4);
+        let pill_look = look(pill, true);
+        assert_eq!(
+            pixels(pill_look.group_margin()).right,
+            pixels(pill_look.margin()).right
+        );
+    }
+
+    #[test]
+    fn neutral_group_palette_stays_cool_slate_and_outlines_bar_colored_groups() {
+        let colors = TabBarColors::default();
+        let dark_bar = config::RgbaColor::from((0x08, 0x07, 0x10)).to_linear();
+        let ([l1, l2], outline) = neutral_group_palette(dark_bar);
+        assert_eq!(stack_layer_colors(&colors, dark_bar), [l1, l2]);
+        // Cool neutral slate: no purple dominance (r <= g < b) and distinct from bar bg.
+        assert!(l1.0 <= l1.1 && l1.1 < l1.2);
+        assert!(l2.0 <= l2.1 && l2.1 < l2.2);
+        assert_ne!(l1, dark_bar);
+        assert_ne!(l1, l2);
+
+        // Bar-colored untinted group gets the cool-slate outline; tinted or filled tabs do not.
+        assert_eq!(
+            inactive_group_outline(false, dark_bar, dark_bar, &colors),
+            Some(outline)
+        );
+        assert_eq!(
+            inactive_group_outline(false, colors.background().to_linear(), dark_bar, &colors),
+            Some(outline)
+        );
+        let tinted_bg = config::RgbaColor::from((0x15, 0x30, 0x1F)).to_linear();
+        assert_eq!(
+            inactive_group_outline(true, tinted_bg, dark_bar, &colors),
+            None
+        );
+        assert_eq!(
+            inactive_group_outline(true, dark_bar, dark_bar, &colors),
+            None
+        );
+        assert_eq!(
+            inactive_group_outline(false, tinted_bg, dark_bar, &colors),
+            None
+        );
+
+        // Light bar gets its own cool-slate palette distinct from dark bar's.
+        let light_bar = config::RgbaColor::from((0xF2, 0xF2, 0xF5)).to_linear();
+        let ([ll1, _], _) = neutral_group_palette(light_bar);
+        assert_ne!(ll1, l1);
+    }
+
+    #[test]
+    fn deck_layer_colors_shows_secondary_or_primary_first_when_active_drops_tint() {
+        let color = |hex: &str| hex.parse::<termwiz::color::SrgbaTuple>().unwrap();
+        let red = color("#C93058");
+        let green = color("#289171");
+        let gold = color("#AB8B2E");
+        let purple = color("#8552D6");
+        let neutral = [color("#2A2E3E").to_linear(), color("#1B1E29").to_linear()];
+
+        // Idle: two neutral cards.
+        assert_eq!(deck_layer_colors(&[], true, neutral), neutral);
+        assert_eq!(deck_layer_colors(&[], false, neutral), neutral);
+
+        // Single-status inactive (face shows primary): two neutral cards.
+        assert_eq!(deck_layer_colors(&[green], true, neutral), neutral);
+
+        // Single-status active where face drops tint: primary moves to deck 1.
+        assert_eq!(
+            deck_layer_colors(&[green], false, neutral),
+            [green.to_linear(), neutral[1]]
+        );
+
+        // Two-status inactive: secondary on deck 1, deeper neutral on deck 2.
+        assert_eq!(
+            deck_layer_colors(&[green, purple], true, neutral),
+            [purple.to_linear(), neutral[1]]
+        );
+
+        // Two-status active where face drops tint: primary then secondary.
+        assert_eq!(
+            deck_layer_colors(&[green, purple], false, neutral),
+            [green.to_linear(), purple.to_linear()]
+        );
+
+        // Three-status inactive and active: always two trailing cards so
+        // highlighting a folder never changes its width.
+        assert_eq!(
+            deck_layer_colors(&[red, green, gold], true, neutral),
+            [green.to_linear(), gold.to_linear()]
+        );
+        assert_eq!(
+            deck_layer_colors(&[red, green, gold], false, neutral),
+            [red.to_linear(), green.to_linear()]
+        );
+
+        // Four-status inactive and active: stays capped at two trailing cards.
+        assert_eq!(
+            deck_layer_colors(&[red, green, gold, purple], true, neutral),
+            [green.to_linear(), gold.to_linear()]
+        );
+        assert_eq!(
+            deck_layer_colors(&[red, green, gold, purple], false, neutral),
+            [red.to_linear(), green.to_linear()]
+        );
+    }
+
+    #[test]
+    fn outline_shell_keeps_size_and_concentric_inset_corners_for_every_shape() {
+        // Pill: concentric inner radius (H/2 - 1), exact outer size preserved.
+        let pill = look(
+            FancyTabBarStyle {
+                tab_shape: TabShape::Pill,
+                tab_padding_x: Dimension::Cells(0.8),
+                tab_padding_y: Dimension::Cells(0.15),
+                ..Default::default()
+            },
+            true,
+        );
+        let (outer, inner) = pill.outline_split(pill.height, pill.padding_x, pill.padding_y);
+        assert_eq!(outer, sides(TAB_BORDER, TAB_BORDER, TAB_BORDER, TAB_BORDER));
+        assert_eq!(
+            sides(
+                outer.left + inner.left,
+                outer.right + inner.right,
+                outer.top + inner.top,
+                outer.bottom + inner.bottom,
+            ),
+            sides(
+                pill.padding_x + TAB_BORDER,
+                pill.padding_x + TAB_BORDER,
+                pill.padding_y + TAB_BORDER,
+                pill.padding_y + TAB_BORDER,
+            )
+        );
+        let outer_c = pill.corners(false, 38.).unwrap();
+        let inner_c = pill.inset_corners(false, 38., TAB_BORDER).unwrap();
+        assert_eq!(outer_c.top_left.width, Dimension::Pixels(19.));
+        assert_eq!(inner_c.top_left.width, Dimension::Pixels(18.));
+        assert_eq!(inner_c.bottom_right.height, Dimension::Pixels(18.));
+        assert_eq!(
+            pill.popup_corners_inset(48., TAB_BORDER)
+                .unwrap()
+                .top_left
+                .width,
+            Dimension::Pixels(23.)
+        );
+
+        // Square with 0px horizontal padding (statusline) keeps exact width.
+        let square = look(
+            FancyTabBarStyle {
+                tab_shape: TabShape::Square,
+                tab_padding_x: Dimension::Pixels(0.),
+                tab_padding_y: Dimension::Cells(0.2),
+                ..Default::default()
+            },
+            true,
+        );
+        let (sq_outer, sq_inner) =
+            square.outline_split(square.height, square.padding_x, square.padding_y);
+        assert_eq!(
+            sq_outer,
+            sides(TAB_BORDER, TAB_BORDER, TAB_BORDER, TAB_BORDER)
+        );
+        assert_eq!(sq_inner.left, 0.);
+        assert_eq!(sq_outer.left + sq_inner.left, TAB_BORDER);
+        assert_eq!(square.inset_corners(false, square.height, TAB_BORDER), None);
+
+        // Rounded: inner corner radii shrink by TAB_BORDER on both axes.
+        let rounded = look(FancyTabBarStyle::default(), true);
+        let r_inner = rounded
+            .inset_corners(false, rounded.height, TAB_BORDER)
+            .unwrap();
+        assert_eq!(
+            r_inner.bottom_left.width,
+            Dimension::Pixels(rounded.corner_x - TAB_BORDER)
+        );
+        assert_eq!(
+            r_inner.bottom_left.height,
+            Dimension::Pixels(rounded.corner_y - TAB_BORDER)
+        );
+        assert_eq!(r_inner.top_left, SizedPoly::none());
+        let r_popup = rounded.popup_corners_inset(48., TAB_BORDER).unwrap();
+        assert_eq!(
+            r_popup.top_left.width,
+            Dimension::Pixels(rounded.corner_x - TAB_BORDER)
+        );
+        assert_eq!(
+            r_popup.bottom_right.height,
+            Dimension::Pixels(rounded.corner_y - TAB_BORDER)
+        );
+
+        // Slant: outer horizontal pad clears both angled ends without growing the tab.
+        let slant = look(
+            FancyTabBarStyle {
+                tab_shape: TabShape::Slant,
+                tab_corner_size: Dimension::Cells(0.6),
+                tab_padding_x: Dimension::Cells(0.9),
+                tab_padding_y: Dimension::Cells(0.2),
+                ..Default::default()
+            },
+            true,
+        );
+        let h = slant.height;
+        let (sl_outer, sl_inner) = slant.outline_split(h, slant.padding_x, slant.padding_y);
+        assert_eq!(sl_outer.left + sl_inner.left, slant.padding_x + TAB_BORDER);
+        let sl_c = slant.inset_corners(false, h, TAB_BORDER).unwrap();
+        let inner_run = sl_c.top_left.width.evaluate_as_pixels(WIDTH);
+        assert_eq!(sl_c.top_left.height, Dimension::Pixels(h - 2. * TAB_BORDER));
+        // Outer left diagonal at y = TAB_BORDER and y = h - TAB_BORDER stays strictly
+        // to the left of the inner parallelogram's left edge.
+        let outer_at_top = slant.corner_x * (1. - TAB_BORDER / h);
+        let outer_at_bottom = slant.corner_x * (TAB_BORDER / h);
+        assert!(sl_outer.left + inner_run > outer_at_top);
+        assert!(sl_outer.left > outer_at_bottom);
+    }
+
+    #[test]
+    fn tab_bar_fit_layout_changed_detects_row_and_item_transitions_only() {
+        let base = TabBarFit {
+            rows: 2,
+            rows_min: Some(2),
+            rows_full: Some(3),
+            title_width: 18,
+            tabs_per_row: vec![10, 8],
+        };
+        assert!(!tab_bar_fit_layout_changed(None, None));
+        assert!(tab_bar_fit_layout_changed(None, Some(&base)));
+        assert!(!tab_bar_fit_layout_changed(Some(&base), None));
+        assert!(!tab_bar_fit_layout_changed(Some(&base), Some(&base)));
+
+        // Cosmetic width/rows_full shifts do not schedule extra status ticks.
+        let title_shifted = TabBarFit {
+            title_width: 16,
+            rows_full: Some(4),
+            ..base.clone()
+        };
+        assert!(!tab_bar_fit_layout_changed(
+            Some(&base),
+            Some(&title_shifted)
+        ));
+
+        // Row count, minimum rows, or total item count changes do notify.
+        let rows_changed = TabBarFit {
+            rows: 3,
+            ..base.clone()
+        };
+        assert!(tab_bar_fit_layout_changed(Some(&base), Some(&rows_changed)));
+
+        let rows_min_changed = TabBarFit {
+            rows_min: Some(3),
+            ..base.clone()
+        };
+        assert!(tab_bar_fit_layout_changed(
+            Some(&base),
+            Some(&rows_min_changed)
+        ));
+
+        let items_changed = TabBarFit {
+            tabs_per_row: vec![10, 7],
+            ..base.clone()
+        };
+        assert!(tab_bar_fit_layout_changed(
+            Some(&base),
+            Some(&items_changed)
         ));
     }
 }

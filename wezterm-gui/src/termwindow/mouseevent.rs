@@ -1,4 +1,5 @@
 use crate::tabbar::TabBarItem;
+use crate::termwindow::tabgrouppopup::{press_on_popup, PressOnPopup};
 use crate::termwindow::{
     GuiWin, MouseCapture, PositionedSplit, ScrollHit, TermWindowNotif, UIItem, UIItemType, TMB,
 };
@@ -36,25 +37,47 @@ impl super::TermWindow {
 
     fn leave_ui_item(&mut self, item: &UIItem) {
         match item.item_type {
-            UIItemType::TabBar(_) => {
-                self.update_title_post_status();
-            }
-            UIItemType::CloseTab(_)
+            UIItemType::TabBar(_)
+            | UIItemType::TabGroupPopup(_)
+            | UIItemType::CloseTab(_)
             | UIItemType::AboveScrollThumb
             | UIItemType::BelowScrollThumb
             | UIItemType::ScrollThumb
-            | UIItemType::Split(_) => {}
+            | UIItemType::Split(_)
+            | UIItemType::PickerScrim
+            | UIItemType::PickerModal
+            | UIItemType::PickerRow(_)
+            | UIItemType::CardGridScrim
+            | UIItemType::CardGridModal
+            | UIItemType::CardGridFilter
+            | UIItemType::CardGridCard(_)
+            | UIItemType::CardGridCardAction(_)
+            | UIItemType::CardGridHeaderAction(_)
+            | UIItemType::CardGridDockItem(_)
+            | UIItemType::CardGridPageNav(_) => {}
         }
     }
 
     fn enter_ui_item(&mut self, item: &UIItem) {
         match item.item_type {
             UIItemType::TabBar(_) => {}
-            UIItemType::CloseTab(_)
+            UIItemType::TabGroupPopup(_)
+            | UIItemType::CloseTab(_)
             | UIItemType::AboveScrollThumb
             | UIItemType::BelowScrollThumb
             | UIItemType::ScrollThumb
-            | UIItemType::Split(_) => {}
+            | UIItemType::Split(_)
+            | UIItemType::PickerScrim
+            | UIItemType::PickerModal
+            | UIItemType::PickerRow(_)
+            | UIItemType::CardGridScrim
+            | UIItemType::CardGridModal
+            | UIItemType::CardGridFilter
+            | UIItemType::CardGridCard(_)
+            | UIItemType::CardGridCardAction(_)
+            | UIItemType::CardGridHeaderAction(_)
+            | UIItemType::CardGridDockItem(_)
+            | UIItemType::CardGridPageNav(_) => {}
         }
     }
 
@@ -125,6 +148,16 @@ impl super::TermWindow {
             WMEK::Release(ref press) => {
                 self.current_mouse_capture = None;
                 self.current_mouse_buttons.retain(|p| p != press);
+                if self.popup_dismiss_press == Some(*press) {
+                    // The press that closed a tab group popup went no further,
+                    // and neither does its release.
+                    self.popup_dismiss_press = None;
+                    return;
+                }
+                if self.picker_dismiss_press.as_ref() == Some(press) {
+                    self.picker_dismiss_press = None;
+                    return;
+                }
                 if press == &MousePress::Left && self.window_drag_position.take().is_some() {
                     // Completed a window drag
                     return;
@@ -216,6 +249,40 @@ impl super::TermWindow {
             None
         };
 
+        // A press outside an open tab group popup closes it. In the tab bar it
+        // then acts as it would with no popup, and a press on a group's item
+        // toggles that group's popup instead; anywhere else it goes no
+        // further, and neither does its release.
+        if let WMEK::Press(press) = &event.kind {
+            // A press while tab group hints are shown closes them, then acts
+            // as it would without them.
+            self.close_tab_group_hints();
+            if self.open_popup_tab().is_some() {
+                match press_on_popup(ui_item.as_ref().map(|item| &item.item_type)) {
+                    PressOnPopup::Keep => {}
+                    PressOnPopup::CloseAndAct => self.close_tab_group_popup(),
+                    PressOnPopup::CloseOnly => {
+                        self.close_tab_group_popup();
+                        self.popup_dismiss_press = Some(*press);
+                        // Nor does it count toward a double click.
+                        self.last_mouse_click = None;
+                        return;
+                    }
+                }
+            }
+            if self.has_picker_modal() || self.has_card_grid_modal() {
+                if let Some(item) = &ui_item {
+                    if matches!(
+                        item.item_type,
+                        UIItemType::TabBar(_) | UIItemType::CloseTab(_)
+                    ) {
+                        self.close_picker();
+                        self.close_card_grid();
+                    }
+                }
+            }
+        }
+
         if let Some(item) = ui_item.clone() {
             if capture_mouse {
                 self.current_mouse_capture = Some(MouseCapture::UI);
@@ -239,14 +306,23 @@ impl super::TermWindow {
             );
         }
 
-        if prior_ui_item != ui_item {
+        // Fancy tab bar hover styling is painted from current_mouse_event via
+        // Element::hover_colors, and moving over modals/popups or non-tab-bar
+        // items in retro mode changes nothing in the tab bar.
+        if should_rebuild_tab_bar_for_mouse_hover(
+            self.config.use_fancy_tab_bar,
+            prior_ui_item.as_ref().map(|item| &item.item_type),
+            ui_item.as_ref().map(|item| &item.item_type),
+        ) {
             self.update_title_post_status();
         }
     }
 
     pub fn mouse_leave_impl(&mut self, context: &dyn WindowOps) {
         self.current_mouse_event = None;
-        self.update_title();
+        if !self.config.use_fancy_tab_bar {
+            self.update_title_post_status();
+        }
         context.set_cursor(Some(CursorIcon::Default));
         context.invalidate();
     }
@@ -382,6 +458,139 @@ impl super::TermWindow {
             UIItemType::CloseTab(idx) => {
                 self.mouse_event_close_tab(idx, event, context);
             }
+            UIItemType::TabGroupPopup(entry) => {
+                if let (Some(tab_idx), WMEK::Press(MousePress::Left)) = (entry, &event.kind) {
+                    self.activate_tab(tab_idx as isize).ok();
+                    self.close_tab_group_popup();
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::PickerScrim => {
+                if let WMEK::Press(press) = &event.kind {
+                    self.close_picker();
+                    self.picker_dismiss_press = Some(*press);
+                    self.last_mouse_click = None;
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::PickerModal => {
+                if let WMEK::VertWheel(n) = event.kind {
+                    if let Some(modal) = self.get_modal() {
+                        if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>() {
+                            picker.scroll_by(if n < 0 { 1 } else { -1 }, self);
+                        }
+                    }
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::PickerRow(display_idx) => {
+                match event.kind {
+                    WMEK::Press(MousePress::Left) => {
+                        if let Some(modal) = self.get_modal() {
+                            if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>()
+                            {
+                                picker.activate_display_row(display_idx, self);
+                            }
+                        }
+                    }
+                    WMEK::VertWheel(n) => {
+                        if let Some(modal) = self.get_modal() {
+                            if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>()
+                            {
+                                picker.scroll_by(if n < 0 { 1 } else { -1 }, self);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridScrim => {
+                if let WMEK::Press(press) = &event.kind {
+                    self.close_card_grid();
+                    self.picker_dismiss_press = Some(*press);
+                    self.last_mouse_click = None;
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridModal => {
+                if let WMEK::VertWheel(n) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| {
+                        grid.step_page(if n < 0 { 1 } else { -1 }, tw)
+                    });
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridFilter => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| grid.focus_filter(tw));
+                }
+                context.set_cursor(Some(CursorIcon::Text));
+            }
+            UIItemType::CardGridCard(display_idx) => {
+                match event.kind {
+                    WMEK::Press(MousePress::Left) => {
+                        self.with_card_grid_modal(|grid, tw| grid.activate_card(display_idx, tw));
+                        self.swallow_closed_card_grid_release(MousePress::Left);
+                    }
+                    WMEK::VertWheel(n) => {
+                        self.with_card_grid_modal(|grid, tw| {
+                            grid.step_page(if n < 0 { 1 } else { -1 }, tw)
+                        });
+                    }
+                    _ => {}
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridCardAction(display_idx) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| {
+                        grid.activate_card_action(display_idx, tw)
+                    });
+                    self.swallow_closed_card_grid_release(MousePress::Left);
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridHeaderAction(idx) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| grid.activate_header_action(idx, tw));
+                    self.swallow_closed_card_grid_release(MousePress::Left);
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridDockItem(idx) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| grid.activate_dock_item(idx, tw));
+                    self.swallow_closed_card_grid_release(MousePress::Left);
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridPageNav(delta) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| grid.step_page(delta, tw));
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+        }
+    }
+
+    fn with_card_grid_modal(
+        &mut self,
+        f: impl FnOnce(&super::card_grid::CardGridModal, &mut Self),
+    ) {
+        if let Some(modal) = self.get_modal() {
+            if let Some(grid) = modal.downcast_ref::<super::card_grid::CardGridModal>() {
+                f(grid, self);
+            }
+        }
+    }
+
+    /// Swallow the matching mouse release whenever a press inside CardGridModal
+    /// closed the modal so the release cannot leak into the pane underneath.
+    fn swallow_closed_card_grid_release(&mut self, press: MousePress) {
+        if !self.has_card_grid_modal() {
+            self.picker_dismiss_press = Some(press);
+            self.last_mouse_click = None;
         }
     }
 
@@ -464,6 +673,9 @@ impl super::TermWindow {
                 TabBarItem::Tab { tab_idx, .. } => {
                     self.activate_tab(tab_idx as isize).ok();
                 }
+                TabBarItem::TabGroup { group_idx, .. } => {
+                    self.click_tab_group(group_idx);
+                }
                 TabBarItem::NewTabButton { .. } => {
                     self.do_new_tab_button_click(MousePress::Left);
                 }
@@ -517,13 +729,14 @@ impl super::TermWindow {
                 TabBarItem::NewTabButton { .. } => {
                     self.do_new_tab_button_click(MousePress::Middle);
                 }
-                TabBarItem::None
+                TabBarItem::TabGroup { .. }
+                | TabBarItem::None
                 | TabBarItem::LeftStatus(_)
                 | TabBarItem::RightStatus(_)
                 | TabBarItem::WindowButton(_) => {}
             },
             WMEK::Press(MousePress::Right) => match item {
-                TabBarItem::Tab { .. } => {
+                TabBarItem::Tab { .. } | TabBarItem::TabGroup { .. } => {
                     self.show_tab_navigator();
                 }
                 TabBarItem::NewTabButton { .. } => {
@@ -550,6 +763,7 @@ impl super::TermWindow {
                 }
                 TabBarItem::WindowButton(_)
                 | TabBarItem::Tab { .. }
+                | TabBarItem::TabGroup { .. }
                 | TabBarItem::NewTabButton { .. } => {}
             },
             WMEK::VertWheel(n) => {
@@ -1044,10 +1258,93 @@ impl super::TermWindow {
     }
 }
 
+/// Whether moving the pointer between `prior` and `current` UI items requires
+/// rebuilding `TabBarState`.
+///
+/// In the fancy tab bar, hover colors are evaluated at paint time from
+/// `current_mouse_event` via `Element::hover_colors` after `context.invalidate()`,
+/// so hovering across tab bar items needs no tab bar rebuild.
+///
+/// In the retro tab bar, hover cells are baked into `TabBarState::line`, so any
+/// move that enters, leaves, or crosses within a `TabBar` item rebuilds once
+/// (and non-tab-bar UI items such as splits or scrollbars never do).
+fn should_rebuild_tab_bar_for_mouse_hover(
+    use_fancy_tab_bar: bool,
+    prior: Option<&UIItemType>,
+    current: Option<&UIItemType>,
+) -> bool {
+    if use_fancy_tab_bar {
+        return false;
+    }
+    matches!(prior, Some(UIItemType::TabBar(_))) || matches!(current, Some(UIItemType::TabBar(_)))
+}
+
 fn mouse_press_to_tmb(press: &MousePress) -> TMB {
     match press {
         MousePress::Left => TMB::Left,
         MousePress::Right => TMB::Right,
         MousePress::Middle => TMB::Middle,
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn fancy_tab_bar_never_rebuilds_on_hover_transitions() {
+        let tab0 = UIItemType::TabBar(TabBarItem::Tab {
+            tab_idx: 0,
+            active: true,
+        });
+        let tab1 = UIItemType::TabBar(TabBarItem::Tab {
+            tab_idx: 1,
+            active: false,
+        });
+        assert!(!should_rebuild_tab_bar_for_mouse_hover(
+            true,
+            Some(&tab0),
+            Some(&tab1),
+        ));
+        assert!(!should_rebuild_tab_bar_for_mouse_hover(
+            true,
+            Some(&tab0),
+            None,
+        ));
+        assert!(!should_rebuild_tab_bar_for_mouse_hover(
+            true,
+            None,
+            Some(&tab1),
+        ));
+    }
+
+    #[test]
+    fn retro_tab_bar_rebuilds_only_when_hover_touches_tab_bar() {
+        let bar = UIItemType::TabBar(TabBarItem::Tab {
+            tab_idx: 0,
+            active: false,
+        });
+        let thumb = UIItemType::ScrollThumb;
+        assert!(should_rebuild_tab_bar_for_mouse_hover(
+            false,
+            Some(&bar),
+            Some(&bar),
+        ));
+        assert!(should_rebuild_tab_bar_for_mouse_hover(
+            false,
+            Some(&bar),
+            None,
+        ));
+        assert!(should_rebuild_tab_bar_for_mouse_hover(
+            false,
+            None,
+            Some(&bar),
+        ));
+        assert!(!should_rebuild_tab_bar_for_mouse_hover(
+            false,
+            Some(&thumb),
+            None,
+        ));
+        assert!(!should_rebuild_tab_bar_for_mouse_hover(false, None, None));
     }
 }

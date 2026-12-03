@@ -7181,6 +7181,7 @@ dependencies = [
  "wezterm-mux-server-impl",
  "wezterm-open-url",
  "wezterm-ssh",
+ "wezterm-stats",
  "wezterm-term",
  "wezterm-toast-notification",
  "wgpu",
@@ -7230,6 +7231,7 @@ dependencies = [
  "wezterm-blob-leases",
  "wezterm-gui-subcommands",
  "wezterm-mux-server-impl",
+ "wezterm-stats",
  "wezterm-term",
  "winapi",
 ]
@@ -7249,6 +7251,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "log",
+ "metrics",
  "mux",
  "portable-pty",
  "promise",
@@ -7307,6 +7310,19 @@ dependencies = [
  "thiserror 2.0.20",
  "wezterm-uds",
  "whoami",
+]
+
+[[package]]
+name = "wezterm-stats"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "config",
+ "hdrhistogram",
+ "lazy_static",
+ "metrics",
+ "parking_lot",
+ "tabout",
 ]
 
 [[package]]
