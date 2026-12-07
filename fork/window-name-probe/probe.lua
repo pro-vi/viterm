@@ -4,6 +4,8 @@ local wezterm = require("wezterm")
 local sock = os.getenv("PROBE_SOCK")
 assert(sock and sock:match("/window%-name%-probe[^/]*/"), "PROBE_SOCK must live under a window-name-probe directory")
 local c = wezterm.config_builder()
+-- The checks VM (CHECKS_VM=1) can create a window only with WebGpu.
+if os.getenv("CHECKS_VM") then c.front_end = "WebGpu" end
 -- A GUI that finds no server there fails rather than start one of its own,
 -- which would use the real HOME.
 c.unix_domains = { { name = "probe", socket_path = sock, no_serve_automatically = true } }

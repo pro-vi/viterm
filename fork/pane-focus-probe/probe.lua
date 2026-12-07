@@ -4,6 +4,8 @@ local wezterm = require("wezterm")
 local sock = os.getenv("PROBE_SOCK")
 assert(sock and sock:match("/[^/]*pane%-focus%-probe[^/]*/"), "PROBE_SOCK must live under a pane-focus-probe directory")
 local c = wezterm.config_builder()
+-- The checks VM (CHECKS_VM=1) can create a window only with WebGpu.
+if os.getenv("CHECKS_VM") then c.front_end = "WebGpu" end
 c.unix_domains = { { name = "probe", socket_path = sock, no_serve_automatically = true } }
 c.default_prog = { "/bin/sleep", "100000" }
 c.automatically_reload_config = false

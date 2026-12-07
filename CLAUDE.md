@@ -235,6 +235,53 @@ A throwaway GUI proves a rendering change without touching the mux server, the
 attention state or any shell rc file: a config of its own that loads no plugin,
 defines no unix domain, and runs `sleep` rather than a shell.
 
+Open it in the checks VM, where its window cannot take the owner's screen or
+keyboard focus. `checks-vm` (bootstrap's, on PATH) runs a command in a hidden
+macOS virtual machine that shares `~/Development` at the same path and keeps
+its own WezTerm state, so a GUI there cannot reach `human-main` either.
+`fork/vm-gui/shot.sh` opens the GUI there, waits for its window, prints
+`wezterm cli list` from the GUI's own socket, pictures the window and ends the
+GUI by its pid:
+
+```bash
+checks-vm run --timeout 180 -- fork/vm-gui/shot.sh \
+  $PWD/target/debug/wezterm-gui $PWD/target/probe.lua $PWD/target/probe.png
+```
+
+What the VM changes, checked 2026-12-07 with a release build of `build` at
+758c9fe4, `checks-vm` as of bootstrap 1c66bfbe, and a macOS 26.6.2 guest:
+
+- The GUI creates a window only with `front_end = "WebGpu"` in its config. The
+  default, OpenGL, and `Software` stop with `failed to create
+  NSOpenGLPixelFormat`. The owner's config also sets WebGpu; say with a result
+  which renderer it covers.
+- Every path, configs and outputs included, must be inside `~/Development`,
+  the only folder the VM shares.
+- A Unix socket cannot be made inside that shared folder: binding one fails
+  with `Operation not supported (os error 45)`. A harness that keeps its mux
+  server's socket in its output folder takes a folder on the guest's own disk
+  (`mktemp -d /tmp/<harness>.XXXX`), and the same command copies it into
+  `~/Development` before it ends.
+- One command holds the VM at a time and the next waits for it, so the steps
+  that wait for the GUI and query it run inside that same command, as
+  `shot.sh` does. `checks-vm shot <png>` pictures the whole VM screen from the
+  host while a command runs.
+- The window appeared 3 to 5 s after start on a running VM, and an earlier
+  first run took more than 18 s, so wait for the window, never a fixed time.
+- Point `wezterm cli` only at the socket of the GUI the command started, with
+  `--no-auto-start`: against a socket left by an earlier run it started a mux
+  server in the guest.
+- A time or memory figure measured in the VM compares only with figures
+  measured there.
+
+The harnesses under `fork/` that open a GUI run the same way, as `checks-vm run
+-- <the harness command>`; their configs pick WebGpu when `CHECKS_VM` is set,
+which the VM sets. On 2026-12-07 the title-coalesce probe ran there in both
+modes and the window-name probe's `gui` scenario passed there; the other five
+had not been run there.
+
+Open the GUI on the owner's display only when the owner asks to see it there:
+
 ```bash
 env -u WEZTERM_UNIX_SOCKET -u WEZTERM_PANE \
   ./target/debug/wezterm-gui --config-file /path/to/throwaway.lua start --class probe
@@ -242,9 +289,10 @@ env -u WEZTERM_UNIX_SOCKET -u WEZTERM_PANE \
 
 It opens on whichever display is not showing a fullscreen space, which is
 usually the built-in one. `wezterm cli list` against its own socket
-(`~/.local/share/wezterm/gui-sock-<pid>`) reports its tabs and pane sizes, and
-a single window can be captured with `screencapture -x -o -l<window id>` once
-the id is known. Kill it by the pid you started, never by pattern.
+(`~/.local/share/wezterm/gui-sock-<pid>`) reports its tabs and pane sizes.
+`screencapture` from an agent's shell on the host captures nothing (macOS
+26.7.1), so the owner looks at the window. Kill it by the pid you started,
+never by pattern.
 
 **Do not attach a second GUI to the live `human-main` mux to preview a change.**
 The attention plugin acknowledges markers in the focused window, so a second

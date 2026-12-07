@@ -46,6 +46,8 @@ cfg = os.path.join(out, "probe.lua")
 
 TEMPLATE = """local wezterm = require 'wezterm'
 local config = wezterm.config_builder()
+-- The checks VM (CHECKS_VM=1) can create a window only with WebGpu.
+if os.getenv("CHECKS_VM") then config.front_end = "WebGpu" end
 config.automatically_reload_config = true
 config.unix_domains = {{}}
 config.default_prog = {{ '/bin/sleep', '900' }}

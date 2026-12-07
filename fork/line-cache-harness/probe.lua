@@ -6,6 +6,8 @@ local wezterm = require("wezterm")
 local sock = os.getenv("PROBE_SOCK")
 assert(sock and sock:match("/line%-cache%-harness/"), "PROBE_SOCK must live under a line-cache-harness directory")
 local c = wezterm.config_builder()
+-- The checks VM (CHECKS_VM=1) can create a window only with WebGpu.
+if os.getenv("CHECKS_VM") then c.front_end = "WebGpu" end
 c.unix_domains = { { name = "probe", socket_path = sock } }
 c.default_prog = {
   "/usr/bin/python3",
