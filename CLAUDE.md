@@ -178,6 +178,7 @@ cp -R WezTerm-macos-<tag>/WezTerm.app "$e.new" &&
   mv "$e" "$e.prev-$old" &&
   mv "$e.new" "$e" &&
   rm -rf WezTerm-macos-<tag> WezTerm-macos-<tag>.zip
+viterm reload-gui --all                      # open windows move to the new engine, panes kept
 ```
 
 `~/.local/opt/viterm-engine.app` is the engine: the binaries ViTerm runs. It is
@@ -197,8 +198,12 @@ swapping the names back is the rollback. The new bundle is copied in under
 (`ls -td ~/.local/opt/viterm-engine.app.prev-*`) and remove the older ones,
 except a copy that a running process still uses: a GUI or mux server keeps
 running the bundle it started from, and `lsof -c wezterm | grep -F .app.prev-`
-lists it under its new name (checked on macOS 26.7.1, 2026-10-19). Never keep a
-copy under `target/`, which `cargo clean` deletes.
+lists it under its new name (checked on macOS 26.7.1, 2026-10-19).
+`viterm reload-gui --all` replaces each window's GUI and keeps every pane, so
+code the GUI runs (the picker, the tab bar) loads without anyone quitting
+ViTerm; the mux server stays on the engine it started from until
+`viterm restart`, which ends every pane's program (bootstrap 481ea951,
+2026-12-10). Never keep a copy under `target/`, which `cargo clean` deletes.
 
 The engine is signed with the fixed local identity `uttr-dev` (a self-signed
 code-signing certificate in the login keychain, the one uttr's
