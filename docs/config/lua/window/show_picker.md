@@ -41,6 +41,12 @@ bar visible and interactive), or replaces an already-open picker in place.
 * `footer_left`, `footer_right` - optional lists of `{ key, label, color?, key_color? }` footer hints
 * `style` - optional table controlling `shape` / `row_shape` (`"Rounded"`, `"Slant"`, `"Square"`), radii, width, `max_rows`, fonts (`title_font`, `prompt_font`, `meta_font` and sizes), colors, borders, `cursor_style` (`"Bar"` or `"Block"`), and pip geometry.
 
+Matches are ranked: an exact `label`, then a `label` prefix, then a sub-item
+match in which every query word starts a word, then fuzzy `label` matches, then
+other fuzzy matches. Within each of these, rows where more query words are
+whole words come first (`t1` ranks `t1` above `t14`), then rows the fuzzy
+matcher scores higher; rows that still tie keep the order of `items`.
+
 Built-in controls: type or paste (`Cmd+V`) to fuzzy-filter, `Tab` accepts a
 prefix ghost completion, `Up`/`Down`/`Ctrl+P`/`Ctrl+N`/`PageUp`/`PageDown`
 navigate skipping headers, `Enter` activates the selected row, and `Escape` or

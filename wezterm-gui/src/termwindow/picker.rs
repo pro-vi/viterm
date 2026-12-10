@@ -391,6 +391,28 @@ fn is_word_prefix_match(text: &str, query_lower: &str) -> bool {
         .any(|word| !word.is_empty() && word.starts_with(query_lower))
 }
 
+/// Whether `query_lower` occurs in `text` with no letter or digit on either
+/// side, so "t1" is a whole word of "t1 left" but not of "t14 left".
+fn is_whole_word_match(text: &str, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    let is_word_char = |c: Option<char>| c.map_or(false, char::is_alphanumeric);
+    lower.match_indices(query_lower).any(|(at, _)| {
+        !is_word_char(lower[..at].chars().next_back())
+            && !is_word_char(lower[at + query_lower.len()..].chars().next())
+    })
+}
+
+/// How many of the query's words occur in `text` as whole words.
+fn count_whole_words(words: &[QueryWord], text: &str) -> usize {
+    words
+        .iter()
+        .filter(|word| !word.negative && is_whole_word_match(text, &word.lower))
+        .count()
+}
+
 struct QueryWord {
     pattern: nucleo_matcher::pattern::Pattern,
     lower: String,
@@ -414,6 +436,7 @@ fn query_words(query: &str) -> Vec<QueryWord> {
 
 struct SubMatch {
     tier: u8,
+    whole_words: usize,
     score: u32,
     label_indices: Vec<u32>,
     sub_indices: Vec<u32>,
@@ -438,6 +461,7 @@ fn match_with_sub_item(
 ) -> Option<SubMatch> {
     let mut m = SubMatch {
         tier: 2,
+        whole_words: 0,
         score: 0,
         label_indices: vec![],
         sub_indices: vec![],
@@ -477,6 +501,9 @@ fn match_with_sub_item(
         if !is_word_prefix_match(scored_in, &word.lower) {
             m.tier = 0;
         }
+        if is_whole_word_match(scored_in, &word.lower) {
+            m.whole_words += 1;
+        }
     }
     if !matched_text {
         return None;
@@ -494,6 +521,8 @@ fn match_with_sub_item(
 /// Non-empty queries drop headers and rank matches as:
 /// exact label (4) > prefix label (3) > exact/word-prefix sub_item (2)
 /// > fuzzy label (1) > fuzzy sub_item / `search_text` (0).
+/// Within a tier, rows where more query words are whole words come first
+/// ("t1" ranks "t1" above "t14"), then the matcher's score decides.
 /// A sub_item match may take some of the query's words from the label
 /// (`match_with_sub_item`).
 /// A query containing `/` splits into `label_query/scope_query`, requiring
@@ -527,6 +556,7 @@ pub fn compute_matches(query: &str, items: &[PickerItem]) -> Vec<MatchedRow> {
 
     struct Scored {
         tier: u8,
+        whole_words: usize,
         score: u32,
         item_idx: usize,
         label_indices: Vec<u32>,
@@ -599,7 +629,7 @@ pub fn compute_matches(query: &str, items: &[PickerItem]) -> Vec<MatchedRow> {
                         let replace = match &best_sub {
                             None => true,
                             Some((_, b)) => {
-                                m.tier > b.tier || (m.tier == b.tier && m.score > b.score)
+                                (m.tier, m.whole_words, m.score) > (b.tier, b.whole_words, b.score)
                             }
                         };
                         if replace {
@@ -608,67 +638,48 @@ pub fn compute_matches(query: &str, items: &[PickerItem]) -> Vec<MatchedRow> {
                     }
                 }
 
-                match (label_match, best_sub) {
-                    (Some((lt, ls)), _) if lt >= 3 => {
-                        scored.push(Scored {
-                            tier: lt,
-                            score: ls,
-                            item_idx,
-                            label_indices,
-                            sub_idx: None,
-                            sub_indices: vec![],
-                        });
-                    }
-                    (_, Some((si, m))) if m.tier >= 2 => {
-                        scored.push(Scored {
-                            tier: m.tier,
-                            score: m.score,
-                            item_idx,
-                            label_indices: m.label_indices,
-                            sub_idx: Some(si),
-                            sub_indices: m.sub_indices,
-                        });
-                    }
-                    (Some((lt, ls)), _) => {
-                        scored.push(Scored {
-                            tier: lt,
-                            score: ls,
-                            item_idx,
-                            label_indices,
-                            sub_idx: None,
-                            sub_indices: vec![],
-                        });
-                    }
-                    (None, Some((si, m))) => {
-                        scored.push(Scored {
-                            tier: m.tier,
-                            score: m.score,
-                            item_idx,
-                            label_indices: m.label_indices,
-                            sub_idx: Some(si),
-                            sub_indices: m.sub_indices,
-                        });
-                    }
-                    (None, None) if scope_q.is_none() => {
-                        if let Some(extra) = &item.search_text {
-                            if let Some(score) = best_line_score(pat, extra, &mut buf, matcher) {
-                                scored.push(Scored {
-                                    tier: 0,
-                                    score,
-                                    item_idx,
-                                    label_indices: vec![],
-                                    sub_idx: None,
-                                    sub_indices: vec![],
-                                });
-                            }
-                        }
-                    }
-                    (None, None) => {}
-                }
+                let label_row = label_match.map(|(tier, score)| Scored {
+                    tier,
+                    whole_words: count_whole_words(&words, &item.label),
+                    score,
+                    item_idx,
+                    label_indices,
+                    sub_idx: None,
+                    sub_indices: vec![],
+                });
+                let sub_row = best_sub.map(|(si, m)| Scored {
+                    tier: m.tier,
+                    whole_words: m.whole_words,
+                    score: m.score,
+                    item_idx,
+                    label_indices: m.label_indices,
+                    sub_idx: Some(si),
+                    sub_indices: m.sub_indices,
+                });
+                let row = match (label_row, sub_row) {
+                    (Some(l), _) if l.tier >= 3 => Some(l),
+                    (_, Some(s)) if s.tier >= 2 => Some(s),
+                    (l, s) => l.or(s),
+                };
+                let row = row.or_else(|| {
+                    let extra = item.search_text.as_deref().filter(|_| scope_q.is_none())?;
+                    let score = best_line_score(pat, extra, &mut buf, matcher)?;
+                    Some(Scored {
+                        tier: 0,
+                        whole_words: count_whole_words(&words, extra),
+                        score,
+                        item_idx,
+                        label_indices: vec![],
+                        sub_idx: None,
+                        sub_indices: vec![],
+                    })
+                });
+                scored.extend(row);
             } else {
                 // Leading slash like "/s2": scope matched above.
                 scored.push(Scored {
                     tier: 1,
+                    whole_words: 0,
                     score: 0,
                     item_idx,
                     label_indices: vec![],
@@ -683,6 +694,7 @@ pub fn compute_matches(query: &str, items: &[PickerItem]) -> Vec<MatchedRow> {
     scored.sort_by(|a, b| {
         b.tier
             .cmp(&a.tier)
+            .then_with(|| b.whole_words.cmp(&a.whole_words))
             .then_with(|| b.score.cmp(&a.score))
             .then_with(|| a.item_idx.cmp(&b.item_idx))
     });
@@ -3291,6 +3303,41 @@ mod tests {
 
         // A negated word must be absent from the label as well as the row.
         assert!(compute_matches("cx !uttr", &items).is_empty());
+    }
+
+    #[test]
+    fn whole_word_matches_rank_above_word_prefix_matches() {
+        fn sub(text: &str) -> PickerSubItem {
+            PickerSubItem {
+                text: text.into(),
+                ..Default::default()
+            }
+        }
+        let mut longer = item("longer", "alpha", None);
+        longer.sub_items = vec![sub("t14  p100  shell")];
+        let mut whole = item("whole", "beta", None);
+        whole.sub_items = vec![sub("t15  p7  shell"), sub("t1 right  p10  shell")];
+        let items = vec![longer, whole];
+
+        // Both rows start a word with the query; the row where it is the
+        // whole word comes first, though it is listed later.
+        for query in ["t1", "p10", "t1 shell"] {
+            let rows = compute_matches(query, &items);
+            let ids: Vec<&str> = rows
+                .iter()
+                .map(|m| items[m.item_idx].id.as_deref().unwrap())
+                .collect();
+            assert_eq!(ids, vec!["whole", "longer"], "query {query:?}");
+            assert_eq!(rows[0].sub_idx, Some(1), "query {query:?}");
+        }
+
+        // The same holds between labels that both start with the query.
+        let labels = vec![
+            item("t14", "t14  build", None),
+            item("t1", "t1  shell", None),
+        ];
+        let rows = compute_matches("t1", &labels);
+        assert_eq!(labels[rows[0].item_idx].id.as_deref(), Some("t1"));
     }
 
     #[test]
