@@ -391,12 +391,111 @@ fn is_word_prefix_match(text: &str, query_lower: &str) -> bool {
         .any(|word| !word.is_empty() && word.starts_with(query_lower))
 }
 
+struct QueryWord {
+    pattern: nucleo_matcher::pattern::Pattern,
+    lower: String,
+    negative: bool,
+}
+
+fn query_words(query: &str) -> Vec<QueryWord> {
+    query
+        .split_whitespace()
+        .map(|word| {
+            let pattern = matcher_pattern(word);
+            let negative = pattern.atoms.iter().any(|atom| atom.negative);
+            QueryWord {
+                pattern,
+                lower: word.to_lowercase(),
+                negative,
+            }
+        })
+        .collect()
+}
+
+struct SubMatch {
+    tier: u8,
+    score: u32,
+    label_indices: Vec<u32>,
+    sub_indices: Vec<u32>,
+}
+
+/// Match a query against an item's label and one of its sub_items together,
+/// so one query can name both ("myproject build" finds the build row of
+/// myproject).
+///
+/// Every word must match the label or the sub_item, and at least one must
+/// match the sub_item: a query the label matches alone is ranked by the label.
+/// A word is scored, and judged for the word-prefix tier, in the sub_item when
+/// it matches there and in the label otherwise, and is highlighted in both
+/// when it matches both. A negated word must hold in both. A one-word query
+/// therefore matches exactly as it would against the sub_item alone.
+fn match_with_sub_item(
+    words: &[QueryWord],
+    label: &str,
+    text: &str,
+    buf: &mut Vec<char>,
+    matcher: &mut nucleo_matcher::Matcher,
+) -> Option<SubMatch> {
+    let mut m = SubMatch {
+        tier: 2,
+        score: 0,
+        label_indices: vec![],
+        sub_indices: vec![],
+    };
+    let mut matched_text = false;
+    let mut hits = Vec::new();
+    for word in words {
+        hits.clear();
+        let in_text = word
+            .pattern
+            .indices(Utf32Str::new(text, buf), matcher, &mut hits);
+        if in_text.is_some() {
+            m.sub_indices.extend_from_slice(&hits);
+        }
+        hits.clear();
+        let in_label = word
+            .pattern
+            .indices(Utf32Str::new(label, buf), matcher, &mut hits);
+        if in_label.is_some() {
+            m.label_indices.extend_from_slice(&hits);
+        }
+        if word.negative {
+            if in_text.is_none() || in_label.is_none() {
+                return None;
+            }
+            continue;
+        }
+        let (score, scored_in) = match (in_text, in_label) {
+            (Some(score), _) => {
+                matched_text = true;
+                (score, text)
+            }
+            (None, Some(score)) => (score, label),
+            (None, None) => return None,
+        };
+        m.score += score;
+        if !is_word_prefix_match(scored_in, &word.lower) {
+            m.tier = 0;
+        }
+    }
+    if !matched_text {
+        return None;
+    }
+    for indices in [&mut m.label_indices, &mut m.sub_indices] {
+        indices.sort_unstable();
+        indices.dedup();
+    }
+    Some(m)
+}
+
 /// Compute filtered and ranked rows for `query`.
 ///
 /// Empty query preserves the caller's exact item ordering (including headers).
 /// Non-empty queries drop headers and rank matches as:
 /// exact label (4) > prefix label (3) > exact/word-prefix sub_item (2)
 /// > fuzzy label (1) > fuzzy sub_item / `search_text` (0).
+/// A sub_item match may take some of the query's words from the label
+/// (`match_with_sub_item`).
 /// A query containing `/` splits into `label_query/scope_query`, requiring
 /// the left part to match `label` (when non-empty) and the right part to match
 /// `scope_text` per-line (falling back to `label` / `search_text` when
@@ -424,6 +523,7 @@ pub fn compute_matches(query: &str, items: &[PickerItem]) -> Vec<MatchedRow> {
     let label_pat = (!label_q.is_empty()).then(|| matcher_pattern(label_q));
     let scope_pat = scope_q.filter(|s| !s.is_empty()).map(matcher_pattern);
     let label_q_lower = label_q.to_lowercase();
+    let words = query_words(label_q);
 
     struct Scored {
         tier: u8,
@@ -485,33 +585,25 @@ pub fn compute_matches(query: &str, items: &[PickerItem]) -> Vec<MatchedRow> {
                         (tier, score)
                     });
 
-                let mut best_sub: Option<(u8, u32, usize, Vec<u32>)> = None;
-                if scope_q.is_none() && !item.sub_items.is_empty() {
-                    let mut tmp_indices: Vec<u32> = Vec::new();
+                let mut best_sub: Option<(usize, SubMatch)> = None;
+                if scope_q.is_none() {
                     for (si, sub) in item.sub_items.iter().enumerate() {
                         if sub.text.is_empty() {
                             continue;
                         }
-                        tmp_indices.clear();
-                        if let Some(score) = pat.indices(
-                            Utf32Str::new(&sub.text, &mut buf),
-                            matcher,
-                            &mut tmp_indices,
-                        ) {
-                            tmp_indices.sort_unstable();
-                            tmp_indices.dedup();
-                            let tier = if is_word_prefix_match(&sub.text, &label_q_lower) {
-                                2
-                            } else {
-                                0
-                            };
-                            let replace = match &best_sub {
-                                None => true,
-                                Some((bt, bs, _, _)) => tier > *bt || (tier == *bt && score > *bs),
-                            };
-                            if replace {
-                                best_sub = Some((tier, score, si, tmp_indices.clone()));
+                        let Some(m) =
+                            match_with_sub_item(&words, &item.label, &sub.text, &mut buf, matcher)
+                        else {
+                            continue;
+                        };
+                        let replace = match &best_sub {
+                            None => true,
+                            Some((_, b)) => {
+                                m.tier > b.tier || (m.tier == b.tier && m.score > b.score)
                             }
+                        };
+                        if replace {
+                            best_sub = Some((si, m));
                         }
                     }
                 }
@@ -527,14 +619,14 @@ pub fn compute_matches(query: &str, items: &[PickerItem]) -> Vec<MatchedRow> {
                             sub_indices: vec![],
                         });
                     }
-                    (lm, Some((st, ss, si, sind))) if st >= 2 => {
+                    (_, Some((si, m))) if m.tier >= 2 => {
                         scored.push(Scored {
-                            tier: st,
-                            score: ss,
+                            tier: m.tier,
+                            score: m.score,
                             item_idx,
-                            label_indices: if lm.is_some() { label_indices } else { vec![] },
+                            label_indices: m.label_indices,
                             sub_idx: Some(si),
-                            sub_indices: sind,
+                            sub_indices: m.sub_indices,
                         });
                     }
                     (Some((lt, ls)), _) => {
@@ -547,14 +639,14 @@ pub fn compute_matches(query: &str, items: &[PickerItem]) -> Vec<MatchedRow> {
                             sub_indices: vec![],
                         });
                     }
-                    (None, Some((st, ss, si, sind))) => {
+                    (None, Some((si, m))) => {
                         scored.push(Scored {
-                            tier: st,
-                            score: ss,
+                            tier: m.tier,
+                            score: m.score,
                             item_idx,
-                            label_indices: vec![],
+                            label_indices: m.label_indices,
                             sub_idx: Some(si),
-                            sub_indices: sind,
+                            sub_indices: m.sub_indices,
                         });
                     }
                     (None, None) if scope_q.is_none() => {
@@ -3157,6 +3249,48 @@ mod tests {
         assert_eq!(ph[0].sub_indices, vec![0, 1, 2, 3, 4, 5, 6]);
         // Ghost completion must not fire on sub_item matches.
         assert_eq!(ghost_completion("posthog", &ph, &items), None);
+    }
+
+    #[test]
+    fn query_words_may_split_between_label_and_sub_item_and_highlight_both() {
+        let mut project = item("uttr", "uttr", None);
+        project.sub_items = vec![
+            PickerSubItem {
+                id: Some("tab:1:57:98".into()),
+                text: "t58 left  p98  cc4  uttr".into(),
+                ..Default::default()
+            },
+            PickerSubItem {
+                id: Some("tab:1:57:99".into()),
+                text: "t58 right  p99  cx  review".into(),
+                ..Default::default()
+            },
+        ];
+        let mut unrelated = item("term", "terminal", None);
+        unrelated.sub_items = vec![PickerSubItem {
+            id: Some("tab:1:2:5".into()),
+            text: "t3  p5  cc4  shell".into(),
+            ..Default::default()
+        }];
+        let items = vec![unrelated, project];
+
+        // Both words are in the row, and "uttr" is also the label: highlight it there.
+        let both = compute_matches("uttr cc4", &items);
+        assert_eq!(both.len(), 1);
+        assert_eq!(items[both[0].item_idx].id.as_deref(), Some("uttr"));
+        assert_eq!(both[0].sub_idx, Some(0));
+        assert_eq!(both[0].label_indices, vec![0, 1, 2, 3]);
+        assert_eq!(both[0].sub_indices, vec![15, 16, 17, 20, 21, 22, 23]);
+
+        // "uttr" only in the label, "cx" only in the row.
+        let split = compute_matches("uttr cx", &items);
+        assert_eq!(split.len(), 1);
+        assert_eq!(split[0].sub_idx, Some(1));
+        assert_eq!(split[0].label_indices, vec![0, 1, 2, 3]);
+        assert_eq!(split[0].sub_indices, vec![16, 17]);
+
+        // A negated word must be absent from the label as well as the row.
+        assert!(compute_matches("cx !uttr", &items).is_empty());
     }
 
     #[test]
