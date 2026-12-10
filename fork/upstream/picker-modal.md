@@ -17,8 +17,9 @@ This change adds `PickerModal` (`wezterm-gui/src/termwindow/picker.rs`), a
   mixed fonts at explicit point sizes via `FontConfiguration::load_font_with_size`,
   colored vertical status pip bars, unselectable section headers, an expandable
   detail line on the selected row, and per-row footer hints.
-- Performs fuzzy matching (exact > prefix > fuzzy label > `search_text`),
-  `/`-delimited scope filtering, inline prefix ghost completion on `Tab`,
+- Performs fuzzy matching (exact > prefix > fuzzy label > `search_text`;
+  within each, rows where more query words are whole words first, so `t1`
+  ranks a `t1` row above a `t14` row), `/`-delimited scope filtering, inline prefix ghost completion on `Tab`,
   custom key bindings with optional `keep_open = true` so Lua can replace the
   picker in place (for multi-level drill-down or live row updates), and wheel
   scroll / row click interaction.
@@ -59,6 +60,17 @@ sub-item word splitting:
   each of its other two assertions failed on a defect planted in a copy
   (negated words treated as plain words; a word not allowed to match only the
   label).
+
+Validation on the unit branch at `f3b7a91f5` (debug build), after whole-word
+ranking:
+
+- `cargo fmt --all -- --check`: clean.
+- `cargo test -p wezterm-gui --bin wezterm-gui -- --skip bench_shaping`: 29
+  passed, 0 failed. The new test
+  `whole_word_matches_rank_above_word_prefix_matches` failed on the commit
+  before the change (`t1` ranked a `t14` row first), and on each of three
+  defects planted in a copy (the sort ignoring whole words; an item's sub-item
+  chosen without them; labels counting none).
 
 An AI coding agent designed and implemented the Rust modal, unit tests, and
 Lua docs, and ran the automated checks and throwaway GUI smoke runs. Visual
