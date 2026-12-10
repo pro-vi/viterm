@@ -22,6 +22,12 @@ This change adds `PickerModal` (`wezterm-gui/src/termwindow/picker.rs`), a
   custom key bindings with optional `keep_open = true` so Lua can replace the
   picker in place (for multi-level drill-down or live row updates), and wheel
   scroll / row click interaction.
+- Matches optional per-row `sub_items` (secondary entries, such as a
+  project's open tabs), highlights their matched characters, and returns the
+  matched entry as `sub_id`. A query's words may be split between a row's
+  label and one sub-item (`myproject build`), and the words found in the
+  label are highlighted there. Optional `scope_text` is searched only after
+  a `/` separator.
 - Adds `Modal::composed_text` and `Modal::unfocuses_pane` so multi-character
   IME commits and clipboard pastes (`PasteFrom`) land in the query instead of
   the underlying pane, while pane-mutating assignments are swallowed and the
@@ -41,6 +47,18 @@ Validation on the unit branch (`bb5d9d19a`, debug build):
 - Throwaway GUI smoke tests (`--config-file` with no plugins or domains) opened
   `window:show_picker` across `Rounded`, `Slant`, and `Square` styles, filtered
   queries, and drill-down headers with zero logged errors.
+
+Validation on the unit branch at `639d07ea7` (debug build), after the
+sub-item word splitting:
+
+- `cargo fmt --all -- --check`: clean.
+- `cargo test -p wezterm-gui --bin wezterm-gui -- --skip bench_shaping`: 28
+  passed, 0 failed. The new test
+  `query_words_may_split_between_label_and_sub_item_and_highlight_both` failed
+  on the commit before the change (no label highlight for `uttr cc4`), and
+  each of its other two assertions failed on a defect planted in a copy
+  (negated words treated as plain words; a word not allowed to match only the
+  label).
 
 An AI coding agent designed and implemented the Rust modal, unit tests, and
 Lua docs, and ran the automated checks and throwaway GUI smoke runs. Visual
