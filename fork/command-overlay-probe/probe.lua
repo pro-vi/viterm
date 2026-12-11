@@ -33,6 +33,15 @@ local steps = {
   { 65, 'end', function(_) end },
 }
 
+-- Records, per tab position, whether the tab bar last drew it as the active
+-- tab: by position, since a GUI attached to a mux server can renumber its tab
+-- ids, and in plain keys, since wezterm.GLOBAL turns a table keyed "0", "1"
+-- into a list.
+wezterm.on('format-tab-title', function(tab)
+  wezterm.GLOBAL['probe_bar_' .. tab.tab_index] = tab.is_active
+  return tab.active_pane.title
+end)
+
 wezterm.on('update-status', function(w, _)
   -- Without a status change the window schedules no further update-status.
   w:set_right_status('probe ' .. os.time())
@@ -45,9 +54,13 @@ wezterm.on('update-status', function(w, _)
   end
   g.probe_done = g.probe_done + 1
   local p = w:active_pane()
-  wezterm.log_info(string.format('probe: before %s shown=%s pane=%s domain=%s', s[2],
+  local bar_active = 0
+  for i = 0, 1 do
+    if wezterm.GLOBAL['probe_bar_' .. i] then bar_active = bar_active + 1 end
+  end
+  wezterm.log_info(string.format('probe: before %s shown=%s pane=%s domain=%s bar_active=%d', s[2],
     tostring(w:is_command_overlay_shown()), tostring(p and p:pane_id()),
-    tostring(p and p:get_domain_name())))
+    tostring(p and p:get_domain_name()), bar_active))
   s[3](w)
   local f = io.open(out .. '/step.txt', 'w')
   f:write(s[2])

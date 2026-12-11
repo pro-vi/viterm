@@ -64,11 +64,13 @@ for p in json.load(sys.stdin): print("p%d %dx%d" % (p["pane_id"], p["size"]["row
 done
 finish
 
-state() { sed -n "s/.*probe: before $1 shown=\([a-z]*\) pane=\([0-9]*\) domain=\([a-z]*\).*/\1 \2 \3/p" "$out/gui.log"; }
+state() { sed -n "s/.*probe: before $1 shown=\([a-z]*\) pane=\([0-9]*\) domain=\([a-z]*\) bar_active=\([0-9]*\).*/\1 \2 \3 \4/p" "$out/gui.log"; }
 check() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1: expected '$3', got '$2'"; fi; }
 check "toggle shows it, in the local domain" "$(state key2 | cut -d' ' -f1,3)" "true local"
 check "a key reaches the overlay's program" "$(grep -c 'key=2' "$out/view.log")" 1
 check "toggle hides it" "$(state on2 | cut -d' ' -f1)" "false"
+check "the tab bar draws no tab as active while it is shown" "$(state key2 | cut -d' ' -f4)" 0
+check "the tab bar draws the active tab again once it is hidden" "$(state on2 | cut -d' ' -f4)" 1
 check "toggle shows it again" "$(state resize | cut -d' ' -f1)" "true"
 check "activating another tab hides it" "$(state back-tab1 | cut -d' ' -f1)" "false"
 check "it stays hidden on returning to the tab" "$(state on3 | cut -d' ' -f1)" "false"
