@@ -690,6 +690,11 @@ impl super::TermWindow {
                 TabBarItem::TabGroup { group_idx, .. } => {
                     self.click_tab_group(group_idx);
                 }
+                TabBarItem::CommandOverlay { .. } => {
+                    if let Some(spawn) = self.config.command_overlay_tab.clone() {
+                        self.toggle_command_overlay(&spawn);
+                    }
+                }
                 TabBarItem::NewTabButton { .. } => {
                     self.do_new_tab_button_click(MousePress::Left);
                 }
@@ -744,6 +749,7 @@ impl super::TermWindow {
                     self.do_new_tab_button_click(MousePress::Middle);
                 }
                 TabBarItem::TabGroup { .. }
+                | TabBarItem::CommandOverlay { .. }
                 | TabBarItem::None
                 | TabBarItem::LeftStatus(_)
                 | TabBarItem::RightStatus(_)
@@ -756,7 +762,8 @@ impl super::TermWindow {
                 TabBarItem::NewTabButton { .. } => {
                     self.do_new_tab_button_click(MousePress::Right);
                 }
-                TabBarItem::None
+                TabBarItem::CommandOverlay { .. }
+                | TabBarItem::None
                 | TabBarItem::LeftStatus(_)
                 | TabBarItem::RightStatus(_)
                 | TabBarItem::WindowButton(_) => {}
@@ -778,6 +785,7 @@ impl super::TermWindow {
                 TabBarItem::WindowButton(_)
                 | TabBarItem::Tab { .. }
                 | TabBarItem::TabGroup { .. }
+                | TabBarItem::CommandOverlay { .. }
                 | TabBarItem::NewTabButton { .. } => {}
             },
             WMEK::VertWheel(n) => {

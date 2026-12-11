@@ -2675,6 +2675,7 @@ impl TermWindow {
             } else {
                 &[]
             },
+            self.is_command_overlay_shown(),
         );
         if new_tab_bar != self.tab_bar {
             self.tab_bar = new_tab_bar;

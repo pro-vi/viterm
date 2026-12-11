@@ -36,6 +36,8 @@ tab as active: `format-tab-title` gets `is_active` false for every tab. The
 window title, and `format-window-title`, still name the active tab.
 [window:is_command_overlay_shown()](../window/is_command_overlay_shown.md)
 tells whether it is shown.
+[command_overlay_tab](../config/command_overlay_tab.md) adds an item to the tab
+bar that shows and hides it with a click.
 
 ```lua
 config.keys = {

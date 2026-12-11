@@ -1276,7 +1276,9 @@ impl crate::TermWindow {
             .filter(|entry| {
                 matches!(
                     entry.item,
-                    TabBarItem::Tab { .. } | TabBarItem::TabGroup { .. }
+                    TabBarItem::Tab { .. }
+                        | TabBarItem::TabGroup { .. }
+                        | TabBarItem::CommandOverlay { .. }
                 )
             })
             .count();
@@ -1366,13 +1368,13 @@ impl crate::TermWindow {
 
         let item_to_elem = |item: &TabEntry| -> Element {
             let title = match item.item {
-                TabBarItem::Tab { active, .. } | TabBarItem::TabGroup { active, .. } => {
-                    paint_title(
-                        &item.title,
-                        style.title_background_paints,
-                        !active || style.active_tab_title_background,
-                    )
-                }
+                TabBarItem::Tab { active, .. }
+                | TabBarItem::TabGroup { active, .. }
+                | TabBarItem::CommandOverlay { active } => paint_title(
+                    &item.title,
+                    style.title_background_paints,
+                    !active || style.active_tab_title_background,
+                ),
                 _ => Cow::Borrowed(&item.title),
             };
             let element = Element::with_line(&font, &title, palette);
@@ -1451,7 +1453,8 @@ impl crate::TermWindow {
                     text: new_tab_hover.fg_color.to_linear().into(),
                 })),
                 TabBarItem::Tab { active: true, .. }
-                | TabBarItem::TabGroup { active: true, .. } => {
+                | TabBarItem::TabGroup { active: true, .. }
+                | TabBarItem::CommandOverlay { active: true } => {
                     let bg = bg_color
                         .unwrap_or_else(|| active_tab.bg_color.into())
                         .to_linear();
@@ -1471,7 +1474,9 @@ impl crate::TermWindow {
                                 .into(),
                         })
                 }
-                TabBarItem::Tab { .. } | TabBarItem::TabGroup { .. } => element
+                TabBarItem::Tab { .. }
+                | TabBarItem::TabGroup { .. }
+                | TabBarItem::CommandOverlay { .. } => element
                     .vertical_align(look.vertical_align())
                     .item_type(UIItemType::TabBar(item.item.clone()))
                     .margin(look.margin())
@@ -1545,9 +1550,10 @@ impl crate::TermWindow {
         let num_tabs: f32 = items
             .iter()
             .map(|item| match item.item {
-                TabBarItem::NewTabButton | TabBarItem::Tab { .. } | TabBarItem::TabGroup { .. } => {
-                    1.
-                }
+                TabBarItem::NewTabButton
+                | TabBarItem::Tab { .. }
+                | TabBarItem::TabGroup { .. }
+                | TabBarItem::CommandOverlay { .. } => 1.,
                 _ => 0.,
             })
             .sum();
@@ -1632,8 +1638,11 @@ impl crate::TermWindow {
                 ElementContent::Text(_) => unreachable!(),
                 ElementContent::Poly { .. } => unreachable!(),
                 ElementContent::Children(mut kids) => {
-                    // A group closes no tab: its tabs are closed one by one.
-                    if self.config.show_close_tab_button_in_tabs && !is_group {
+                    // Only a tab has a close button: a group's tabs are closed
+                    // one by one, and the command overlay's item closes nothing.
+                    if self.config.show_close_tab_button_in_tabs
+                        && matches!(item.item, TabBarItem::Tab { .. })
+                    {
                         kids.push(make_x_button(&font, &metrics, &colors, tab_idx, active));
                     }
                     ElementContent::Children(kids)
@@ -1709,6 +1718,7 @@ impl crate::TermWindow {
                 // A group's tab index would only number a close button, which
                 // a group does not have.
                 TabBarItem::TabGroup { active, .. } => tab_items.push((item, 0, active)),
+                TabBarItem::CommandOverlay { active } => tab_items.push((item, 0, active)),
                 TabBarItem::NewTabButton => new_tab_ele = Some(item_to_elem(item)),
             }
         }
