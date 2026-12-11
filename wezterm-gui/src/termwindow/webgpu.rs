@@ -29,6 +29,38 @@ pub struct PostProcessUniform {
     pub _padding: f32,
 }
 
+/// The vertex stage for a shader that only has a fragment stage, and a copy
+/// of one texture to the target.
+const PANE_SHADER_SUPPORT: &str = "
+// One triangle that covers the whole target.
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i32(index & 1u) * 4 - 1);
+    let y = f32(i32(index >> 1u) * 4 - 1);
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@group(0) @binding(0) var blit_source: texture_2d<f32>;
+
+@fragment
+fn fs_blit(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(blit_source, vec2<i32>(position.xy), 0);
+}
+";
+
+/// A shader run once for each pane, over the pane's area: see `shadertoy`.
+pub struct PaneShader {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    /// Copies the whole frame to the target first, so that what lies
+    /// outside every pane (the tab bar, the padding) is shown unchanged.
+    blit_pipeline: wgpu::RenderPipeline,
+    blit_bind_group_layout: wgpu::BindGroupLayout,
+    /// Each pane's area of the frame, copied for the shader to read as
+    /// `iChannel0`; kept from frame to frame while the sizes hold.
+    pane_textures: RefCell<Vec<wgpu::Texture>>,
+}
+
 pub struct WebGpuState {
     pub adapter_info: wgpu::AdapterInfo,
     pub downlevel_caps: wgpu::DownlevelCapabilities,
@@ -48,6 +80,7 @@ pub struct WebGpuState {
     pub postprocess_bind_group_layout: RefCell<Option<wgpu::BindGroupLayout>>,
     pub postprocess_intermediate_texture: RefCell<Option<wgpu::Texture>>,
     pub postprocess_sampler: wgpu::Sampler,
+    pub pane_shader: RefCell<Option<PaneShader>>,
 }
 
 pub struct RawHandlePair {
@@ -534,6 +567,7 @@ impl WebGpuState {
             postprocess_bind_group_layout: RefCell::new(None),
             postprocess_intermediate_texture: RefCell::new(None),
             postprocess_sampler,
+            pane_shader: RefCell::new(None),
         })
     }
 
@@ -611,7 +645,9 @@ impl WebGpuState {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             *self.postprocess_intermediate_texture.borrow_mut() = Some(texture);
@@ -760,6 +796,7 @@ impl WebGpuState {
 
         *self.postprocess_bind_group_layout.borrow_mut() = Some(bind_group_layout);
         *self.postprocess_pipeline.borrow_mut() = Some(pipeline);
+        self.pane_shader.borrow_mut().take();
 
         log::info!("Loaded custom post-processing shader");
         Ok(())
@@ -767,6 +804,266 @@ impl WebGpuState {
 
     /// Check if post-processing is enabled
     pub fn has_postprocess(&self) -> bool {
-        self.postprocess_pipeline.borrow().is_some()
+        self.postprocess_pipeline.borrow().is_some() || self.pane_shader.borrow().is_some()
+    }
+
+    /// Load a shader that runs once per pane, from a module that
+    /// `shadertoy::parse` made; it replaces a post-processing shader.
+    pub fn load_pane_shader(&self, module: naga::Module) -> anyhow::Result<()> {
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let fragment = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Pane Shader"),
+                source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
+            });
+        let support = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Pane Shader Support"),
+                source: wgpu::ShaderSource::Wgsl(PANE_SHADER_SUPPORT.into()),
+            });
+
+        let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                multisampled: false,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            },
+            count: None,
+        };
+        let bind_group_layout =
+            self.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("Pane Shader Bind Group Layout"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        texture_entry(1),
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
+                });
+        let blit_bind_group_layout =
+            self.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("Pane Shader Blit Bind Group Layout"),
+                    entries: &[texture_entry(0)],
+                });
+
+        let format = self.config.borrow().format;
+        let pipeline = |label, layout: &wgpu::BindGroupLayout, module, entry_point| {
+            let pipeline_layout =
+                self.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some(label),
+                        bind_group_layouts: &[layout],
+                        push_constant_ranges: &[],
+                    });
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &support,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some(entry_point),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState::REPLACE),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview: None,
+                    cache: None,
+                })
+        };
+        let shader_pipeline = pipeline(
+            "Pane Shader Pipeline",
+            &bind_group_layout,
+            &fragment,
+            "main",
+        );
+        let blit_pipeline = pipeline(
+            "Pane Shader Blit Pipeline",
+            &blit_bind_group_layout,
+            &support,
+            "fs_blit",
+        );
+
+        if let Some(err) = smol::block_on(self.device.pop_error_scope()) {
+            return Err(anyhow!("{err}"));
+        }
+
+        *self.pane_shader.borrow_mut() = Some(PaneShader {
+            pipeline: shader_pipeline,
+            bind_group_layout,
+            blit_pipeline,
+            blit_bind_group_layout,
+            pane_textures: RefCell::new(vec![]),
+        });
+        self.postprocess_pipeline.borrow_mut().take();
+        log::info!("Loaded custom pane shader");
+        Ok(())
+    }
+
+    /// Draw `frame`, the terminal as rendered, to `target`, and run the pane
+    /// shader over each pane's area: `panes` holds each area (x, y, width,
+    /// height, in pixels within the frame) with the uniforms for it.
+    pub fn draw_pane_shader(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::Texture,
+        target: &wgpu::TextureView,
+        panes: &[([u32; 4], crate::termwindow::shadertoy::ShadertoyUniform)],
+    ) {
+        let shader = self.pane_shader.borrow();
+        let Some(shader) = shader.as_ref() else {
+            return;
+        };
+
+        let mut textures = shader.pane_textures.borrow_mut();
+        let mut draws = vec![];
+        for &([x, y, width, height], uniform) in panes {
+            if width == 0 || height == 0 || x + width > frame.width() || y + height > frame.height()
+            {
+                continue;
+            }
+            let idx = draws.len();
+            if textures
+                .get(idx)
+                .map_or(true, |t| t.width() != width || t.height() != height)
+            {
+                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Pane Shader Input Texture"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: frame.format(),
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                if idx < textures.len() {
+                    textures[idx] = texture;
+                } else {
+                    textures.push(texture);
+                }
+            }
+            let texture = &textures[idx];
+
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: frame,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+
+            let buffer = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Pane Shader Uniform Buffer"),
+                    contents: bytemuck::cast_slice(&[uniform]),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Pane Shader Bind Group"),
+                layout: &shader.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.postprocess_sampler),
+                    },
+                ],
+            });
+            draws.push(([x, y, width, height], bind_group));
+        }
+        // Panes that went away no longer hold their textures.
+        textures.truncate(draws.len());
+
+        let frame_view = frame.create_view(&wgpu::TextureViewDescriptor::default());
+        let blit_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Pane Shader Blit Bind Group"),
+            layout: &shader.blit_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&frame_view),
+            }],
+        });
+
+        let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Pane Shader Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+        });
+        render_pass.set_pipeline(&shader.blit_pipeline);
+        render_pass.set_bind_group(0, &blit_bind_group, &[]);
+        render_pass.draw(0..3, 0..1);
+
+        render_pass.set_pipeline(&shader.pipeline);
+        for ([x, y, width, height], bind_group) in &draws {
+            render_pass.set_scissor_rect(*x, *y, *width, *height);
+            render_pass.set_bind_group(0, bind_group, &[]);
+            render_pass.draw(0..3, 0..1);
+        }
     }
 }

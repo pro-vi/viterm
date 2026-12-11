@@ -661,6 +661,13 @@ pub struct Config {
     #[dynamic(default = "default_webgpu_shader_fps")]
     pub webgpu_shader_fps: u8,
 
+    /// When webgpu_shader is a GLSL shader written for Ghostty, which runs
+    /// once per pane, frames for animation (see webgpu_shader_fps) are drawn
+    /// only for this many milliseconds after a pane's cursor changes or a
+    /// pane gains focus. When unset they are drawn all the time.
+    #[dynamic(default)]
+    pub webgpu_shader_animation_duration_ms: Option<u64>,
+
     /// inactive_pane_hue, inactive_pane_saturation and
     /// inactive_pane_brightness allow for transforming the color
     /// of inactive panes.

@@ -639,6 +639,10 @@ impl PolyCommand {
     }
 }
 
+/// How many underline heights wide an `OutlineHeavy` stroke is.
+/// NOTE: Changing this makes block cursor disproportionate at different font sizes and resolutions
+const OUTLINE_HEAVY_SCALE: f32 = 3.01;
+
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum PolyStyle {
     Fill,
@@ -664,7 +668,7 @@ impl PolyStyle {
                 let mut stroke = Stroke::default();
                 stroke.width = width;
                 if self == PolyStyle::OutlineHeavy {
-                    stroke.width *= 3.01; // NOTE: Changing this makes block cursor disproportionate at different font sizes and resolutions
+                    stroke.width *= OUTLINE_HEAVY_SCALE;
                 } else if self == PolyStyle::OutlineThin {
                     stroke.width = 1.2;
                 } else if self == PolyStyle::OutlineAlpha {
@@ -5048,6 +5052,24 @@ impl GlyphCache {
         }
     }
 
+    /// The underline height that `cursor_sprite` draws a cursor's lines with.
+    fn cursor_underline_height(&self, metrics: &RenderMetrics) -> isize {
+        match &self.fonts.config().cursor_thickness {
+            Some(d) => d.evaluate_as_pixels(DimensionContext {
+                dpi: self.fonts.get_dpi() as f32,
+                pixel_max: metrics.underline_height as f32,
+                pixel_cell: metrics.cell_size.height as f32,
+            }) as isize,
+            None => metrics.underline_height,
+        }
+    }
+
+    /// How much of a bar or underline cursor's line falls inside its cell:
+    /// `cursor_sprite` centers the stroke on the cell's edge, so half of it.
+    pub fn cursor_line_width(&self, metrics: &RenderMetrics) -> f32 {
+        self.cursor_underline_height(metrics) as f32 * OUTLINE_HEAVY_SCALE / 2.
+    }
+
     pub fn cursor_sprite(
         &mut self,
         shape: Option<CursorShape>,
@@ -5059,13 +5081,7 @@ impl GlyphCache {
         }
 
         let mut metrics = metrics.scale_cell_width(width as f64);
-        if let Some(d) = &self.fonts.config().cursor_thickness {
-            metrics.underline_height = d.evaluate_as_pixels(DimensionContext {
-                dpi: self.fonts.get_dpi() as f32,
-                pixel_max: metrics.underline_height as f32,
-                pixel_cell: metrics.cell_size.height as f32,
-            }) as isize;
-        }
+        metrics.underline_height = self.cursor_underline_height(&metrics);
 
         let mut buffer = Image::new(
             metrics.cell_size.width as usize,

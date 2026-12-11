@@ -1,4 +1,5 @@
 use crate::colorease::ColorEaseUniform;
+use crate::termwindow::shadertoy::ShadertoyUniform;
 use crate::termwindow::webgpu::{PostProcessUniform, ShaderUniform};
 use crate::termwindow::RenderFrame;
 use crate::uniforms::UniformBuilder;
@@ -8,6 +9,7 @@ use ::window::glium::uniforms::{
 };
 use ::window::glium::{BlendingFunction, LinearBlendingFactor, Surface};
 use config::FreeTypeLoadTarget;
+use std::time::Instant;
 
 impl crate::TermWindow {
     pub fn call_draw(&mut self, frame: &mut RenderFrame) -> anyhow::Result<()> {
@@ -17,9 +19,30 @@ impl crate::TermWindow {
         }
     }
 
+    pub fn has_pane_shader(&self) -> bool {
+        self.webgpu
+            .as_ref()
+            .map_or(false, |webgpu| webgpu.pane_shader.borrow().is_some())
+    }
+
+    /// Each pane painted in this frame: its area, with the uniforms for the
+    /// pane shader there.
+    fn pane_shader_uniforms(&self) -> Vec<([u32; 4], ShadertoyUniform)> {
+        if !self.has_pane_shader() {
+            return vec![];
+        }
+        let panes = self.shader_panes.borrow();
+        let uniforms = self
+            .shader_inputs
+            .borrow_mut()
+            .frame_uniforms(&panes, Instant::now());
+        panes.iter().map(|pane| pane.area).zip(uniforms).collect()
+    }
+
     fn call_draw_webgpu(&mut self) -> anyhow::Result<()> {
         use crate::termwindow::webgpu::WebGpuTexture;
 
+        let pane_uniforms = self.pane_shader_uniforms();
         let webgpu = self.webgpu.as_mut().unwrap();
         let render_state = self.render_state.as_ref().unwrap();
 
@@ -169,7 +192,14 @@ impl crate::TermWindow {
         }
 
         // Second pass: apply post-processing shader if enabled
-        if has_postprocess {
+        let pane_shader_frame = if webgpu.pane_shader.borrow().is_some() {
+            webgpu.postprocess_intermediate_texture.borrow().clone()
+        } else {
+            None
+        };
+        if let Some(frame) = pane_shader_frame {
+            webgpu.draw_pane_shader(&mut encoder, &frame, &surface_view, &pane_uniforms);
+        } else if has_postprocess {
             let postprocess_uniform = webgpu.create_postprocess_uniform(PostProcessUniform {
                 resolution: [width as f32, height as f32],
                 time: self.created.elapsed().as_secs_f32(),

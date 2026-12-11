@@ -122,7 +122,17 @@ impl crate::TermWindow {
         if let Some(ref webgpu) = self.webgpu {
             if webgpu.has_postprocess() {
                 let fps = self.config.webgpu_shader_fps;
-                if fps > 0 {
+                // A pane shader may be set to animate only for a while after
+                // a cursor or focus change, the inputs that start its effects.
+                let animating = match self.config.webgpu_shader_animation_duration_ms {
+                    Some(ms) if webgpu.pane_shader.borrow().is_some() => self
+                        .shader_inputs
+                        .borrow()
+                        .last_change()
+                        .map_or(false, |t| t.elapsed() < Duration::from_millis(ms)),
+                    _ => true,
+                };
+                if fps > 0 && animating {
                     let frame_interval = Duration::from_millis(1000 / fps as u64);
                     let next_frame = Instant::now() + frame_interval;
                     let mut has_anim = self.has_animation.borrow_mut();
@@ -195,6 +205,7 @@ impl crate::TermWindow {
 
         // Clear out UI item positions; we'll rebuild these as we render
         self.ui_items.clear();
+        self.shader_panes.borrow_mut().clear();
 
         let panes = self.get_panes_to_render();
         let focused = self.focused.is_some();

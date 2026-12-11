@@ -7,6 +7,7 @@ use crate::quad::{
 };
 use crate::shapecache::*;
 use crate::termwindow::render::paint::AllowImage;
+use crate::termwindow::shadertoy::DrawnCursor;
 use crate::termwindow::{BorrowedShapeCacheKey, RenderState, ShapedInfo, TermWindowNotif};
 use crate::utilsprites::RenderMetrics;
 use ::window::bitmaps::{TextureCoord, TextureRect, TextureSize};
@@ -81,6 +82,8 @@ pub struct LineQuadCacheValue {
     // that we can invalidate when it changes
     pub current_highlight: Option<Arc<Hyperlink>>,
     pub invalidate_on_hover_change: bool,
+    /// The cursor, if this line drew it.
+    pub cursor: Option<DrawnCursor>,
 }
 
 pub struct LineToElementParams<'a> {
@@ -121,6 +124,8 @@ pub struct LineToElementShape {
 
 pub struct RenderScreenLineResult {
     pub invalidate_on_hover_change: bool,
+    /// The cursor, if this line drew it.
+    pub cursor: Option<DrawnCursor>,
 }
 
 pub struct RenderScreenLineParams<'a> {

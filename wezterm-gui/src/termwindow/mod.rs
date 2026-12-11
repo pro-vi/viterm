@@ -87,6 +87,7 @@ mod prevcursor;
 pub mod render;
 pub mod resize;
 mod selection;
+pub mod shadertoy;
 pub mod spawn;
 pub mod tabgrouphints;
 pub mod tabgrouppopup;
@@ -526,6 +527,9 @@ pub struct TermWindow {
     /// if we run out of texture space
     allow_images: AllowImage,
     scheduled_animation: RefCell<Option<Instant>>,
+    /// The panes drawn in this frame, for a shader that runs once per pane.
+    shader_panes: RefCell<Vec<shadertoy::PaneFrame>>,
+    shader_inputs: RefCell<shadertoy::ShadertoyInputs>,
 
     created: Instant,
 
@@ -882,6 +886,8 @@ impl TermWindow {
             current_event: None,
             has_animation: RefCell::new(None),
             scheduled_animation: RefCell::new(None),
+            shader_panes: RefCell::new(vec![]),
+            shader_inputs: RefCell::new(shadertoy::ShadertoyInputs::new(Instant::now())),
             allow_images: AllowImage::Yes,
             semantic_zones: HashMap::new(),
             ui_items: vec![],
@@ -988,7 +994,15 @@ impl TermWindow {
                 if let Some(shader_path) = &config.webgpu_shader {
                     match std::fs::read_to_string(shader_path) {
                         Ok(shader_source) => {
-                            if let Err(e) = webgpu.load_postprocess_shader(&shader_source) {
+                            // A GLSL shader is one written for Ghostty: see shadertoy.rs.
+                            let loaded = if shader_path.extension().map_or(false, |e| e == "glsl") {
+                                shadertoy::parse(&shader_path.display().to_string(), &shader_source)
+                                    .map_err(|e| anyhow!(e))
+                                    .and_then(|module| webgpu.load_pane_shader(module))
+                            } else {
+                                webgpu.load_postprocess_shader(&shader_source)
+                            };
+                            if let Err(e) = loaded {
                                 log::error!(
                                     "Failed to load WebGPU shader from {:?}: {}",
                                     shader_path,
