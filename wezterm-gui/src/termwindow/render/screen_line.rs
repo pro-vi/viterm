@@ -4,6 +4,10 @@ use crate::termwindow::render::{
     ComputeCellFgBgParams, ComputeCellFgBgResult, LineToElementParams, LineToElementShape,
     RenderScreenLineParams, RenderScreenLineResult,
 };
+use crate::termwindow::shadertoy::{
+    DrawnCursor, CURSORSTYLE_BAR, CURSORSTYLE_BLOCK, CURSORSTYLE_BLOCK_HOLLOW, CURSORSTYLE_LOCK,
+    CURSORSTYLE_UNDERLINE,
+};
 use crate::termwindow::LineToElementShapeItem;
 use ::window::DeadKeyStatus;
 use anyhow::Context;
@@ -34,6 +38,7 @@ impl crate::TermWindow {
             // rendering the top row, so we have nothing more to do here.
             return Ok(RenderScreenLineResult {
                 invalidate_on_hover_change: false,
+                cursor: None,
             });
         }
 
@@ -320,6 +325,8 @@ impl crate::TermWindow {
             }
         }
 
+        let mut drawn_cursor = None;
+
         // Consider cursor
         if !cursor_range.is_empty() {
             let (fg_color, bg_color) = if let Some(c) = &cursor_cell {
@@ -434,6 +441,43 @@ impl crate::TermWindow {
 
                 quad.set_fg_color(cursor_border_color);
                 quad.set_alt_color_and_mix_value(cursor_border_color_alt, cursor_border_mix);
+
+                let block = DrawnCursor {
+                    left: pos_x - gl_x,
+                    top: params.top_pixel_y,
+                    width: (cursor_range.end - cursor_range.start) as f32 * cell_width,
+                    height: cell_height,
+                    style: CURSORSTYLE_BLOCK,
+                    color: cursor_border_color,
+                };
+                let line = gl_state
+                    .glyph_cache
+                    .borrow()
+                    .cursor_line_width(&params.render_metrics);
+                drawn_cursor = Some(match shape {
+                    _ if !draw_basic => DrawnCursor {
+                        style: CURSORSTYLE_LOCK,
+                        ..block
+                    },
+                    CursorShape::BlinkingBar | CursorShape::SteadyBar => DrawnCursor {
+                        width: line,
+                        style: CURSORSTYLE_BAR,
+                        ..block
+                    },
+                    CursorShape::BlinkingUnderline | CursorShape::SteadyUnderline => DrawnCursor {
+                        top: block.top + cell_height - line,
+                        height: line,
+                        style: CURSORSTYLE_UNDERLINE,
+                        ..block
+                    },
+                    // compute_cell_fg_bg asks for an outline where the cell
+                    // does not show the cursor's colors itself.
+                    CursorShape::BlinkingBlock | CursorShape::SteadyBlock => DrawnCursor {
+                        style: CURSORSTYLE_BLOCK_HOLLOW,
+                        ..block
+                    },
+                    CursorShape::Default => block,
+                });
             }
         }
 
@@ -734,6 +778,7 @@ impl crate::TermWindow {
 
         Ok(RenderScreenLineResult {
             invalidate_on_hover_change,
+            cursor: drawn_cursor,
         })
     }
 

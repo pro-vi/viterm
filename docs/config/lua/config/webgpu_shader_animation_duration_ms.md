@@ -1,0 +1,39 @@
+---
+tags:
+  - gpu
+---
+# `webgpu_shader_animation_duration_ms`
+
+{{since('nightly')}}
+
+When `webgpu_shader` names a `.glsl` file, the shader is
+read as one written for Ghostty's `custom-shader` option and runs once for each
+pane. Frames for its animation are drawn at
+`webgpu_shader_fps`. When this option is set, those
+frames are drawn only for this many milliseconds after a pane's cursor moves
+or changes shape or color, or a pane gains focus; outside that time the window
+is drawn only when its content changes. When it is not set, the frames are
+drawn all the time.
+
+Cursor shaders animate only after such a change, so a duration as long as the
+longest of their effects lets them run in full while an idle window costs
+nothing:
+
+```lua
+config.front_end = 'WebGpu'
+config.webgpu_shader = wezterm.config_dir .. '/shaders/cursor.glsl'
+config.webgpu_shader_fps = 60
+config.webgpu_shader_animation_duration_ms = 1500
+```
+
+A `.glsl` shader defines Shadertoy's entry point,
+`void mainImage(out vec4 fragColor, in vec2 fragCoord)`, and reads the pane
+from `iChannel0` and the uniforms Ghostty provides: `iResolution`, `iTime`,
+`iTimeDelta`, `iFrame`, `iCurrentCursor`, `iPreviousCursor`,
+`iCurrentCursorColor`, `iPreviousCursorColor`, `iCurrentCursorStyle`,
+`iPreviousCursorStyle`, `iCursorVisible`, `iTimeCursorChange`, `iFocus`,
+`iTimeFocus`, `iPalette`, `iBackgroundColor`, `iForegroundColor`,
+`iCursorColor`, `iCursorText`, `iSelectionForegroundColor` and
+`iSelectionBackgroundColor`. `fragCoord`, `iResolution` and the cursor
+rectangles are in pixels within the pane's area, with y growing downward.
+Colors are sRGB values; the pane in `iChannel0` holds linear values.
