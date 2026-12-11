@@ -465,14 +465,16 @@ impl TabBarState {
         // menu with tab creation options) and the other three chars
         // are symbols representing minimize, maximize and close.
 
-        let mut active_tab_no = 0;
+        // None when no tab is active, as while a command overlay covers the
+        // tabs.
+        let mut active_tab_no = None;
 
         let tab_titles: Vec<TitleText> = if config.show_tabs_in_tab_bar {
             tab_info
                 .iter()
                 .map(|tab| {
                     if tab.is_active {
-                        active_tab_no = tab.tab_index;
+                        active_tab_no = Some(tab.tab_index);
                     }
                     compute_tab_title(
                         tab,
@@ -545,7 +547,7 @@ impl TabBarState {
 
         for (tab_idx, tab_title) in tab_titles.iter().enumerate() {
             let tab_title_len = tab_title.len.min(tab_width_max);
-            let active = tab_idx == active_tab_no;
+            let active = active_tab_no == Some(tab_idx);
             let hover = !active && is_tab_hover(mouse_x, x, tab_title_len);
 
             // Recompute the title so that it factors in both the hover state
@@ -823,4 +825,45 @@ pub fn parse_status_text(text: &str, default_cell: CellAttributes) -> Line {
     });
     flush_print(&mut print_buffer, &mut cells, &pen);
     Line::from_cells(cells, SEQ_ZERO)
+}
+
+#[cfg(test)]
+mod command_overlay_test {
+    use super::*;
+
+    fn tabs(active: Option<usize>) -> Vec<TabInformation> {
+        (0..3)
+            .map(|idx| TabInformation {
+                tab_id: idx,
+                tab_index: idx,
+                is_active: Some(idx) == active,
+                is_last_active: false,
+                active_pane: None,
+                window_id: 0,
+                tab_title: format!("tab-{idx}"),
+            })
+            .collect()
+    }
+
+    fn active_tabs(tabs: &[TabInformation]) -> Vec<usize> {
+        let config = ConfigHandle::default_config();
+        TabBarState::new(200, None, tabs, &[], None, &config, "", "")
+            .items()
+            .iter()
+            .filter_map(|entry| match entry.item {
+                TabBarItem::Tab {
+                    tab_idx,
+                    active: true,
+                } => Some(tab_idx),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_bar_draws_no_tab_active_when_none_is() {
+        config::designate_this_as_the_main_thread();
+        assert_eq!(active_tabs(&tabs(Some(1))), vec![1]);
+        assert_eq!(active_tabs(&tabs(None)), Vec::<usize>::new());
+    }
 }
