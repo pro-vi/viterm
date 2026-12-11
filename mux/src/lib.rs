@@ -7,21 +7,17 @@ use anyhow::{anyhow, Context, Error};
 use config::keyassignment::SpawnTabDomain;
 use config::{configuration, ExitBehavior, GuiPosition};
 use domain::{Domain, DomainId, DomainState, SplitSource};
-use filedescriptor::{poll, pollfd, socketpair, AsRawSocketDescriptor, FileDescriptor, POLLIN};
-#[cfg(unix)]
-use libc::{c_int, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF};
 use log::error;
 use metrics::histogram;
 use parking_lot::{
-    MappedRwLockReadGuard, MappedRwLockWriteGuard, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    Condvar, MappedRwLockReadGuard, MappedRwLockWriteGuard, Mutex, RwLock, RwLockReadGuard,
+    RwLockWriteGuard,
 };
 use percent_encoding::percent_decode_str;
 use portable_pty::{CommandBuilder, ExitStatus, PtySize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::TryInto;
 use std::io::{Read, Write};
-#[cfg(windows)]
-use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;
@@ -30,8 +26,6 @@ use termwiz::escape::csi::{DecPrivateMode, DecPrivateModeCode, Device, Mode};
 use termwiz::escape::{Action, CSI};
 use thiserror::*;
 use wezterm_term::{Clipboard, ClipboardSelection, DownloadHandler, TerminalSize};
-#[cfg(windows)]
-use windows_sys::Win32::Networking::WinSock::{SOL_SOCKET, SO_RCVBUF, SO_SNDBUF};
 
 pub mod activity;
 pub mod client;
@@ -116,6 +110,179 @@ pub struct Mux {
 }
 
 const BUFSIZE: usize = 1024 * 1024;
+const PTY_QUEUE_IDLE_CAPACITY: usize = 64 * 1024;
+const PTY_QUEUE_IDLE_SHRINK_DELAY: Duration = Duration::from_secs(1);
+
+struct PtyByteQueueState {
+    buf: VecDeque<u8>,
+    writer_closed: bool,
+    reader_closed: bool,
+}
+
+struct PtyByteQueueInner {
+    state: Mutex<PtyByteQueueState>,
+    not_empty: Condvar,
+    not_full: Condvar,
+    capacity: usize,
+    idle_capacity: usize,
+    idle_shrink_delay: Duration,
+}
+
+struct PtyByteWriter {
+    inner: Arc<PtyByteQueueInner>,
+}
+
+struct PtyByteReader {
+    inner: Arc<PtyByteQueueInner>,
+}
+
+fn pty_byte_queue(capacity: usize) -> (PtyByteWriter, PtyByteReader) {
+    pty_byte_queue_with_limits(
+        capacity,
+        PTY_QUEUE_IDLE_CAPACITY,
+        PTY_QUEUE_IDLE_SHRINK_DELAY,
+    )
+}
+
+fn pty_byte_queue_with_limits(
+    capacity: usize,
+    idle_capacity: usize,
+    idle_shrink_delay: Duration,
+) -> (PtyByteWriter, PtyByteReader) {
+    let capacity = capacity.max(1);
+    let inner = Arc::new(PtyByteQueueInner {
+        state: Mutex::new(PtyByteQueueState {
+            buf: VecDeque::new(),
+            writer_closed: false,
+            reader_closed: false,
+        }),
+        not_empty: Condvar::new(),
+        not_full: Condvar::new(),
+        capacity,
+        idle_capacity: idle_capacity.min(capacity),
+        idle_shrink_delay,
+    });
+    (
+        PtyByteWriter {
+            inner: Arc::clone(&inner),
+        },
+        PtyByteReader { inner },
+    )
+}
+
+fn drain_deque_into(buf: &mut VecDeque<u8>, dst: &mut [u8]) -> usize {
+    let total = buf.len().min(dst.len());
+    if total == 0 {
+        return 0;
+    }
+    let (front, back) = buf.as_slices();
+    let first = front.len().min(total);
+    dst[..first].copy_from_slice(&front[..first]);
+    let second = total - first;
+    if second > 0 {
+        dst[first..total].copy_from_slice(&back[..second]);
+    }
+    buf.drain(..total);
+    total
+}
+
+impl PtyByteWriter {
+    /// Push all bytes into the bounded in-process byte queue, blocking for
+    /// backpressure when full. Returns `false` if the reader side has closed.
+    fn write_all(&mut self, mut data: &[u8]) -> bool {
+        while !data.is_empty() {
+            let mut state = self.inner.state.lock();
+            while state.buf.len() >= self.inner.capacity && !state.reader_closed {
+                self.inner.not_full.wait(&mut state);
+            }
+            if state.reader_closed {
+                return false;
+            }
+            let avail = self.inner.capacity - state.buf.len();
+            let to_copy = data.len().min(avail);
+            let was_empty = state.buf.is_empty();
+            // VecDeque's io::Write implementation copies slices directly into
+            // the ring buffer via bulk memcpy rather than element iteration.
+            let _ = state.buf.write_all(&data[..to_copy]);
+            if was_empty {
+                self.inner.not_empty.notify_one();
+            }
+            data = &data[to_copy..];
+        }
+        true
+    }
+}
+
+impl Drop for PtyByteWriter {
+    fn drop(&mut self) {
+        let mut state = self.inner.state.lock();
+        state.writer_closed = true;
+        self.inner.not_empty.notify_one();
+    }
+}
+
+impl PtyByteReader {
+    /// Read up to `dst.len()` bytes, blocking until data arrives or the writer
+    /// closes. Returns `0` on EOF (or if `dst` is empty).
+    fn read(&mut self, dst: &mut [u8]) -> usize {
+        if dst.is_empty() {
+            return 0;
+        }
+        let mut state = self.inner.state.lock();
+        while state.buf.is_empty() && !state.writer_closed {
+            if state.buf.capacity() > self.inner.idle_capacity {
+                let res = self
+                    .inner
+                    .not_empty
+                    .wait_for(&mut state, self.inner.idle_shrink_delay);
+                if res.timed_out() && state.buf.is_empty() && !state.writer_closed {
+                    // Release the oversized burst allocation completely so
+                    // capacity drops back to 0 (and <= idle_capacity regardless
+                    // of VecDeque's rounding).
+                    state.buf = VecDeque::new();
+                }
+            } else {
+                self.inner.not_empty.wait(&mut state);
+            }
+        }
+        if state.buf.is_empty() {
+            return 0;
+        }
+        let n = drain_deque_into(&mut state.buf, dst);
+        if n > 0 {
+            self.inner.not_full.notify_one();
+        }
+        n
+    }
+
+    /// Wait up to `timeout` for more bytes (or writer EOF) to become readable.
+    fn wait_readable(&self, timeout: Duration) -> bool {
+        let mut state = self.inner.state.lock();
+        if !state.buf.is_empty() || state.writer_closed {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        while state.buf.is_empty() && !state.writer_closed {
+            if self
+                .inner
+                .not_empty
+                .wait_until(&mut state, deadline)
+                .timed_out()
+            {
+                break;
+            }
+        }
+        !state.buf.is_empty() || state.writer_closed
+    }
+}
+
+impl Drop for PtyByteReader {
+    fn drop(&mut self) {
+        let mut state = self.inner.state.lock();
+        state.reader_closed = true;
+        self.inner.not_full.notify_one();
+    }
+}
 
 /// This function applies parsed actions to the pane and notifies any
 /// mux subscribers about the output event
@@ -139,8 +306,8 @@ fn send_actions_to_mux(pane: &Weak<dyn Pane>, dead: &Arc<AtomicBool>, actions: V
 
 /// This is the parsing loop for the given pane.
 /// It reads all data sent to `rx` (from pane PTY) and handles all terminal events for this pane.
-fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: FileDescriptor) {
-    let mut buf = vec![0; configuration().mux_output_parser_buffer_size];
+fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: PtyByteReader) {
+    let mut buf = vec![0; configuration().mux_output_parser_buffer_size.max(1)];
     let mut parser = termwiz::escape::parser::Parser::new();
     let mut actions = vec![];
     let mut hold = false;
@@ -148,93 +315,84 @@ fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: Fil
     let mut delay = Duration::from_millis(configuration().mux_output_parser_coalesce_delay_ms);
     let mut deadline = None;
 
-    loop {
-        match rx.read(&mut buf) {
-            Ok(size) if size == 0 => {
-                dead.store(true, Ordering::Relaxed);
-                break;
-            }
-            Err(_) => {
-                dead.store(true, Ordering::Relaxed);
-                break;
-            }
-            Ok(size) => {
-                parser.parse(&buf[0..size], |action| {
-                    let mut flush = false;
-                    match &action {
-                        Action::CSI(CSI::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(
-                            DecPrivateModeCode::SynchronizedOutput,
-                        )))) => {
-                            // Synchronized output frame started:
-                            // => We hold off ~all actions that applies changes to the terminal.
-                            hold = true;
-
-                            // => We also flush prior actions
-                            flush = true;
-                        }
-                        Action::CSI(CSI::Mode(Mode::ResetDecPrivateMode(
-                            DecPrivateMode::Code(DecPrivateModeCode::SynchronizedOutput),
-                        ))) => {
-                            // Synchronized output frame ended:
-                            // => We flush out all pending actions to the terminal.
-                            hold = false;
-                            flush = true;
-                        }
-                        Action::CSI(CSI::Device(dev)) if matches!(**dev, Device::SoftReset) => {
-                            // Soft reset requested
-                            hold = false;
-                            flush = true;
-                        }
-                        _ => {}
-                    };
-                    action.append_to(&mut actions);
-
-                    if flush && !actions.is_empty() {
-                        send_actions_to_mux(&pane, &dead, std::mem::take(&mut actions));
-                        action_size = 0;
-                    }
-                });
-                action_size += size;
-                if !actions.is_empty() && !hold {
-                    // If we haven't accumulated too much data,
-                    // pause for a short while to increase the chances
-                    // that we coalesce a full "frame" from an unoptimized
-                    // TUI program
-                    if action_size < buf.len() {
-                        let poll_delay = match deadline {
-                            None => {
-                                deadline.replace(Instant::now() + delay);
-                                Some(delay)
-                            }
-                            Some(target) => target.checked_duration_since(Instant::now()),
-                        };
-                        if poll_delay.is_some() {
-                            let mut pfd = [pollfd {
-                                fd: rx.as_socket_descriptor(),
-                                events: POLLIN,
-                                revents: 0,
-                            }];
-                            if let Ok(1) = poll(&mut pfd, poll_delay) {
-                                // We can read now without blocking, so accumulate
-                                // more data into actions
-                                continue;
-                            }
-
-                            // Not readable in time: let the data we have flow into
-                            // the terminal model
-                        }
-                    }
-
-                    send_actions_to_mux(&pane, &dead, std::mem::take(&mut actions));
-                    deadline = None;
-                    action_size = 0;
-                }
-
-                let config = configuration();
-                buf.resize(config.mux_output_parser_buffer_size, 0);
-                delay = Duration::from_millis(config.mux_output_parser_coalesce_delay_ms);
-            }
+    while !dead.load(Ordering::Relaxed) {
+        let size = rx.read(&mut buf);
+        if size == 0 {
+            dead.store(true, Ordering::Relaxed);
+            break;
         }
+        parser.parse(&buf[0..size], |action| {
+            let mut flush = false;
+            match &action {
+                Action::CSI(CSI::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(
+                    DecPrivateModeCode::SynchronizedOutput,
+                )))) => {
+                    // Synchronized output frame started:
+                    // => We hold off ~all actions that applies changes to the terminal.
+                    hold = true;
+
+                    // => We also flush prior actions
+                    flush = true;
+                }
+                Action::CSI(CSI::Mode(Mode::ResetDecPrivateMode(DecPrivateMode::Code(
+                    DecPrivateModeCode::SynchronizedOutput,
+                )))) => {
+                    // Synchronized output frame ended:
+                    // => We flush out all pending actions to the terminal.
+                    hold = false;
+                    flush = true;
+                }
+                Action::CSI(CSI::Device(dev)) if matches!(**dev, Device::SoftReset) => {
+                    // Soft reset requested
+                    hold = false;
+                    flush = true;
+                }
+                _ => {}
+            };
+            action.append_to(&mut actions);
+
+            if flush && !actions.is_empty() {
+                send_actions_to_mux(&pane, &dead, std::mem::take(&mut actions));
+                action_size = 0;
+            }
+        });
+        if dead.load(Ordering::Relaxed) {
+            break;
+        }
+        action_size += size;
+        if !actions.is_empty() && !hold {
+            // If we haven't accumulated too much data,
+            // pause for a short while to increase the chances
+            // that we coalesce a full "frame" from an unoptimized
+            // TUI program
+            if action_size < buf.len() {
+                let poll_delay = match deadline {
+                    None => {
+                        deadline.replace(Instant::now() + delay);
+                        Some(delay)
+                    }
+                    Some(target) => target.checked_duration_since(Instant::now()),
+                };
+                if let Some(poll_delay) = poll_delay {
+                    if rx.wait_readable(poll_delay) {
+                        // We can read now without blocking, so accumulate
+                        // more data into actions
+                        continue;
+                    }
+
+                    // Not readable in time: let the data we have flow into
+                    // the terminal model
+                }
+            }
+
+            send_actions_to_mux(&pane, &dead, std::mem::take(&mut actions));
+            deadline = None;
+            action_size = 0;
+        }
+
+        let config = configuration();
+        buf.resize(config.mux_output_parser_buffer_size.max(1), 0);
+        delay = Duration::from_millis(config.mux_output_parser_coalesce_delay_ms);
     }
 
     // Don't forget to send anything that we might have buffered
@@ -244,36 +402,6 @@ fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: Fil
     if !actions.is_empty() {
         send_actions_to_mux(&pane, &dead, std::mem::take(&mut actions));
     }
-}
-
-fn set_socket_buffer(fd: &mut FileDescriptor, option: i32, size: usize) -> anyhow::Result<()> {
-    let size = size as c_int;
-    let socklen = std::mem::size_of_val(&size);
-    unsafe {
-        let res = libc::setsockopt(
-            fd.as_socket_descriptor(),
-            SOL_SOCKET,
-            option,
-            &size as *const c_int as *const _,
-            socklen as _,
-        );
-        if res == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error()).context("setsockopt")
-        }
-    }
-}
-
-fn allocate_socketpair() -> anyhow::Result<(FileDescriptor, FileDescriptor)> {
-    let (mut tx, mut rx) = socketpair().context("socketpair")?;
-    set_socket_buffer(&mut tx, SO_SNDBUF, BUFSIZE)
-        .context("SO_SNDBUF")
-        .ok();
-    set_socket_buffer(&mut rx, SO_RCVBUF, BUFSIZE)
-        .context("SO_RCVBUF")
-        .ok();
-    Ok((tx, rx))
 }
 
 /// This function is run in a separate thread; its purpose is to perform
@@ -296,29 +424,16 @@ fn read_from_pane_pty(
         None => return,
     };
 
-    let (mut tx, rx) = match allocate_socketpair() {
-        Ok(pair) => pair,
-        Err(err) => {
-            log::error!("read_from_pane_pty: Unable to allocate a socketpair: {err:#}");
-            localpane::emit_output_for_pane(
-                pane_id,
-                &format!(
-                    "⚠️  wezterm: read_from_pane_pty: \
-                    Unable to allocate a socketpair: {err:#}"
-                ),
-            );
-            return;
-        }
-    };
+    let (mut tx, rx) = pty_byte_queue(BUFSIZE);
 
     // Spawn parser thread for this pane
-    std::thread::spawn({
+    let parser_handle = std::thread::spawn({
         let dead = Arc::clone(&dead);
         move || parse_buffered_data(pane, &dead, rx)
     });
 
     if let Some(banner) = banner {
-        tx.write_all(banner.as_bytes()).ok();
+        let _ = tx.write_all(banner.as_bytes());
     }
 
     // Loop until the pane or the main mux thread is dead.
@@ -337,15 +452,20 @@ fn read_from_pane_pty(
                 histogram!("read_from_pane_pty.bytes.rate").record(size as f64);
                 log::trace!("read_pty pane {pane_id} read {size} bytes");
                 // Send received data to this pane parser thread.
-                if let Err(err) = tx.write_all(&buf[..size]) {
-                    error!(
-                        "read_pty failed to write to parser for pane {}: {:?}",
-                        pane_id, err
-                    );
+                if !tx.write_all(&buf[..size]) {
+                    log::trace!("read_pty parser stopped for pane {}", pane_id);
                     break;
                 }
             }
         }
+    }
+
+    // Close the write side so the parser thread drains any buffered bytes
+    // and sees EOF, then wait for it to finish dispatching all parsed actions
+    // before notifying the main thread to tear down the pane.
+    drop(tx);
+    if let Err(err) = parser_handle.join() {
+        error!("parser thread for pane {} panicked: {:?}", pane_id, err);
     }
 
     match exit_behavior.unwrap_or_else(|| configuration().exit_behavior) {
@@ -1471,5 +1591,589 @@ impl wezterm_term::DownloadHandler for MuxDownloader {
                 data: Arc::new(data),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod pty_byte_queue_tests {
+    use super::*;
+    use crate::domain::DomainId;
+    use crate::pane::{
+        alloc_pane_id, ForEachPaneLogicalLine, LogicalLine, Pane, PaneId, WithPaneLines,
+    };
+    use crate::renderable::{RenderableDimensions, StableCursorPosition};
+    use parking_lot::MappedMutexGuard;
+    use rangeset::RangeSet;
+    use std::io::Cursor;
+    use std::ops::Range;
+    use std::sync::mpsc;
+    use termwiz::escape::osc::{ITermProprietary, OperatingSystemCommand};
+    use termwiz::surface::{Line, SequenceNo};
+    use url::Url;
+    use wezterm_term::color::ColorPalette;
+    use wezterm_term::{Alert, KeyCode, KeyModifiers, MouseEvent, StableRowIndex};
+
+    static MUX_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct MuxShutdownGuard;
+    impl Drop for MuxShutdownGuard {
+        fn drop(&mut self) {
+            Mux::shutdown();
+        }
+    }
+
+    struct TestPane {
+        pane_id: PaneId,
+        exit_behavior: ExitBehavior,
+        is_dead: bool,
+        actions: Arc<Mutex<Vec<Action>>>,
+    }
+
+    impl TestPane {
+        fn new(exit_behavior: ExitBehavior, actions: Arc<Mutex<Vec<Action>>>) -> Self {
+            Self {
+                pane_id: alloc_pane_id(),
+                exit_behavior,
+                is_dead: false,
+                actions,
+            }
+        }
+
+        fn with_dead(
+            exit_behavior: ExitBehavior,
+            is_dead: bool,
+            actions: Arc<Mutex<Vec<Action>>>,
+        ) -> Self {
+            Self {
+                pane_id: alloc_pane_id(),
+                exit_behavior,
+                is_dead,
+                actions,
+            }
+        }
+    }
+
+    impl Pane for TestPane {
+        fn pane_id(&self) -> PaneId {
+            self.pane_id
+        }
+        fn get_cursor_position(&self) -> StableCursorPosition {
+            unimplemented!()
+        }
+        fn get_current_seqno(&self) -> SequenceNo {
+            unimplemented!()
+        }
+        fn get_changed_since(
+            &self,
+            _: Range<StableRowIndex>,
+            _: SequenceNo,
+        ) -> RangeSet<StableRowIndex> {
+            unimplemented!()
+        }
+        fn for_each_logical_line_in_stable_range_mut(
+            &self,
+            _: Range<StableRowIndex>,
+            _: &mut dyn ForEachPaneLogicalLine,
+        ) {
+            unimplemented!()
+        }
+        fn with_lines_mut(&self, _: Range<StableRowIndex>, _: &mut dyn WithPaneLines) {
+            unimplemented!()
+        }
+        fn get_lines(&self, _: Range<StableRowIndex>) -> (StableRowIndex, Vec<Line>) {
+            unimplemented!()
+        }
+        fn get_logical_lines(&self, _: Range<StableRowIndex>) -> Vec<LogicalLine> {
+            unimplemented!()
+        }
+        fn get_dimensions(&self) -> RenderableDimensions {
+            unimplemented!()
+        }
+        fn get_title(&self) -> String {
+            String::new()
+        }
+        fn send_paste(&self, _: &str) -> anyhow::Result<()> {
+            unimplemented!()
+        }
+        fn reader(&self) -> anyhow::Result<Option<Box<dyn std::io::Read + Send>>> {
+            Ok(None)
+        }
+        fn writer(&self) -> MappedMutexGuard<'_, dyn std::io::Write> {
+            unimplemented!()
+        }
+        fn resize(&self, _: TerminalSize) -> anyhow::Result<()> {
+            unimplemented!()
+        }
+        fn key_down(&self, _: KeyCode, _: KeyModifiers) -> anyhow::Result<()> {
+            unimplemented!()
+        }
+        fn key_up(&self, _: KeyCode, _: KeyModifiers) -> anyhow::Result<()> {
+            unimplemented!()
+        }
+        fn mouse_event(&self, _: MouseEvent) -> anyhow::Result<()> {
+            unimplemented!()
+        }
+        fn perform_actions(&self, actions: Vec<Action>) {
+            let pane_id = self.pane_id;
+            for action in &actions {
+                if let Action::OperatingSystemCommand(osc) = action {
+                    if let OperatingSystemCommand::ITermProprietary(
+                        ITermProprietary::SetUserVar { name, value },
+                    ) = &**osc
+                    {
+                        let name = name.clone();
+                        let value = value.clone();
+                        promise::spawn::spawn_into_main_thread(async move {
+                            if let Some(mux) = Mux::try_get() {
+                                mux.notify(MuxNotification::Alert {
+                                    pane_id,
+                                    alert: Alert::SetUserVar { name, value },
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                }
+            }
+            self.actions.lock().extend(actions);
+        }
+        fn is_dead(&self) -> bool {
+            self.is_dead
+        }
+        fn palette(&self) -> ColorPalette {
+            unimplemented!()
+        }
+        fn domain_id(&self) -> DomainId {
+            0
+        }
+        fn is_mouse_grabbed(&self) -> bool {
+            false
+        }
+        fn is_alt_screen_active(&self) -> bool {
+            false
+        }
+        fn get_current_working_dir(&self, _: CachePolicy) -> Option<Url> {
+            None
+        }
+        fn exit_behavior(&self) -> Option<ExitBehavior> {
+            Some(self.exit_behavior)
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ObservedEvent {
+        UserVar {
+            name: String,
+            value: String,
+            pane_present: bool,
+        },
+        PaneOutput {
+            pane_present: bool,
+        },
+        PaneRemoved,
+    }
+
+    fn collect_printed_text(actions: &[Action]) -> String {
+        let mut out = String::new();
+        for action in actions {
+            match action {
+                Action::Print(c) => out.push(*c),
+                Action::PrintString(s) => out.push_str(s),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn drain_main_thread_queue(executor: &promise::spawn::SimpleExecutor) {
+        let done = Arc::new(AtomicBool::new(false));
+        let done_clone = Arc::clone(&done);
+        promise::spawn::spawn_into_main_thread(async move {
+            done_clone.store(true, Ordering::SeqCst);
+        })
+        .detach();
+        while !done.load(Ordering::SeqCst) {
+            executor.tick().unwrap();
+        }
+    }
+
+    fn subscribe_pane_events(mux: &Mux, pane_id: PaneId) -> Arc<Mutex<Vec<ObservedEvent>>> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_sub = Arc::clone(&events);
+        mux.subscribe(move |notif| {
+            match notif {
+                MuxNotification::Alert {
+                    pane_id: id,
+                    alert: Alert::SetUserVar { name, value },
+                } if id == pane_id => {
+                    let pane_present = Mux::try_get().and_then(|m| m.get_pane(pane_id)).is_some();
+                    events_sub.lock().push(ObservedEvent::UserVar {
+                        name,
+                        value,
+                        pane_present,
+                    });
+                }
+                MuxNotification::PaneOutput(id) if id == pane_id => {
+                    let pane_present = Mux::try_get().and_then(|m| m.get_pane(pane_id)).is_some();
+                    events_sub
+                        .lock()
+                        .push(ObservedEvent::PaneOutput { pane_present });
+                }
+                MuxNotification::PaneRemoved(id) if id == pane_id => {
+                    events_sub.lock().push(ObservedEvent::PaneRemoved);
+                }
+                _ => {}
+            }
+            true
+        });
+        events
+    }
+
+    #[test]
+    fn pty_byte_queue_transfers_burst_under_backpressure() {
+        let capacity = 4096;
+        let (mut tx, mut rx) = pty_byte_queue(capacity);
+        let expected: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        let to_send = expected.clone();
+        let inner = Arc::clone(&tx.inner);
+
+        let writer = thread::spawn(move || {
+            let chunk_sizes = [7, 1024, 17 * 1024, 33, 4096, 9999];
+            let mut offset = 0;
+            let mut idx = 0;
+            while offset < to_send.len() {
+                let end = (offset + chunk_sizes[idx % chunk_sizes.len()]).min(to_send.len());
+                assert!(tx.write_all(&to_send[offset..end]));
+                assert!(inner.state.lock().buf.len() <= capacity);
+                offset = end;
+                idx += 1;
+            }
+        });
+
+        let mut received = Vec::with_capacity(expected.len());
+        let mut buf = [0u8; 1500];
+        loop {
+            let n = rx.read(&mut buf);
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&buf[..n]);
+        }
+
+        writer.join().unwrap();
+        assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn pty_byte_queue_wait_readable_wakes_on_data_eof_and_timeout() {
+        let (mut tx, mut rx) = pty_byte_queue(64);
+
+        assert!(!rx.wait_readable(Duration::from_millis(10)));
+
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            assert!(tx.write_all(b"ping"));
+            thread::sleep(Duration::from_millis(15));
+            drop(tx);
+        });
+
+        assert!(rx.wait_readable(Duration::from_secs(2)));
+        let mut buf = [0u8; 8];
+        let n = rx.read(&mut buf);
+        assert_eq!(&buf[..n], b"ping");
+
+        // Closing the writer must wake wait_readable immediately rather than
+        // waiting for the full timeout.
+        let start = Instant::now();
+        assert!(rx.wait_readable(Duration::from_secs(2)));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(rx.read(&mut buf), 0);
+
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn pty_byte_queue_writer_unblocks_when_reader_drops_while_full() {
+        let (mut tx, rx) = pty_byte_queue(16);
+        assert!(tx.write_all(&[b'a'; 16]));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            let _ = entered_tx.send(());
+            tx.write_all(b"blocked")
+        });
+
+        entered_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(15));
+        drop(rx);
+
+        assert!(!writer.join().unwrap());
+    }
+
+    #[test]
+    fn pty_byte_queue_reclaims_peak_buffer_after_idle() {
+        let (mut tx, mut rx) =
+            pty_byte_queue_with_limits(256 * 1024, 4096, Duration::from_millis(20));
+        let inner = Arc::clone(&tx.inner);
+
+        assert!(tx.write_all(&vec![b'x'; 200 * 1024]));
+        assert!(inner.state.lock().buf.capacity() >= 200 * 1024);
+
+        let mut sink = vec![0u8; 256 * 1024];
+        let mut total = 0;
+        while total < 200 * 1024 {
+            let n = rx.read(&mut sink[total..]);
+            assert!(n > 0);
+            total += n;
+        }
+
+        let reader = thread::spawn(move || {
+            let mut one = [0u8; 1];
+            rx.read(&mut one)
+        });
+
+        // Stay silent past the idle shrink delay so the waiting reader reclaims
+        // the 200 KiB peak allocation.
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(inner.state.lock().buf.capacity(), 0);
+
+        assert!(tx.write_all(b"!"));
+        assert_eq!(reader.join().unwrap(), 1);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn pty_byte_queue_allocates_no_file_descriptors() {
+        let count_fds = || {
+            std::fs::read_dir("/proc/self/fd")
+                .or_else(|_| std::fs::read_dir("/dev/fd"))
+                .unwrap()
+                .count()
+        };
+        let before = count_fds();
+        let queues: Vec<_> = (0..64).map(|_| pty_byte_queue(BUFSIZE)).collect();
+        let during = count_fds();
+        drop(queues);
+
+        // 64 socketpairs would open 128 fds; in-process queues open 0.
+        assert!(
+            during.saturating_sub(before) < 16,
+            "expected no per-pane fds, before={}, during={}",
+            before,
+            during
+        );
+    }
+
+    #[test]
+    fn read_from_pane_pty_drains_osc_and_output_before_close() {
+        let _lock = MUX_TEST_LOCK.lock();
+        let executor = promise::spawn::SimpleExecutor::new();
+        let mux = Arc::new(Mux::new(None));
+        Mux::set_mux(&mux);
+        let _guard = MuxShutdownGuard;
+
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let pane: Arc<dyn Pane> =
+            Arc::new(TestPane::new(ExitBehavior::Close, Arc::clone(&actions)));
+        let pane_id = pane.pane_id();
+        let weak_pane = Arc::downgrade(&pane);
+        mux.panes.write().insert(pane_id, pane);
+
+        let events = subscribe_pane_events(&mux, pane_id);
+
+        // "0xDEADBEEF" base64-encoded is "MHhERUFEQkVFRg=="
+        let payload =
+            b"0xDEADBEEF\x1b]1337;SetUserVar=UserCmdWithEvent=MHhERUFEQkVFRg==\x07".to_vec();
+        let reader_thread = thread::spawn(move || {
+            read_from_pane_pty(weak_pane, None, Box::new(Cursor::new(payload)));
+        });
+
+        reader_thread.join().unwrap();
+        drain_main_thread_queue(&executor);
+
+        assert_eq!(collect_printed_text(&actions.lock()), "0xDEADBEEF");
+        assert_eq!(
+            *events.lock(),
+            vec![
+                ObservedEvent::UserVar {
+                    name: "UserCmdWithEvent".to_string(),
+                    value: "0xDEADBEEF".to_string(),
+                    pane_present: true,
+                },
+                ObservedEvent::PaneOutput { pane_present: true },
+                ObservedEvent::PaneRemoved,
+            ]
+        );
+    }
+
+    #[test]
+    fn read_from_pane_pty_drains_output_before_prune_dead_windows() {
+        let _lock = MUX_TEST_LOCK.lock();
+        let executor = promise::spawn::SimpleExecutor::new();
+        let mux = Arc::new(Mux::new(None));
+        Mux::set_mux(&mux);
+        let _guard = MuxShutdownGuard;
+
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let pane: Arc<dyn Pane> = Arc::new(TestPane::with_dead(
+            ExitBehavior::CloseOnCleanExit,
+            true,
+            Arc::clone(&actions),
+        ));
+        let pane_id = pane.pane_id();
+        let weak_pane = Arc::downgrade(&pane);
+
+        let size = TerminalSize::default();
+        let tab = Arc::new(Tab::new(&size));
+        tab.assign_pane(&pane);
+        let tab_id = tab.tab_id();
+        mux.tabs.write().insert(tab_id, Arc::clone(&tab));
+        mux.panes.write().insert(pane_id, pane);
+        let mut window = Window::new(None, None);
+        let window_id = window.window_id();
+        window.push_tab(&tab);
+        mux.windows.write().insert(window_id, window);
+
+        let events = subscribe_pane_events(&mux, pane_id);
+
+        // "ok" base64-encoded is "b2s="
+        let payload = b"done\x1b]1337;SetUserVar=ExitStatus=b2s=\x07".to_vec();
+        let reader_thread = thread::spawn(move || {
+            read_from_pane_pty(weak_pane, None, Box::new(Cursor::new(payload)));
+        });
+
+        reader_thread.join().unwrap();
+        // First pass delivers queued output/alerts and runs prune_dead_windows(),
+        // which prunes the dead pane from the tab and schedules mux.remove_pane().
+        drain_main_thread_queue(&executor);
+        // Second pass runs the scheduled mux.remove_pane() so PaneRemoved fires.
+        drain_main_thread_queue(&executor);
+
+        assert!(mux.get_pane(pane_id).is_none());
+        assert!(mux.get_window(window_id).is_none());
+
+        assert_eq!(collect_printed_text(&actions.lock()), "done");
+        assert_eq!(
+            *events.lock(),
+            vec![
+                ObservedEvent::UserVar {
+                    name: "ExitStatus".to_string(),
+                    value: "ok".to_string(),
+                    pane_present: true,
+                },
+                ObservedEvent::PaneOutput { pane_present: true },
+                ObservedEvent::PaneRemoved,
+            ]
+        );
+    }
+
+    #[test]
+    fn read_from_pane_pty_drains_synchronized_output_before_close() {
+        let _lock = MUX_TEST_LOCK.lock();
+        let executor = promise::spawn::SimpleExecutor::new();
+        let mux = Arc::new(Mux::new(None));
+        Mux::set_mux(&mux);
+        let _guard = MuxShutdownGuard;
+
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let pane: Arc<dyn Pane> =
+            Arc::new(TestPane::new(ExitBehavior::Close, Arc::clone(&actions)));
+        let pane_id = pane.pane_id();
+        let weak_pane = Arc::downgrade(&pane);
+        mux.panes.write().insert(pane_id, pane);
+
+        let events = subscribe_pane_events(&mux, pane_id);
+
+        // Begin synchronized output (?2026h), emit text + SetUserVar, then EOF without ?2026l.
+        let payload = b"\x1b[?2026hhello\x1b]1337;SetUserVar=SyncKey=c3luYw==\x07".to_vec();
+        let reader_thread = thread::spawn(move || {
+            read_from_pane_pty(weak_pane, None, Box::new(Cursor::new(payload)));
+        });
+
+        reader_thread.join().unwrap();
+        drain_main_thread_queue(&executor);
+
+        assert_eq!(collect_printed_text(&actions.lock()), "hello");
+        assert_eq!(
+            *events.lock(),
+            vec![
+                ObservedEvent::PaneOutput { pane_present: true },
+                ObservedEvent::UserVar {
+                    name: "SyncKey".to_string(),
+                    value: "sync".to_string(),
+                    pane_present: true,
+                },
+                ObservedEvent::PaneOutput { pane_present: true },
+                ObservedEvent::PaneRemoved,
+            ]
+        );
+    }
+
+    #[test]
+    fn read_from_pane_pty_exits_cleanly_when_pane_removed_early_under_backpressure() {
+        struct ChannelReader {
+            started: Option<mpsc::Sender<()>>,
+            rx: mpsc::Receiver<Vec<u8>>,
+        }
+
+        impl Read for ChannelReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(started) = self.started.take() {
+                    let _ = started.send(());
+                }
+                match self.rx.recv() {
+                    Ok(chunk) => {
+                        let n = chunk.len().min(buf.len());
+                        buf[..n].copy_from_slice(&chunk[..n]);
+                        Ok(n)
+                    }
+                    Err(_) => Ok(0),
+                }
+            }
+        }
+
+        let _lock = MUX_TEST_LOCK.lock();
+        let executor = promise::spawn::SimpleExecutor::new();
+        let mux = Arc::new(Mux::new(None));
+        Mux::set_mux(&mux);
+        let _guard = MuxShutdownGuard;
+
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let pane: Arc<dyn Pane> =
+            Arc::new(TestPane::new(ExitBehavior::Close, Arc::clone(&actions)));
+        let pane_id = pane.pane_id();
+        let weak_pane = Arc::downgrade(&pane);
+        mux.panes.write().insert(pane_id, pane);
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (chunk_tx, chunk_rx) = mpsc::channel();
+        let reader_thread = thread::spawn(move || {
+            read_from_pane_pty(
+                weak_pane,
+                None,
+                Box::new(ChannelReader {
+                    started: Some(started_tx),
+                    rx: chunk_rx,
+                }),
+            );
+        });
+
+        started_rx.recv().unwrap();
+        mux.remove_pane(pane_id);
+
+        // Push more than BUFSIZE + parser buffer without closing the PTY stream;
+        // if the parser did not drop the queue reader upon seeing `dead`, the
+        // writer would block forever on backpressure instead of exiting.
+        let parser_buf = configuration().mux_output_parser_buffer_size.max(1);
+        let chunks = (BUFSIZE + parser_buf) / (512 * 1024) + 3;
+        for _ in 0..chunks {
+            let _ = chunk_tx.send(vec![b'z'; 512 * 1024]);
+        }
+
+        reader_thread.join().unwrap();
+        drop(chunk_tx);
+        drain_main_thread_queue(&executor);
+
+        assert!(actions.lock().is_empty());
     }
 }
