@@ -48,6 +48,8 @@ pub struct WebGpuState {
     pub postprocess_bind_group_layout: RefCell<Option<wgpu::BindGroupLayout>>,
     pub postprocess_intermediate_texture: RefCell<Option<wgpu::Texture>>,
     pub postprocess_sampler: wgpu::Sampler,
+    /// The file the post-processing shader was loaded from, and its text.
+    pub postprocess_source: RefCell<Option<(std::path::PathBuf, String)>>,
 }
 
 pub struct RawHandlePair {
@@ -534,6 +536,7 @@ impl WebGpuState {
             postprocess_bind_group_layout: RefCell::new(None),
             postprocess_intermediate_texture: RefCell::new(None),
             postprocess_sampler,
+            postprocess_source: RefCell::new(None),
         })
     }
 
@@ -763,6 +766,13 @@ impl WebGpuState {
 
         log::info!("Loaded custom post-processing shader");
         Ok(())
+    }
+
+    /// Stop post-processing.
+    pub fn clear_postprocess_shader(&self) {
+        self.postprocess_pipeline.borrow_mut().take();
+        self.postprocess_bind_group_layout.borrow_mut().take();
+        self.postprocess_source.borrow_mut().take();
     }
 
     /// Check if post-processing is enabled

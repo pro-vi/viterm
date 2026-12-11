@@ -884,27 +884,7 @@ impl TermWindow {
                 myself.created(RenderContext::Glium(Rc::clone(&gl)))?;
             }
             if let Some(webgpu) = webgpu {
-                // Load custom post-processing shader if configured
-                if let Some(shader_path) = &config.webgpu_shader {
-                    match std::fs::read_to_string(shader_path) {
-                        Ok(shader_source) => {
-                            if let Err(e) = webgpu.load_postprocess_shader(&shader_source) {
-                                log::error!(
-                                    "Failed to load WebGPU shader from {:?}: {}",
-                                    shader_path,
-                                    e
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            log::error!(
-                                "Failed to read WebGPU shader file {:?}: {}",
-                                shader_path,
-                                e
-                            );
-                        }
-                    }
-                }
+                load_webgpu_shader(&webgpu, &config);
                 myself.webgpu.replace(Rc::clone(&webgpu));
                 myself.created(RenderContext::WebGpu(Rc::clone(&webgpu)))?;
             }
@@ -1765,6 +1745,9 @@ impl TermWindow {
         };
         self.config = config.clone();
         self.palette.take();
+        if let Some(webgpu) = &self.webgpu {
+            load_webgpu_shader(webgpu, &config);
+        }
 
         let mux = Mux::get();
         let window = match mux.get_window(self.mux_window_id) {
@@ -3650,6 +3633,37 @@ impl Drop for TermWindow {
             if let Some(fe) = try_front_end() {
                 fe.forget_known_window(&window);
             }
+        }
+    }
+}
+
+/// Load `config.webgpu_shader` as the window's post-processing shader, or
+/// stop post-processing when it is unset. A config reload with the same
+/// shader file, unchanged, keeps the loaded shader: windows reload their
+/// config often (set_config_overrides does it) and compiling a shader is
+/// slow. A shader that fails to load leaves the previous one in place.
+fn load_webgpu_shader(webgpu: &WebGpuState, config: &ConfigHandle) {
+    let Some(shader_path) = &config.webgpu_shader else {
+        webgpu.clear_postprocess_shader();
+        return;
+    };
+    let shader_source = match std::fs::read_to_string(shader_path) {
+        Ok(source) => source,
+        Err(e) => {
+            log::error!("Failed to read WebGPU shader file {:?}: {}", shader_path, e);
+            return;
+        }
+    };
+    let loaded = (shader_path.clone(), shader_source);
+    if webgpu.postprocess_source.borrow().as_ref() == Some(&loaded) {
+        return;
+    }
+    match webgpu.load_postprocess_shader(&loaded.1) {
+        Ok(()) => {
+            webgpu.postprocess_source.replace(Some(loaded));
+        }
+        Err(e) => {
+            log::error!("Failed to load WebGPU shader from {:?}: {}", shader_path, e);
         }
     }
 }
