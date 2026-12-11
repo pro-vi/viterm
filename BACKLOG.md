@@ -176,6 +176,14 @@ Named `tabbar-title-memo` until 2026-10-02; plans written before then use that n
 - needs: none (independent unit on `upstream/main`)
 - why: `GuiWin`'s `"is_focused"` method in `wezterm-gui/src/scripting/guiwin.rs` is registered via `add_async_method` and sends a boxed `TermWindowNotif::Apply` + `smol::channel::bounded(1)` round-trip to read `term_window.focused.is_some()`. In a 9.56-hour live session on engine `20261202-013719-3055b692` (`seq 560`), four separate `update-status` handlers (`bootstrap`'s `configs/wezterm.lua`, `configs/wezterm/tab_attention.lua`, and `wezterm-attention`'s `plugin/runtime.lua`) called `window:is_focused()` `82,902` times (`4.11` async `Apply` round-trips per tick — `52%` of all `158,252` `Apply` notifications), inflating `update-status` wall-minus-busy coroutine wait (`7,780.67 s` wall vs `5,563.09 s` busy). Keeping an `Arc<AtomicBool>` synced in `TermWindow::focus_changed` and reading it synchronously on `GuiWin` eliminates all four async round-trips per tick with zero Lua changes. Signal: `gui.lua.window_call [method = is_focused]` and the gap between `gui.lua.event [name = update-status]` and `gui.lua.event.busy [name = update-status]` in GUI `STATS`. Promote when focused `update-status` wall-minus-busy wait (`~20 ms` p50 after `sync-read-dir` and `unfocused-status-interval`, engine `20261202-224111-758c9fe4`, `seq 8`) becomes the next dominant tail in live telemetry.
 
+### `pr-7199-window-button-room`
+
+- side: gui
+- state: proposed
+- needs: a check that wezterm/wezterm#7199 still applies to `upstream/main` and merges with `unit/tab-bar-rows`, which moved the spacer into `row_left_status[0]` and the padding into `row_padding`; a window that is not full screen to see the result in
+- why: With `INTEGRATED_BUTTONS` in `window_decorations` and `integrated_title_button_style = "MacOsNative"`, a window that is not full screen keeps room for the macOS window buttons in two places in the fancy tab bar: an empty element with a 4-cell left margin before the left status (marked `FIXME: determine exact width of macos ... buttons`), and a 70 px left padding after it, on the block that holds the tabs (`fancy_tab_bar.rs` at upstream `018215269`). wezterm/wezterm#7197 reports the result: the left status overlaps the buttons, and a large gap separates it from the first tab. wezterm/wezterm#7199 (open, one commit, no review as of 2026-12-11) reads the buttons' width from AppKit, uses it for the first margin and for the retro tab bar's fixed 10 cells, and turns the 70 px into half a cell. Read in the code only; not pictured on this machine, where the owner's windows are full screen and neither space is added.
+- notes: none
+
 ## Deferred
 
 Decided against for now; each entry's `needs` line says what would bring it back. Not retired; the row returns to Open if the need does.

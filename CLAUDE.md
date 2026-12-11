@@ -139,6 +139,7 @@ the fork-only files. Units are never rebased onto `build`.
 | PATCHES `base` is another unit | merge the base first |
 | Same-file conflict, both based on `upstream/main` | resolve in that `--no-ff` merge; do not rebase the incoming unit onto the partner |
 | Unit tip does not contain current `upstream/main` | rebase onto its PATCHES `base` before merging |
+| Unit already merged into `build` needs a fix | a new commit on the unit, merged again; never amend or rebase it (below) |
 
 If a unit based on `upstream/main` conflicts with an already-merged unit
 (`tabbar.rs` between a carried tabbar patch and `unit/tab-bar-row-status` is
@@ -147,6 +148,22 @@ kept from each side. The incoming unit's `PATCHES.md` row notes the conflict
 partner and that the resolution is in the merge commit, not in the unit
 branch. Rebasing the incoming unit onto the conflict partner to hide the
 conflict forges a fake `base`.
+
+Once `build` has merged a unit, fix the unit with `git commit --fixup=<its
+commit>` on its branch and merge it again: `build` takes only the new commit.
+Amending or rebasing the unit instead leaves `build` holding the earlier
+version, so a merge of the rewritten one brings the whole change in again and
+conflicts where the two versions differ; a rewritten unit reaches `build` only
+through `fork/reassemble.sh`. The next reassembly's autosquash rebase folds the
+fixups in (*When upstream moves*). A unit stacked on the fixed one stays where
+it is until then, when `fork/reassemble.sh check` reports it behind its base
+and it is rebased onto that base before `start`.
+
+Only unit branches are held to `cargo fmt` (criterion 3), so `build` can carry
+unformatted lines from earlier merge resolutions: on 2026-12-11
+`fancy_tab_bar.rs` held 75, from merge `c86a26209`. Format only the lines a
+merge resolves; `rustfmt` or `cargo fmt` over the whole file moves those
+earlier lines into this merge commit.
 
 ## Toggling a unit
 
