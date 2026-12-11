@@ -171,7 +171,8 @@ impl crate::TermWindow {
                     bg: new_tab_hover.bg_color.to_linear().into(),
                     text: new_tab_hover.fg_color.to_linear().into(),
                 })),
-                TabBarItem::Tab { active, .. } if active => element
+                TabBarItem::Tab { active: true, .. }
+                | TabBarItem::CommandOverlay { active: true } => element
                     .vertical_align(tab_vertical_alignment)
                     .item_type(UIItemType::TabBar(item.item.clone()))
                     .margin(if is_bottom {
@@ -242,7 +243,7 @@ impl crate::TermWindow {
                             .to_linear()
                             .into(),
                     }),
-                TabBarItem::Tab { .. } => element
+                TabBarItem::Tab { .. } | TabBarItem::CommandOverlay { .. } => element
                     .vertical_align(tab_vertical_alignment)
                     .item_type(UIItemType::TabBar(item.item.clone()))
                     .margin(if is_bottom {
@@ -365,7 +366,9 @@ impl crate::TermWindow {
         let num_tabs: f32 = items
             .iter()
             .map(|item| match item.item {
-                TabBarItem::NewTabButton | TabBarItem::Tab { .. } => 1.,
+                TabBarItem::NewTabButton
+                | TabBarItem::Tab { .. }
+                | TabBarItem::CommandOverlay { .. } => 1.,
                 _ => 0.,
             })
             .sum();

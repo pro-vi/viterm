@@ -29,7 +29,15 @@ pub enum TabBarItem {
     None,
     LeftStatus,
     RightStatus,
-    Tab { tab_idx: usize, active: bool },
+    Tab {
+        tab_idx: usize,
+        active: bool,
+    },
+    /// The item `command_overlay_tab` asks for; `active` while the window
+    /// shows its command overlay.
+    CommandOverlay {
+        active: bool,
+    },
     NewTabButton,
     WindowButton(IntegratedTitleButton),
 }
@@ -429,6 +437,7 @@ impl TabBarState {
         config: &ConfigHandle,
         left_status: &str,
         right_status: &str,
+        command_overlay_shown: bool,
     ) -> Self {
         let colors = colors.cloned().unwrap_or_else(TabBarColors::default);
 
@@ -543,6 +552,42 @@ impl TabBarState {
             });
             x += left_status_line.len();
             line.append_line(left_status_line, SEQ_ZERO);
+        }
+
+        if let Some(overlay) = &config.command_overlay_tab {
+            let label = overlay.label.as_deref().unwrap_or("0");
+            let text = if config.use_fancy_tab_bar {
+                label.to_string()
+            } else {
+                format!(" {label} ")
+            };
+            let width = parse_status_text(&text, CellAttributes::default()).len();
+            let hover = !command_overlay_shown && is_tab_hover(mouse_x, x, width);
+            let cell_attrs = if command_overlay_shown {
+                &active_cell_attrs
+            } else if hover {
+                &inactive_hover_attrs
+            } else {
+                &inactive_cell_attrs
+            };
+            let title = parse_status_text(
+                &text,
+                if config.use_fancy_tab_bar {
+                    CellAttributes::default()
+                } else {
+                    cell_attrs.clone()
+                },
+            );
+            items.push(TabEntry {
+                item: TabBarItem::CommandOverlay {
+                    active: command_overlay_shown,
+                },
+                title: title.clone(),
+                x,
+                width,
+            });
+            line.append_line(title, SEQ_ZERO);
+            x += width;
         }
 
         for (tab_idx, tab_title) in tab_titles.iter().enumerate() {
@@ -830,6 +875,8 @@ pub fn parse_status_text(text: &str, default_cell: CellAttributes) -> Line {
 #[cfg(test)]
 mod command_overlay_test {
     use super::*;
+    use config::keyassignment::SpawnCommand;
+    use config::Config;
 
     fn tabs(active: Option<usize>) -> Vec<TabInformation> {
         (0..3)
@@ -847,7 +894,7 @@ mod command_overlay_test {
 
     fn active_tabs(tabs: &[TabInformation]) -> Vec<usize> {
         let config = ConfigHandle::default_config();
-        TabBarState::new(200, None, tabs, &[], None, &config, "", "")
+        TabBarState::new(200, None, tabs, &[], None, &config, "", "", false)
             .items()
             .iter()
             .filter_map(|entry| match entry.item {
@@ -865,5 +912,52 @@ mod command_overlay_test {
         config::designate_this_as_the_main_thread();
         assert_eq!(active_tabs(&tabs(Some(1))), vec![1]);
         assert_eq!(active_tabs(&tabs(None)), Vec::<usize>::new());
+    }
+
+    fn bar(config: &ConfigHandle, shown: bool) -> TabBarState {
+        TabBarState::new(200, None, &tabs(Some(1)), &[], None, config, "", "", shown)
+    }
+
+    fn overlay_items(bar: &TabBarState) -> Vec<(usize, bool, String)> {
+        bar.items()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| match entry.item {
+                TabBarItem::CommandOverlay { active } => {
+                    Some((i, active, entry.title.as_str().trim().to_string()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn command_overlay_tab_is_one_item_before_the_tabs_and_lit_while_shown() {
+        config::designate_this_as_the_main_thread();
+        let mut with_tab = Config::default_config();
+        with_tab.command_overlay_tab = Some(SpawnCommand {
+            label: Some("\u{d8}".to_string()),
+            args: Some(vec!["top".to_string()]),
+            ..Default::default()
+        });
+        let config = ConfigHandle::from_config(with_tab);
+
+        let hidden = bar(&config, false);
+        let first_tab = hidden
+            .items()
+            .iter()
+            .position(|entry| matches!(entry.item, TabBarItem::Tab { .. }))
+            .unwrap();
+        assert_eq!(
+            overlay_items(&hidden),
+            vec![(first_tab - 1, false, "\u{d8}".to_string())]
+        );
+
+        let shown = bar(&config, true);
+        assert_eq!(overlay_items(&shown).len(), 1);
+        assert!(overlay_items(&shown)[0].1);
+
+        let without = bar(&ConfigHandle::default_config(), false);
+        assert!(overlay_items(&without).is_empty());
     }
 }
