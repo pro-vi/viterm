@@ -796,7 +796,7 @@ impl ConfigHandle {
     }
 
     /// A handle to `config` that leaves the process-wide configuration as it
-    /// is, for code and tests that need one particular config.
+    /// is, for tests that need one particular config.
     pub fn from_config(config: Config) -> Self {
         Self {
             config: Arc::new(config),

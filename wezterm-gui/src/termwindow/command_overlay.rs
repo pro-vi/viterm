@@ -1,5 +1,6 @@
 //! A pane that runs a command over the whole tab area of a window, shown
-//! and hidden by `KeyAssignment::ToggleCommandOverlay`.
+//! and hidden by `KeyAssignment::ToggleCommandOverlay` and by the tab bar
+//! item that `command_overlay_tab` adds.
 //!
 //! The pane belongs to no tab. While it is shown, the window renders it, and
 //! sends input to it, in place of the active tab's panes, so the panes of

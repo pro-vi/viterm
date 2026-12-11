@@ -521,7 +521,7 @@ pub struct Config {
 
     /// When set, the tab bar shows an item before the tabs that shows and
     /// hides this command over the window's tabs, as ToggleCommandOverlay
-    /// does. Its `label` is the item's title.
+    /// does. The item is titled by the command's `label`, or its `args`.
     #[dynamic(default)]
     pub command_overlay_tab: Option<SpawnCommand>,
 
