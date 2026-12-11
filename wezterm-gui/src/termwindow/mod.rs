@@ -73,6 +73,7 @@ pub mod background;
 pub mod box_model;
 pub mod charselect;
 pub mod clipboard;
+mod command_overlay;
 pub mod keyevent;
 pub mod modal;
 mod mouseevent;
@@ -409,6 +410,7 @@ pub struct TermWindow {
 
     tab_state: RefCell<HashMap<TabId, TabState>>,
     pane_state: RefCell<HashMap<PaneId, PaneState>>,
+    command_overlay: command_overlay::CommandOverlayState,
     semantic_zones: HashMap<PaneId, SemanticZoneCache>,
 
     window_background: Vec<LoadedBackgroundLayer>,
@@ -726,6 +728,7 @@ impl TermWindow {
             prev_cursor: PrevCursorPos::new(),
             last_scroll_info: RenderableDimensions::default(),
             tab_state: RefCell::new(HashMap::new()),
+            command_overlay: Default::default(),
             pane_state: RefCell::new(HashMap::new()),
             current_mouse_buttons: vec![],
             current_mouse_capture: None,
@@ -914,6 +917,7 @@ impl TermWindow {
                 // the window is gone and we'll linger forever.
                 // <https://github.com/wezterm/wezterm/issues/3522>
                 self.clear_all_overlays();
+                self.close_command_overlay();
                 Ok(false)
             }
             WindowEvent::CloseRequested => {
@@ -1290,6 +1294,7 @@ impl TermWindow {
                     self.mux_pane_output_event(pane_id);
                 }
                 MuxNotification::WindowInvalidated(_) => {
+                    self.command_overlay_window_changed();
                     window.invalidate();
                     self.update_title_post_status();
                 }
@@ -1313,9 +1318,11 @@ impl TermWindow {
                 MuxNotification::TabTitleChanged { .. } => {
                     self.update_title_post_status();
                 }
+                MuxNotification::PaneRemoved(pane_id) => {
+                    self.command_overlay_pane_removed(pane_id);
+                }
                 MuxNotification::PaneAdded(_)
                 | MuxNotification::WorkspaceRenamed { .. }
-                | MuxNotification::PaneRemoved(_)
                 | MuxNotification::WindowWorkspaceChanged(_)
                 | MuxNotification::ActiveWorkspaceChanged(_)
                 | MuxNotification::Empty
@@ -1417,6 +1424,9 @@ impl TermWindow {
     }
 
     fn is_pane_visible(&mut self, pane_id: PaneId) -> bool {
+        if let Some(overlay) = self.shown_command_overlay() {
+            return overlay.pane_id() == pane_id;
+        }
         let mux = Mux::get();
         let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
             Some(tab) => tab,
@@ -2987,6 +2997,7 @@ impl TermWindow {
                     tab.activate_pane_direction(*direction);
                 }
             }
+            ToggleCommandOverlay(spawn) => self.toggle_command_overlay(spawn),
             TogglePaneZoomState => {
                 let mux = Mux::get();
                 let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
@@ -3300,6 +3311,9 @@ impl TermWindow {
 
     /// Resize overlays to match their corresponding tab/pane dimensions
     pub fn resize_overlays(&self) {
+        if let Some(pane) = self.command_overlay.pane() {
+            pane.resize(self.terminal_size).ok();
+        }
         let mux = Mux::get();
         for (_, state) in self.tab_state.borrow().iter() {
             if let Some(overlay) = state.overlay.as_ref().map(|o| &o.pane) {
@@ -3394,6 +3408,9 @@ impl TermWindow {
     /// an active overlay (such as search or copy mode) then that will
     /// be returned.
     pub fn get_active_pane_or_overlay(&self) -> Option<Arc<dyn Pane>> {
+        if let Some(overlay) = self.shown_command_overlay() {
+            return Some(overlay);
+        }
         let mux = Mux::get();
         let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
             Some(tab) => tab,
@@ -3421,6 +3438,9 @@ impl TermWindow {
     }
 
     fn get_splits(&mut self) -> Vec<PositionedSplit> {
+        if self.shown_command_overlay().is_some() {
+            return vec![];
+        }
         let mux = Mux::get();
         let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
             Some(tab) => tab,
@@ -3529,6 +3549,21 @@ impl TermWindow {
     }
 
     fn get_panes_to_render(&self) -> Vec<PositionedPane> {
+        if let Some(pane) = self.shown_command_overlay() {
+            let size = self.terminal_size;
+            return vec![PositionedPane {
+                index: 0,
+                is_active: true,
+                is_zoomed: false,
+                left: 0,
+                top: 0,
+                width: size.cols,
+                height: size.rows,
+                pixel_width: size.cols * self.render_metrics.cell_size.width as usize,
+                pixel_height: size.rows * self.render_metrics.cell_size.height as usize,
+                pane,
+            }];
+        }
         let mux = Mux::get();
         let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
             Some(tab) => tab,
@@ -3625,6 +3660,7 @@ impl Drop for TermWindow {
         // (will actually unsubscribe on the next notif from mux)
         self.mux_subscription_dead.store(true, Ordering::Relaxed);
         self.clear_all_overlays();
+        self.close_command_overlay();
         if let Some(window) = self.window.take() {
             if let Some(fe) = try_front_end() {
                 fe.forget_known_window(&window);

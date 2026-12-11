@@ -578,6 +578,10 @@ pub enum KeyAssignment {
     HideApplication,
     QuitApplication,
     SpawnCommandInNewTab(SpawnCommand),
+    /// Show or hide a pane that runs the given command over the whole tab
+    /// area of the window, without resizing the panes of any tab. The first
+    /// toggle starts the command; hiding it leaves the command running.
+    ToggleCommandOverlay(SpawnCommand),
     SpawnCommandInNewWindow(SpawnCommand),
     SplitHorizontal(SpawnCommand),
     SplitVertical(SpawnCommand),
