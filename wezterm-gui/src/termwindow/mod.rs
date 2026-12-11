@@ -990,35 +990,7 @@ impl TermWindow {
                 myself.created(RenderContext::Glium(Rc::clone(&gl)))?;
             }
             if let Some(webgpu) = webgpu {
-                // Load custom post-processing shader if configured
-                if let Some(shader_path) = &config.webgpu_shader {
-                    match std::fs::read_to_string(shader_path) {
-                        Ok(shader_source) => {
-                            // A GLSL shader is one written for Ghostty: see shadertoy.rs.
-                            let loaded = if shader_path.extension().map_or(false, |e| e == "glsl") {
-                                shadertoy::parse(&shader_path.display().to_string(), &shader_source)
-                                    .map_err(|e| anyhow!(e))
-                                    .and_then(|module| webgpu.load_pane_shader(module))
-                            } else {
-                                webgpu.load_postprocess_shader(&shader_source)
-                            };
-                            if let Err(e) = loaded {
-                                log::error!(
-                                    "Failed to load WebGPU shader from {:?}: {}",
-                                    shader_path,
-                                    e
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            log::error!(
-                                "Failed to read WebGPU shader file {:?}: {}",
-                                shader_path,
-                                e
-                            );
-                        }
-                    }
-                }
+                load_webgpu_shader(&webgpu, &config);
                 myself.webgpu.replace(Rc::clone(&webgpu));
                 myself.created(RenderContext::WebGpu(Rc::clone(&webgpu)))?;
             }
@@ -2020,6 +1992,9 @@ impl TermWindow {
         };
         self.config = config.clone();
         self.palette.take();
+        if let Some(webgpu) = &self.webgpu {
+            load_webgpu_shader(webgpu, &config);
+        }
 
         let mux = Mux::get();
         let window = match mux.get_window(self.mux_window_id) {
@@ -4677,5 +4652,43 @@ mod status_update_interval_tests {
         assert_eq!(last_status_call, now);
         assert_eq!(next_gen, 1);
         assert_ne!(generation.load(Ordering::Acquire), stale_gen);
+    }
+}
+/// Load `config.webgpu_shader` as the window's post-processing shader, or
+/// stop post-processing when it is unset. A config reload with the same
+/// shader file, unchanged, keeps the loaded shader: windows reload their
+/// config often (set_config_overrides does it) and compiling a shader is
+/// slow. A shader that fails to load leaves the previous one in place.
+fn load_webgpu_shader(webgpu: &WebGpuState, config: &ConfigHandle) {
+    let Some(shader_path) = &config.webgpu_shader else {
+        webgpu.clear_postprocess_shader();
+        return;
+    };
+    let shader_source = match std::fs::read_to_string(shader_path) {
+        Ok(source) => source,
+        Err(e) => {
+            log::error!("Failed to read WebGPU shader file {:?}: {}", shader_path, e);
+            return;
+        }
+    };
+    let loaded = (shader_path.clone(), shader_source);
+    if webgpu.postprocess_source.borrow().as_ref() == Some(&loaded) {
+        return;
+    }
+    // A GLSL shader is one written for Ghostty: see shadertoy.rs.
+    let result = if shader_path.extension().map_or(false, |e| e == "glsl") {
+        shadertoy::parse(&shader_path.display().to_string(), &loaded.1)
+            .map_err(|e| anyhow!(e))
+            .and_then(|module| webgpu.load_pane_shader(module))
+    } else {
+        webgpu.load_postprocess_shader(&loaded.1)
+    };
+    match result {
+        Ok(()) => {
+            webgpu.postprocess_source.replace(Some(loaded));
+        }
+        Err(e) => {
+            log::error!("Failed to load WebGPU shader from {:?}: {}", shader_path, e);
+        }
     }
 }
