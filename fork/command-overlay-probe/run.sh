@@ -5,7 +5,8 @@
 # a GUI attached to a long-running mux server is used. The server and the GUI
 # are the binaries beside <wezterm-gui>; the steps are in probe.lua: two tabs,
 # the overlay shown, a key sent to it, hidden, shown, the window resized,
-# another tab activated and the first again, shown again, then q. The pane
+# another tab activated and the first again, shown again, then q; then shown
+# again, the covered tab activated, shown, and CloseCurrentPane. The pane
 # sizes are read 3 s after each step and a picture taken 5 s after it, into
 # <out-dir>, then each check prints PASS or
 # FAIL. Run it in the checks VM, from inside ~/Development:
@@ -74,10 +75,15 @@ check "format-tab-title gets the active tab again once it is hidden" "$(state on
 check "toggle shows it again" "$(state resize | cut -d' ' -f1)" "true"
 check "activating another tab hides it" "$(state back-tab1 | cut -d' ' -f1)" "false"
 check "it stays hidden on returning to the tab" "$(state on3 | cut -d' ' -f1)" "false"
-check "one program throughout" "$(sed -n 's/^pid=\([0-9]*\) .*/\1/p' "$out/view.log" | sort -u | wc -l | tr -d ' ')" 1
-gaps=$(sed -n 's/.* tick=[0-9]* t=\([0-9]*\)$/\1/p' "$out/view.log" | awk 'NR > 1 && $1 - p > 2 { n++ } { p = $1 } END { print n + 0 }')
+# The first program's lines: up to the q that ends it.
+first=$(sed '/ exit /q' "$out/view.log")
+check "one program throughout" "$(printf '%s\n' "$first" | sed -n 's/^pid=\([0-9]*\) .*/\1/p' | sort -u | wc -l | tr -d ' ')" 1
+gaps=$(printf '%s\n' "$first" | sed -n 's/.* tick=[0-9]* t=\([0-9]*\)$/\1/p' | awk 'NR > 1 && $1 - p > 2 { n++ } { p = $1 } END { print n + 0 }')
 check "it kept running while hidden (no gap over 2 s)" "$gaps" 0
-check "q ends it and the overlay closes" "$(grep -c ' exit ' "$out/view.log") $(state end | cut -d' ' -f1)" "1 false"
+check "q ends it and the overlay closes" "$(grep -c ' exit ' "$out/view.log") $(state on4 | cut -d' ' -f1)" "1 false"
+check "activating the tab it covers hides it" "$(state self-tab | cut -d' ' -f1) $(state on5 | cut -d' ' -f1)" "true false"
+check "CloseCurrentPane while it is shown closes it" "$(state close | cut -d' ' -f1) $(state end | cut -d' ' -f1)" "true false"
+check "... and leaves the covered tab's pane" "$(sed -n '/^== close$/,/^== /p' "$out/sizes.txt" | grep -c '^p')" 2
 before=$(sed -n '1,/^== resize$/p' "$out/sizes.txt" | grep '^p' | sort -u | wc -l | tr -d ' ')
 check "the tabs' panes keep one size until the window is resized" "$before" 2
 t_on=$(sed -n 's/^on t=//p' "$out/steps.log") t_resize=$(sed -n 's/^resize t=//p' "$out/steps.log")

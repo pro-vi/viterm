@@ -30,7 +30,11 @@ local steps = {
   { 47, 'back-tab1', function(w) w:perform_action(act.ActivateTab(0), w:active_pane()) end },
   { 53, 'on3', function(w) w:perform_action(act.ToggleCommandOverlay(view), w:active_pane()) end },
   { 59, 'keyq', key('q') },
-  { 65, 'end', function(_) end },
+  { 65, 'on4', function(w) w:perform_action(act.ToggleCommandOverlay(view), w:active_pane()) end },
+  { 71, 'self-tab', function(w) w:perform_action(act.ActivateTab(0), w:active_pane()) end },
+  { 77, 'on5', function(w) w:perform_action(act.ToggleCommandOverlay(view), w:active_pane()) end },
+  { 83, 'close', function(w) w:perform_action(act.CloseCurrentPane { confirm = false }, w:active_pane()) end },
+  { 89, 'end', function(_) end },
 }
 
 -- Records, per tab position, whether the tab bar last drew it as the active
