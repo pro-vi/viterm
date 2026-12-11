@@ -31,7 +31,9 @@ focus events from it.
 * Closing the window ends the command.
 
 While the overlay is shown, `window:active_pane()` and the `pane` passed to
-key assignment callbacks refer to the overlay's pane.
+key assignment callbacks refer to the overlay's pane, and the tab bar draws no
+tab as active: `format-tab-title` gets `is_active` false for every tab. The
+window title, and `format-window-title`, still name the active tab.
 [window:is_command_overlay_shown()](../window/is_command_overlay_shown.md)
 tells whether it is shown.
 
