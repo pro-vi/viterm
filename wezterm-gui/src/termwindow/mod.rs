@@ -1548,6 +1548,7 @@ impl TermWindow {
                 *self.mux_window_id_for_subscriptions.lock().unwrap() = mux_window_id;
 
                 self.clear_all_overlays();
+                self.hide_command_overlay();
                 self.current_highlight.take();
                 self.tab_bar_fit.take();
                 self.invalidate_fancy_tab_bar();
@@ -1639,8 +1640,8 @@ impl TermWindow {
     }
 
     fn is_pane_visible(&mut self, pane_id: PaneId) -> bool {
-        if let Some(overlay) = self.shown_command_overlay() {
-            return overlay.pane_id() == pane_id;
+        if self.command_overlay_on_top().is_some() {
+            return self.command_overlay.pane().map(|pane| pane.pane_id()) == Some(pane_id);
         }
         let mux = Mux::get();
         let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
@@ -2069,6 +2070,9 @@ impl TermWindow {
                 if let Some(overlay) = &state.overlay {
                     overlay.pane.set_config(Arc::clone(&term_config));
                 }
+            }
+            if let Some(pane) = self.command_overlay.pane() {
+                pane.set_config(Arc::clone(&term_config));
             }
         }
 
@@ -2920,6 +2924,7 @@ impl TermWindow {
         };
 
         if tab_idx < max {
+            let already_active = window.get_active_tab_idx() == tab_idx;
             window.remember_and_set_active_tab_idx(tab_idx);
             let active_id = window.get_active_tab().map(|tab| tab.tab_id());
 
@@ -2927,6 +2932,12 @@ impl TermWindow {
 
             if let Some(id) = active_id {
                 self.note_tab_active(id);
+            }
+
+            // Activating the tab a command overlay covers shows that tab;
+            // activating another one hides the overlay by changing the tab.
+            if already_active {
+                self.hide_command_overlay();
             }
 
             if let Some(pane) = self.get_active_pane_or_overlay() {
@@ -3876,6 +3887,8 @@ impl TermWindow {
                 );
             }
             PaneSelect(args) => {
+                // It labels and acts on the active tab's panes, so show them.
+                self.hide_command_overlay();
                 let modal = crate::termwindow::paneselect::PaneSelector::new(self, args);
                 self.set_modal(Rc::new(modal));
             }
@@ -3946,6 +3959,9 @@ impl TermWindow {
         }
     }
     fn close_current_pane(&mut self, confirm: bool) {
+        if self.close_command_overlay_on_top() {
+            return;
+        }
         let mux_window_id = self.mux_window_id;
         let mux = Mux::get();
         let tab = match mux.get_active_tab_for_window(mux_window_id) {
@@ -4002,6 +4018,9 @@ impl TermWindow {
     }
 
     fn close_current_tab(&mut self, confirm: bool) {
+        if self.close_command_overlay_on_top() {
+            return;
+        }
         let mux = Mux::get();
         let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
             Some(tab) => tab,
@@ -4132,7 +4151,7 @@ impl TermWindow {
     /// an active overlay (such as search or copy mode) then that will
     /// be returned.
     pub fn get_active_pane_or_overlay(&self) -> Option<Arc<dyn Pane>> {
-        if let Some(overlay) = self.shown_command_overlay() {
+        if let Some(overlay) = self.command_overlay_on_top() {
             return Some(overlay);
         }
         let mux = Mux::get();
@@ -4162,7 +4181,7 @@ impl TermWindow {
     }
 
     fn get_splits(&mut self) -> Vec<PositionedSplit> {
-        if self.shown_command_overlay().is_some() {
+        if self.command_overlay_on_top().is_some() {
             return vec![];
         }
         let mux = Mux::get();
@@ -4232,8 +4251,11 @@ impl TermWindow {
             .collect()
     }
 
+    /// The panes of the active tab, for the window title and the Lua
+    /// callbacks that build it; a command overlay drawn over them is not one
+    /// of them.
     fn get_pane_information(&self) -> Vec<PaneInformation> {
-        self.get_panes_to_render()
+        self.get_active_tab_panes()
             .iter()
             .map(Self::pos_pane_to_pane_info)
             .collect()
@@ -4273,7 +4295,7 @@ impl TermWindow {
     }
 
     fn get_panes_to_render(&self) -> Vec<PositionedPane> {
-        if let Some(pane) = self.shown_command_overlay() {
+        if let Some(pane) = self.command_overlay_on_top() {
             let size = self.terminal_size;
             return vec![PositionedPane {
                 index: 0,
@@ -4288,6 +4310,10 @@ impl TermWindow {
                 pane,
             }];
         }
+        self.get_active_tab_panes()
+    }
+
+    fn get_active_tab_panes(&self) -> Vec<PositionedPane> {
         let mux = Mux::get();
         let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
             Some(tab) => tab,
