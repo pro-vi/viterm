@@ -2638,6 +2638,23 @@ impl TermWindow {
             None => false,
         };
 
+        // While a command overlay covers the tabs, the tab bar shows none of
+        // them as active; the window title still names the active tab.
+        let covered_tabs;
+        let bar_tabs = if self.is_command_overlay_shown() {
+            covered_tabs = tabs
+                .iter()
+                .cloned()
+                .map(|mut tab| {
+                    tab.is_active = false;
+                    tab
+                })
+                .collect::<Vec<_>>();
+            &covered_tabs
+        } else {
+            &tabs
+        };
+
         let new_tab_bar = TabBarState::new(
             self.dimensions.pixel_width / self.render_metrics.cell_size.width as usize,
             if hovering_in_tab_bar {
@@ -2645,7 +2662,7 @@ impl TermWindow {
             } else {
                 None
             },
-            &tabs,
+            bar_tabs,
             &panes,
             self.config.resolved_palette.tab_bar.as_ref(),
             &self.config,
