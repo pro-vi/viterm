@@ -10,9 +10,10 @@ use crate::termwindow::box_model::ComputedElement;
 use crate::termwindow::modal::Modal;
 use crate::termwindow::UIItemType;
 use crate::TermWindow;
+use ::window::WindowOps;
 use config::{ColorSpec, ConfigHandle};
 use mux::tab::TabId;
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use termwiz::color::AnsiColor;
@@ -35,6 +36,10 @@ pub struct TabGroupPopup {
     /// plain typing keys are swallowed until the user picks a sibling, presses
     /// Escape, or clicks the pane.
     pub unfocus_pane: bool,
+    /// First visible row when the popup lays out into a scrollable grid.
+    scroll_row: Cell<usize>,
+    /// Largest valid `scroll_row` from the latest layout pass.
+    max_scroll_row: Cell<usize>,
     elements: RefCell<Vec<ComputedElement>>,
 }
 
@@ -45,6 +50,8 @@ impl TabGroupPopup {
             marked,
             opened_on,
             unfocus_pane: false,
+            scroll_row: Cell::new(0),
+            max_scroll_row: Cell::new(0),
             elements: RefCell::new(vec![]),
         }
     }
@@ -56,6 +63,142 @@ impl TabGroupPopup {
 
     pub fn set_elements(&self, elements: Vec<ComputedElement>) {
         *self.elements.borrow_mut() = elements;
+    }
+
+    pub fn scroll_row(&self) -> usize {
+        self.scroll_row.get()
+    }
+
+    pub fn set_scroll_bounds(&self, max_scroll_row: usize) {
+        self.max_scroll_row.set(max_scroll_row);
+        let clamped = self.scroll_row.get().min(max_scroll_row);
+        self.scroll_row.set(clamped);
+    }
+
+    pub fn scroll_by(&self, delta: isize, term_window: &mut TermWindow) -> bool {
+        let current = self.scroll_row.get();
+        let next = clamp_scroll_row(current, delta, self.max_scroll_row.get());
+        if next != current {
+            self.scroll_row.set(next);
+            term_window.invalidate_fancy_tab_bar();
+            if let Some(window) = term_window.window.as_ref() {
+                window.invalidate();
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Maximum number of grid rows shown at once before vertical scrolling kicks in.
+pub const MAX_GRID_VISIBLE_ROWS: usize = 8;
+
+/// Minimum tab count at which a wide popup switches from 2 columns to 3.
+pub const THREE_COL_MIN_ITEMS: usize = 10;
+
+/// Grid dimensions for a tab group popup that exceeds one horizontal row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PopupGridPlan {
+    pub cols: usize,
+    pub total_rows: usize,
+    pub visible_rows: usize,
+    pub cell_width: f32,
+    pub max_scroll_row: usize,
+}
+
+/// Plans an aligned multi-column grid (1 to 3 columns, row-major) that stays
+/// within `max_content_width` and `max_content_height`. When all rows fit,
+/// `max_scroll_row` is 0 and no scroll footer is needed; otherwise
+/// `footer_height + row_gap` is reserved so the scrollable popup stays inside
+/// its vertical budget.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_popup_grid(
+    count: usize,
+    max_content_width: f32,
+    max_content_height: f32,
+    row_height: f32,
+    col_gap: f32,
+    row_gap: f32,
+    footer_height: f32,
+    min_col_width: f32,
+    preferred_col_width: f32,
+) -> PopupGridPlan {
+    if count == 0 {
+        return PopupGridPlan {
+            cols: 1,
+            total_rows: 0,
+            visible_rows: 0,
+            cell_width: min_col_width.min(max_content_width).max(1.).floor(),
+            max_scroll_row: 0,
+        };
+    }
+
+    let cols =
+        if count >= THREE_COL_MIN_ITEMS && 3. * min_col_width + 2. * col_gap <= max_content_width {
+            3
+        } else if count >= 2 && 2. * min_col_width + col_gap <= max_content_width {
+            2
+        } else {
+            1
+        };
+
+    let slot_width = ((max_content_width - (cols - 1) as f32 * col_gap) / cols as f32)
+        .floor()
+        .max(1.);
+    let target_width = preferred_col_width.ceil().max(min_col_width.ceil());
+    let cell_width = slot_width.min(target_width).max(1.);
+
+    let total_rows = (count + cols - 1) / cols;
+    let rows_for_height = |avail: f32| -> usize {
+        if row_height <= 0. {
+            return total_rows.min(MAX_GRID_VISIBLE_ROWS).max(1);
+        }
+        (((avail + row_gap) / (row_height + row_gap)).floor() as isize).max(1) as usize
+    };
+
+    let cap_without_footer = rows_for_height(max_content_height).min(MAX_GRID_VISIBLE_ROWS);
+    let (visible_rows, max_scroll_row) = if total_rows <= cap_without_footer {
+        (total_rows, 0)
+    } else {
+        let avail_with_footer = (max_content_height - footer_height - row_gap).max(row_height);
+        let visible = rows_for_height(avail_with_footer)
+            .min(MAX_GRID_VISIBLE_ROWS)
+            .min(total_rows)
+            .max(1);
+        (visible, total_rows.saturating_sub(visible))
+    };
+
+    PopupGridPlan {
+        cols,
+        total_rows,
+        visible_rows,
+        cell_width,
+        max_scroll_row,
+    }
+}
+
+/// Clamps a vertical scroll step into `0..=max_scroll_row`.
+pub fn clamp_scroll_row(current: usize, delta: isize, max_scroll_row: usize) -> usize {
+    if delta < 0 {
+        current.saturating_sub(delta.unsigned_abs())
+    } else {
+        current.saturating_add(delta as usize).min(max_scroll_row)
+    }
+}
+
+/// Row scroll delta for arrow/page keys when the popup has more rows than fit
+/// vertically, or `None` when the key is not a scroll navigation key.
+pub fn scroll_key_delta(key: &KeyCode, mods: KeyModifiers, max_scroll_row: usize) -> Option<isize> {
+    if max_scroll_row == 0 || mods != KeyModifiers::NONE {
+        return None;
+    }
+    match key {
+        KeyCode::UpArrow => Some(-1),
+        KeyCode::DownArrow => Some(1),
+        KeyCode::PageUp => Some(-4),
+        KeyCode::PageDown => Some(4),
+        _ => None,
     }
 }
 
@@ -111,6 +254,10 @@ impl Modal for TabGroupPopup {
         if term_window.active_tab_has_overlay() {
             term_window.close_tab_group_popup();
             return Ok(false);
+        }
+        if let Some(delta) = scroll_key_delta(&key, mods, self.max_scroll_row.get()) {
+            self.scroll_by(delta, term_window);
+            return Ok(true);
         }
         let tabs = term_window
             .tab_bar
@@ -687,5 +834,85 @@ mod test {
             &KeyCode::Char('1'),
             KeyModifiers::SUPER
         ));
+    }
+
+    #[test]
+    fn plan_popup_grid_picks_columns_and_caps_width_within_window() {
+        // 14 items on a wide window use 3 columns, hugging preferred_col_width.
+        let wide = plan_popup_grid(14, 1800., 600., 36., 12., 6., 28., 280., 420.);
+        assert_eq!(wide.cols, 3);
+        assert_eq!(wide.total_rows, 5);
+        assert_eq!(wide.visible_rows, 5);
+        assert_eq!(wide.cell_width, 420.);
+        assert_eq!(wide.max_scroll_row, 0);
+
+        // 7 items stay 2 columns even on a wide window.
+        let med = plan_popup_grid(7, 1800., 600., 36., 12., 6., 28., 280., 420.);
+        assert_eq!(med.cols, 2);
+        assert_eq!(med.total_rows, 4);
+        assert_eq!(med.visible_rows, 4);
+
+        // Narrow window where 3 columns won't fit falls back to 2 columns capped to slot width.
+        let narrow = plan_popup_grid(14, 700., 600., 36., 12., 6., 28., 280., 500.);
+        assert_eq!(narrow.cols, 2);
+        assert_eq!(narrow.cell_width, 344.);
+        assert_eq!(narrow.total_rows, 7);
+        assert_eq!(narrow.visible_rows, 7);
+
+        // Ultra-narrow window where 2 columns won't fit falls back to 1 column.
+        let tiny = plan_popup_grid(6, 400., 600., 36., 12., 6., 28., 280., 500.);
+        assert_eq!(tiny.cols, 1);
+        assert_eq!(tiny.cell_width, 400.);
+    }
+
+    #[test]
+    fn plan_popup_grid_reserves_footer_and_scrolls_when_rows_exceed_budget() {
+        // 22 items in 2 columns = 11 rows, exceeding MAX_GRID_VISIBLE_ROWS (8).
+        let tall = plan_popup_grid(22, 700., 800., 36., 12., 6., 28., 280., 400.);
+        assert_eq!(tall.cols, 2);
+        assert_eq!(tall.total_rows, 11);
+        assert_eq!(tall.visible_rows, 8);
+        assert_eq!(tall.max_scroll_row, 3);
+
+        // Short vertical window reserves footer height so total popup fits inside budget.
+        // Without footer: floor((170 + 6) / 42) = 4 rows (total 7 > 4 -> needs footer).
+        // With footer (28 + 6 = 34): floor((136 + 6) / 42) = 3 rows.
+        let short = plan_popup_grid(14, 700., 170., 36., 12., 6., 28., 280., 400.);
+        assert_eq!(short.visible_rows, 3);
+        assert_eq!(short.max_scroll_row, 4);
+        let used_h = short.visible_rows as f32 * 36.
+            + short.visible_rows.saturating_sub(1) as f32 * 6.
+            + 6.
+            + 28.;
+        assert!(used_h <= 170., "used_h={} exceeded budget 170", used_h);
+    }
+
+    #[test]
+    fn scroll_row_clamps_and_arrow_keys_only_activate_when_scrollable() {
+        assert_eq!(clamp_scroll_row(0, -1, 3), 0);
+        assert_eq!(clamp_scroll_row(0, 1, 3), 1);
+        assert_eq!(clamp_scroll_row(2, 4, 3), 3);
+        assert_eq!(clamp_scroll_row(3, -4, 3), 0);
+
+        assert_eq!(
+            scroll_key_delta(&KeyCode::DownArrow, KeyModifiers::NONE, 0),
+            None
+        );
+        assert_eq!(
+            scroll_key_delta(&KeyCode::DownArrow, KeyModifiers::NONE, 2),
+            Some(1)
+        );
+        assert_eq!(
+            scroll_key_delta(&KeyCode::UpArrow, KeyModifiers::NONE, 2),
+            Some(-1)
+        );
+        assert_eq!(
+            scroll_key_delta(&KeyCode::PageDown, KeyModifiers::NONE, 2),
+            Some(4)
+        );
+        assert_eq!(
+            scroll_key_delta(&KeyCode::DownArrow, KeyModifiers::SUPER, 2),
+            None
+        );
     }
 }

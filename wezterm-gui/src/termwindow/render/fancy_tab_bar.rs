@@ -564,6 +564,132 @@ const STACK_STEP: f32 = 0.3;
 /// Width in pixels of the bar-colored cut seam separating stacked group cards.
 const STACK_SEAM_PX: f32 = 2.0;
 
+/// Relative WCAG 2.1 luminance of a linear RGB color (`0.0` black to `1.0` white).
+fn relative_luminance(c: LinearRgba) -> f32 {
+    (0.2126 * c.0 + 0.7152 * c.1 + 0.0722 * c.2).clamp(0., 1.)
+}
+
+/// WCAG 2.1 contrast ratio between two linear RGB colors (`1.0` to `21.0`).
+fn contrast_ratio(a: LinearRgba, b: LinearRgba) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn lerp_linear(a: LinearRgba, b: LinearRgba, t: f32) -> LinearRgba {
+    let t = t.clamp(0., 1.);
+    LinearRgba(
+        a.0 + (b.0 - a.0) * t,
+        a.1 + (b.1 - a.1) * t,
+        a.2 + (b.2 - a.2) * t,
+        a.3,
+    )
+}
+
+/// Blends `fg` toward `target` (or toward pure white/black if `target` itself
+/// falls short) only as far as needed to reach `min_ratio` contrast against
+/// `bg`. Leaves `fg` unchanged when it already meets `min_ratio`.
+fn lift_contrast(fg: LinearRgba, bg: LinearRgba, target: LinearRgba, min_ratio: f32) -> LinearRgba {
+    if contrast_ratio(fg, bg) >= min_ratio {
+        return fg;
+    }
+    let extreme = if relative_luminance(bg) < 0.2 {
+        LinearRgba(1., 1., 1., fg.3)
+    } else {
+        LinearRgba(0., 0., 0., fg.3)
+    };
+    let endpoint = if contrast_ratio(target, bg) >= min_ratio {
+        target
+    } else {
+        extreme
+    };
+    if contrast_ratio(endpoint, bg) < min_ratio {
+        return endpoint;
+    }
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..16 {
+        let mid = (lo + hi) * 0.5;
+        if contrast_ratio(lerp_linear(fg, endpoint, mid), bg) >= min_ratio {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    lerp_linear(fg, endpoint, hi)
+}
+
+/// Adaptive chrome colors `(popup_bg, popup_border, popup_cell_bg)` for the
+/// tab group popup, derived from the active bar background and tab palette so
+/// the floating container separates cleanly from both dark and light bars and
+/// terminal panes without requiring new config options.
+fn popup_chrome_colors(
+    bar_bg: LinearRgba,
+    colors: &TabBarColors,
+) -> (LinearRgba, LinearRgba, LinearRgba) {
+    let inactive_fg = colors.inactive_tab().fg_color.to_linear();
+    let active_fg = colors.active_tab().fg_color.to_linear();
+    let anchor_fg = if contrast_ratio(active_fg, bar_bg) >= contrast_ratio(inactive_fg, bar_bg) {
+        active_fg
+    } else {
+        inactive_fg
+    };
+    let is_dark = relative_luminance(bar_bg) < 0.2;
+    let popup_bg = lift_contrast(bar_bg, bar_bg, anchor_fg, if is_dark { 1.09 } else { 1.07 });
+    let popup_cell_bg = lift_contrast(
+        popup_bg,
+        popup_bg,
+        anchor_fg,
+        if is_dark { 1.07 } else { 1.06 },
+    );
+    let hover_bg = colors.inactive_tab_hover().bg_color.to_linear();
+    let border_vs_bar = lift_contrast(hover_bg, bar_bg, anchor_fg, 2.8);
+    let popup_border = lift_contrast(border_vs_bar, popup_bg, anchor_fg, 2.5);
+    (popup_bg, popup_border, popup_cell_bg)
+}
+
+/// Foreground color for an inactive tab carrying an explicit background tint:
+/// lifts muted inactive text to WCAG AAA (`>= 7.0:1`) against `bg` so colored
+/// status fills stay legible without brightening untinted idle tabs.
+fn tinted_inactive_fg(bg: LinearRgba, inactive_fg: LinearRgba, hover_fg: LinearRgba) -> LinearRgba {
+    lift_contrast(inactive_fg, bg, hover_fg, 7.0)
+}
+
+/// Foreground color for an inactive sibling tab inside an open group popup:
+/// prefers the brighter hover foreground and floors contrast at `>= 7.0:1`.
+fn popup_sibling_fg(bg: LinearRgba, hover_fg: LinearRgba) -> LinearRgba {
+    lift_contrast(hover_fg, bg, hover_fg, 7.0)
+}
+
+/// Truncates `title` to at most `cells` columns ending in an ellipsis, without
+/// splitting a double-width glyph.
+fn truncate_line_to_cells(title: &Line, cells: usize) -> Line {
+    if title.len() <= cells {
+        return title.clone();
+    }
+    let mut out = title.clone();
+    let mut keep = cells.saturating_sub(1);
+    if keep > 0
+        && out
+            .get_cell(keep - 1)
+            .map_or(false, |cell| cell.width() > 1)
+    {
+        keep -= 1;
+    }
+    let attrs = keep
+        .checked_sub(1)
+        .and_then(|idx| out.get_cell(idx))
+        .or_else(|| out.get_cell(0))
+        .map(|cell| cell.attrs().clone())
+        .unwrap_or_else(CellAttributes::default);
+    out.resize(keep, SEQ_ZERO);
+    out.append_line(
+        Line::from_text("\u{2026}", &attrs, SEQ_ZERO, None),
+        SEQ_ZERO,
+    );
+    out
+}
+
 /// Cool neutral slate palette for folded group chrome (two trailing deck
 /// layers and an idle outline on bar-colored looks). Uses cool slate rather
 /// than a theme's purple-leaning edge or hover fill so idle folders read
@@ -657,6 +783,236 @@ impl TabLook {
             }
             _ => self.inset_corners(true, outer_height, inset),
         }
+    }
+
+    /// Corner radius or 45-degree chamfer run for a multi-row grid popup.
+    /// Caps `Pill` to a comfortable rounded corner instead of half the full
+    /// multi-row height, and uses a fixed 45-degree chamfer for `Slant`.
+    fn grid_corner_run(&self, cell_height: f32) -> f32 {
+        match self.style.tab_shape {
+            TabShape::Square => 0.,
+            TabShape::Rounded => self.corner_x.min(cell_height * 0.65).floor().max(2.),
+            TabShape::Pill => (self.height / 2.).min(cell_height * 0.65).floor().max(4.),
+            TabShape::Slant => self.corner_x.min(cell_height * 0.55).round().max(4.),
+        }
+    }
+
+    /// Outer corners for a multi-row grid popup container.
+    fn grid_popup_corners(&self, cell_height: f32) -> Option<Corners> {
+        let run = self.grid_corner_run(cell_height);
+        if run <= 0.5 {
+            return None;
+        }
+        let dim = Dimension::Pixels(run);
+        match self.style.tab_shape {
+            TabShape::Square => None,
+            TabShape::Rounded | TabShape::Pill => {
+                let round = |poly| SizedPoly {
+                    width: dim,
+                    height: dim,
+                    poly,
+                };
+                Some(Corners {
+                    top_left: round(TOP_LEFT_ROUNDED_CORNER),
+                    top_right: round(TOP_RIGHT_ROUNDED_CORNER),
+                    bottom_left: round(BOTTOM_LEFT_ROUNDED_CORNER),
+                    bottom_right: round(BOTTOM_RIGHT_ROUNDED_CORNER),
+                })
+            }
+            TabShape::Slant => {
+                let cut = |poly| SizedPoly {
+                    width: dim,
+                    height: dim,
+                    poly,
+                };
+                // Uncut corners must claim the same width so box_model's center
+                // rectangle stops short of the bottom-right chamfer.
+                let uncut = SizedPoly {
+                    width: dim,
+                    height: Dimension::Pixels(0.),
+                    poly: &[],
+                };
+                Some(Corners {
+                    top_left: cut(TOP_LEFT_SLANT_CORNER),
+                    top_right: uncut,
+                    bottom_left: uncut,
+                    bottom_right: cut(BOTTOM_RIGHT_SLANT_CORNER),
+                })
+            }
+        }
+    }
+
+    /// Inset corners for the inner fill of a multi-row grid popup, keeping
+    /// rounded arcs concentric and 45-degree chamfer outlines continuous.
+    fn grid_popup_corners_inset(&self, cell_height: f32, inset: f32) -> Option<Corners> {
+        let run = self.grid_corner_run(cell_height);
+        if run <= 0.5 {
+            return None;
+        }
+        match self.style.tab_shape {
+            TabShape::Square => None,
+            TabShape::Rounded | TabShape::Pill => {
+                let dim = Dimension::Pixels((run - inset).max(0.));
+                let round = |poly| SizedPoly {
+                    width: dim,
+                    height: dim,
+                    poly,
+                };
+                Some(Corners {
+                    top_left: round(TOP_LEFT_ROUNDED_CORNER),
+                    top_right: round(TOP_RIGHT_ROUNDED_CORNER),
+                    bottom_left: round(BOTTOM_LEFT_ROUNDED_CORNER),
+                    bottom_right: round(BOTTOM_RIGHT_ROUNDED_CORNER),
+                })
+            }
+            TabShape::Slant => {
+                // Parallel 45-degree line inset by `inset` perpendicular pixels
+                // has run `r - (2 - sqrt(2)) * inset`; ceiling avoids sub-pixel
+                // gaps on nearest-sampled 1px outlines.
+                let inner_run = (run - (2. - std::f32::consts::SQRT_2) * inset)
+                    .ceil()
+                    .max(0.);
+                let dim = Dimension::Pixels(inner_run);
+                let cut = |poly| SizedPoly {
+                    width: dim,
+                    height: dim,
+                    poly,
+                };
+                let uncut = SizedPoly {
+                    width: dim,
+                    height: Dimension::Pixels(0.),
+                    poly: &[],
+                };
+                Some(Corners {
+                    top_left: cut(TOP_LEFT_SLANT_CORNER),
+                    top_right: uncut,
+                    bottom_left: uncut,
+                    bottom_right: cut(BOTTOM_RIGHT_SLANT_CORNER),
+                })
+            }
+        }
+    }
+
+    /// Corners for an individual tile inside a multi-row grid popup.
+    fn grid_cell_corners(&self, cell_height: f32) -> Option<Corners> {
+        self.grid_cell_corners_inset(cell_height, 0.)
+    }
+
+    /// Concentric inset corners for a grid tile wrapped inside a ring or marker
+    /// shell of `inset` pixels.
+    fn grid_cell_corners_inset(&self, cell_height: f32, inset: f32) -> Option<Corners> {
+        let radius = match self.style.tab_shape {
+            TabShape::Pill => (cell_height * 0.3).floor().max(4.),
+            TabShape::Rounded => (cell_height * 0.2).floor().max(3.),
+            TabShape::Square | TabShape::Slant => return None,
+        };
+        let dim = Dimension::Pixels((radius - inset).max(0.));
+        let round = |poly| SizedPoly {
+            width: dim,
+            height: dim,
+            poly,
+        };
+        Some(Corners {
+            top_left: round(TOP_LEFT_ROUNDED_CORNER),
+            top_right: round(TOP_RIGHT_ROUNDED_CORNER),
+            bottom_left: round(BOTTOM_LEFT_ROUNDED_CORNER),
+            bottom_right: round(BOTTOM_RIGHT_ROUNDED_CORNER),
+        })
+    }
+
+    /// Wraps a grid tile in a marker or ring shell of `color` matching the
+    /// tile's shape while keeping its outer width (`cell_width`) and height
+    /// unchanged. Uses a nested shell rather than differing `colors.border` so
+    /// rounded corners never fill solid corner quads.
+    #[allow(clippy::too_many_arguments)]
+    fn surround_grid_cell(
+        &self,
+        mut cell: Element,
+        font: &Rc<LoadedFont>,
+        cell_height: f32,
+        color: LinearRgba,
+        outer: PixelDimension,
+        cell_pad_x: f32,
+        cell_pad_y: f32,
+        cell_width: f32,
+    ) -> Element {
+        let item_type = cell.item_type.take();
+        let margin = cell.margin;
+        let inner_pad = PixelDimension {
+            left: (cell_pad_x - outer.left).max(0.),
+            right: (cell_pad_x - outer.right).max(0.),
+            top: (cell_pad_y - outer.top).max(0.),
+            bottom: (cell_pad_y - outer.bottom).max(0.),
+        };
+        let inner_box_w = (cell_width - outer.left - outer.right).max(1.);
+        let inner_content_w = (inner_box_w - inner_pad.left - inner_pad.right).max(1.);
+        let inset = outer.left.max(outer.right).max(outer.top).max(outer.bottom);
+        let cell = cell
+            .margin(BoxDimension::new(Dimension::Pixels(0.)))
+            .border(BoxDimension::new(Dimension::Pixels(0.)))
+            .padding(pixel_box(inner_pad))
+            .min_width(Some(Dimension::Pixels(inner_content_w)))
+            .max_width(Some(Dimension::Pixels(inner_box_w)))
+            .border_corners(self.grid_cell_corners_inset(cell_height, inset))
+            .vertical_align(VerticalAlign::Top);
+        let mut shell = Element::new(font, ElementContent::Children(vec![cell]))
+            .vertical_align(VerticalAlign::Top)
+            .margin(margin)
+            .padding(pixel_box(outer))
+            .border(BoxDimension::new(Dimension::Pixels(0.)))
+            .min_width(Some(Dimension::Pixels(inner_box_w)))
+            .max_width(Some(Dimension::Pixels(cell_width)))
+            .border_corners(self.grid_cell_corners(cell_height))
+            .colors(ElementColors {
+                border: BorderColor::new(color),
+                bg: color.into(),
+                text: InheritableColor::Inherited,
+            });
+        shell.item_type = item_type;
+        shell
+    }
+
+    /// Applies the style's `active_tab_marker` to an active grid tile without
+    /// changing its outer size.
+    #[allow(clippy::too_many_arguments)]
+    fn mark_grid_cell(
+        &self,
+        cell: Element,
+        font: &Rc<LoadedFont>,
+        cell_height: f32,
+        color: LinearRgba,
+        cell_pad_x: f32,
+        cell_pad_y: f32,
+        cell_width: f32,
+    ) -> Element {
+        let w = self.marker_width.max(2.);
+        let outer = match self.style.active_tab_marker {
+            TabMarker::Fill => return cell,
+            TabMarker::TopLine => PixelDimension {
+                top: w,
+                ..Default::default()
+            },
+            TabMarker::BottomLine => PixelDimension {
+                bottom: w,
+                ..Default::default()
+            },
+            TabMarker::Ring => PixelDimension {
+                left: w,
+                right: w,
+                top: w,
+                bottom: w,
+            },
+        };
+        self.surround_grid_cell(
+            cell,
+            font,
+            cell_height,
+            color,
+            outer,
+            cell_pad_x,
+            cell_pad_y,
+            cell_width,
+        )
     }
 }
 
@@ -1128,6 +1484,21 @@ impl crate::TermWindow {
                             .unwrap_or_else(|| inactive_tab.bg_color.into())
                             .to_linear();
                         let edge = colors.inactive_tab_edge().to_linear();
+                        let text = match fg_color {
+                            Some(fg) => fg.to_linear(),
+                            None => {
+                                let base_fg = inactive_tab.fg_color.to_linear();
+                                if bg_color.is_some() {
+                                    tinted_inactive_fg(
+                                        bg,
+                                        base_fg,
+                                        colors.inactive_tab_hover().fg_color.to_linear(),
+                                    )
+                                } else {
+                                    base_fg
+                                }
+                            }
+                        };
                         ElementColors {
                             border: BorderColor {
                                 left: bg,
@@ -1136,28 +1507,29 @@ impl crate::TermWindow {
                                 bottom: bg,
                             },
                             bg: bg.into(),
-                            text: fg_color
-                                .unwrap_or_else(|| inactive_tab.fg_color.into())
-                                .to_linear()
-                                .into(),
+                            text: text.into(),
                         }
                     })
                     .hover_colors({
                         let inactive_tab_hover = colors.inactive_tab_hover();
+                        let hbg = bg_color
+                            .unwrap_or_else(|| inactive_tab_hover.bg_color.into())
+                            .to_linear();
+                        let hfg = match fg_color {
+                            Some(fg) => fg.to_linear(),
+                            None => {
+                                let base_hfg = inactive_tab_hover.fg_color.to_linear();
+                                if bg_color.is_some() {
+                                    lift_contrast(base_hfg, hbg, base_hfg, 7.0)
+                                } else {
+                                    base_hfg
+                                }
+                            }
+                        };
                         Some(ElementColors {
-                            border: BorderColor::new(
-                                bg_color
-                                    .unwrap_or_else(|| inactive_tab_hover.bg_color.into())
-                                    .to_linear(),
-                            ),
-                            bg: bg_color
-                                .unwrap_or_else(|| inactive_tab_hover.bg_color.into())
-                                .to_linear()
-                                .into(),
-                            text: fg_color
-                                .unwrap_or_else(|| inactive_tab_hover.fg_color.into())
-                                .to_linear()
-                                .into(),
+                            border: BorderColor::new(hbg),
+                            bg: hbg.into(),
+                            text: hfg.into(),
                         })
                     }),
                 TabBarItem::WindowButton(button) => window_button_element(
@@ -1738,45 +2110,125 @@ impl crate::TermWindow {
                         .downcast_ref::<tabgrouppopup::TabGroupPopup>()
                         .and_then(|popup| popup.marked)
                 });
-                let mut entries = vec![];
-                for (k, (tab_idx, active, entry)) in
-                    group.entries(active_tab).into_iter().enumerate()
-                {
-                    if let Some(hint) = hints.get(k) {
-                        entries.push(
-                            Element::new(&font, ElementContent::Text(hint.to_string()))
-                                .vertical_align(VerticalAlign::Middle)
-                                .margin(BoxDimension {
-                                    left: Dimension::Cells(0.3),
-                                    right: Dimension::Cells(0.15),
-                                    top: Dimension::Pixels(0.),
-                                    bottom: Dimension::Pixels(0.),
-                                })
-                                .padding(BoxDimension {
-                                    left: Dimension::Cells(0.25),
-                                    right: Dimension::Cells(0.25),
-                                    top: Dimension::Pixels(0.),
-                                    bottom: Dimension::Pixels(0.),
-                                })
-                                .colors(ElementColors {
-                                    border: BorderColor::new(hint_bg),
-                                    bg: hint_bg.into(),
-                                    text: hint_fg.into(),
-                                })
-                                .item_type(UIItemType::TabGroupPopup(Some(tab_idx))),
-                        );
+                let (popup_bg, popup_border, popup_cell_bg) = popup_chrome_colors(bar_bg, &colors);
+                let hover_fg = colors.inactive_tab_hover().fg_color.to_linear();
+                let cell_width = metrics.cell_size.width as f32;
+                let cell_height = metrics.cell_size.height as f32;
+                let window_width = self.dimensions.pixel_width as f32;
+                let window_height = self.dimensions.pixel_height as f32;
+                let popup_margin = (4. * width_context.dpi / 72.).round().max(4.);
+                let point_height = (cell_height * 0.5).round().max(4.);
+                let point_width = (point_height * 1.6).round();
+                let at_bottom = self.config.tab_bar_at_bottom;
+
+                let popup_context = LayoutContext {
+                    height: height_context,
+                    width: width_context,
+                    bounds: euclid::rect(
+                        0.,
+                        0.,
+                        (window_width - 2. * popup_margin).max(1.),
+                        window_height,
+                    ),
+                    metrics: &metrics,
+                    gl_state: self.render_state.as_ref().unwrap(),
+                    zindex: 100,
+                };
+
+                let make_hint_elem = |hint: char,
+                                      tab_idx: usize,
+                                      surface_bg: LinearRgba,
+                                      right_gap: Dimension| {
+                    let badge_border = if contrast_ratio(hint_bg, surface_bg) < 2.2 {
+                        hint_fg
+                    } else {
+                        hint_bg
+                    };
+                    Element::new(&font, ElementContent::Text(hint.to_string()))
+                        .vertical_align(VerticalAlign::Middle)
+                        .margin(BoxDimension {
+                            left: Dimension::Pixels(0.),
+                            right: right_gap,
+                            top: Dimension::Pixels(0.),
+                            bottom: Dimension::Pixels(0.),
+                        })
+                        .padding(BoxDimension {
+                            left: Dimension::Cells(0.25),
+                            right: Dimension::Cells(0.25),
+                            top: Dimension::Pixels(0.),
+                            bottom: Dimension::Pixels(0.),
+                        })
+                        .border(BoxDimension::new(Dimension::Pixels(TAB_BORDER)))
+                        .colors(ElementColors {
+                            border: BorderColor::new(badge_border),
+                            bg: hint_bg.into(),
+                            text: hint_fg.into(),
+                        })
+                        .item_type(UIItemType::TabGroupPopup(Some(tab_idx)))
+                };
+                let marked_ring_color = lift_contrast(hint_bg, popup_bg, hint_fg, 3.0);
+
+                let group_entries = group.entries(active_tab);
+                let safe_inline_gap = if look.tab_gap_px < 0. {
+                    Dimension::Pixels((cell_width * 0.45).round().max(6.))
+                } else {
+                    look.style.tab_gap
+                };
+                let mut inline_entries = Vec::with_capacity(group_entries.len() * 2);
+                let mut total_inline_width = 0.0f32;
+                let mut max_inline_item_width = 0.0f32;
+                let entry_count = group_entries.len();
+                for (k, (tab_idx, active, entry)) in group_entries.iter().enumerate() {
+                    let mut pair_width = 0.0f32;
+                    if let Some(&hint) = hints.get(k) {
+                        let hint_el =
+                            make_hint_elem(hint, *tab_idx, popup_bg, Dimension::Cells(0.2));
+                        let hint_w = self
+                            .compute_element(&popup_context, &hint_el)?
+                            .bounds
+                            .width();
+                        total_inline_width += hint_w;
+                        pair_width += hint_w;
+                        inline_entries.push(hint_el);
                     }
-                    let mut elem = item_to_elem(&entry);
-                    if active {
+                    let mut elem = item_to_elem(entry);
+                    if !*active {
+                        if let InheritableColor::Color(bg) = elem.colors.bg {
+                            let bg = if bg == bar_bg || bg == popup_bg {
+                                elem.colors.bg = popup_cell_bg.into();
+                                elem.colors.border = BorderColor::new(popup_cell_bg);
+                                popup_cell_bg
+                            } else {
+                                bg
+                            };
+                            elem.colors.text = popup_sibling_fg(bg, hover_fg).into();
+                            let hbg = lift_contrast(bg, bg, hover_fg, 1.15);
+                            let hfg = lift_contrast(hover_fg, hbg, hover_fg, 9.0);
+                            elem.hover_colors = Some(ElementColors {
+                                border: BorderColor::new(hbg),
+                                bg: hbg.into(),
+                                text: hfg.into(),
+                            });
+                        }
+                    }
+                    if *active {
                         elem = look.mark(elem, &font, marker_color);
                     } else if marked == group.ids.get(k).copied() {
-                        elem = look.ring(elem, &font, hint_bg);
+                        elem = look.ring(elem, &font, marked_ring_color);
                     }
-                    elem.item_type = Some(UIItemType::TabGroupPopup(Some(tab_idx)));
-                    entries.push(elem);
+                    elem.margin.right = if k + 1 < entry_count {
+                        safe_inline_gap
+                    } else {
+                        Dimension::Pixels(0.)
+                    };
+                    elem.item_type = Some(UIItemType::TabGroupPopup(Some(*tab_idx)));
+                    let measured_w = self.compute_element(&popup_context, &elem)?.bounds.width();
+                    total_inline_width += measured_w;
+                    pair_width += measured_w;
+                    max_inline_item_width = max_inline_item_width.max(pair_width);
+                    inline_entries.push(elem);
                 }
-                let edge = colors.inactive_tab_hover().bg_color.to_linear();
-                let cell_height = metrics.cell_size.height as f32;
+
                 let popup_pad_x = Dimension::Cells(0.4).evaluate_as_pixels(width_context);
                 let popup_pad_y = Dimension::Cells(0.2).evaluate_as_pixels(height_context);
                 let entry_margin_y = match look.style.tab_vertical_align {
@@ -1785,45 +2237,389 @@ impl crate::TermWindow {
                     }
                     TabVerticalAlign::Middle => 0.,
                 };
-                let popup_height =
+                let single_popup_height =
                     look.height + entry_margin_y + 2. * popup_pad_y + 2. * TAB_BORDER;
-                let (outer_pad, inner_pad) =
-                    look.outline_split(popup_height, popup_pad_x, popup_pad_y);
-                let inner_popup = Element::new(&font, ElementContent::Children(entries))
-                    .vertical_align(VerticalAlign::Top)
-                    .padding(pixel_box(inner_pad))
-                    .border(BoxDimension::new(Dimension::Pixels(0.)))
-                    .border_corners(look.popup_corners_inset(popup_height, TAB_BORDER))
-                    .colors(ElementColors {
-                        border: BorderColor::new(bar_bg),
-                        bg: bar_colors.bg.clone(),
-                        text: bar_colors.text.clone(),
-                    });
-                let popup_box = Element::new(&font, ElementContent::Children(vec![inner_popup]))
-                    .item_type(UIItemType::TabGroupPopup(None))
-                    .vertical_align(VerticalAlign::Middle)
-                    .padding(pixel_box(outer_pad))
-                    .border(BoxDimension::new(Dimension::Pixels(0.)))
-                    .border_corners(look.popup_corners(popup_height))
-                    .colors(ElementColors {
-                        border: BorderColor::new(edge),
-                        bg: edge.into(),
-                        text: bar_colors.text.clone(),
-                    });
-                let window_width = self.dimensions.pixel_width as f32;
-                let popup_context = LayoutContext {
-                    height: height_context,
-                    width: width_context,
-                    bounds: euclid::rect(
-                        0.,
-                        0.,
-                        (window_width - 8.).max(1.),
-                        self.dimensions.pixel_height as f32,
-                    ),
-                    metrics: &metrics,
-                    gl_state: self.render_state.as_ref().unwrap(),
-                    zindex: 100,
+                let (single_outer_pad, single_inner_pad) =
+                    look.outline_split(single_popup_height, popup_pad_x, popup_pad_y);
+                let max_inline_content_w = (window_width
+                    - 2. * popup_margin
+                    - single_outer_pad.left
+                    - single_outer_pad.right
+                    - single_inner_pad.left
+                    - single_inner_pad.right)
+                    .max(1.);
+
+                let (popup_box, pointer_inset) = if total_inline_width <= max_inline_content_w {
+                    if let Some(modal) = self.get_modal() {
+                        if let Some(popup) = modal.downcast_ref::<tabgrouppopup::TabGroupPopup>() {
+                            popup.set_scroll_bounds(0);
+                        }
+                    }
+                    let inner_popup = Element::new(&font, ElementContent::Children(inline_entries))
+                        .vertical_align(VerticalAlign::Top)
+                        .padding(pixel_box(single_inner_pad))
+                        .border(BoxDimension::new(Dimension::Pixels(0.)))
+                        .border_corners(look.popup_corners_inset(single_popup_height, TAB_BORDER))
+                        .colors(ElementColors {
+                            border: BorderColor::new(popup_bg),
+                            bg: popup_bg.into(),
+                            text: bar_colors.text.clone(),
+                        });
+                    let popup_box =
+                        Element::new(&font, ElementContent::Children(vec![inner_popup]))
+                            .item_type(UIItemType::TabGroupPopup(None))
+                            .vertical_align(VerticalAlign::Middle)
+                            .padding(pixel_box(single_outer_pad))
+                            .border(BoxDimension::new(Dimension::Pixels(0.)))
+                            .border_corners(look.popup_corners(single_popup_height))
+                            .colors(ElementColors {
+                                border: BorderColor::new(popup_border),
+                                bg: popup_border.into(),
+                                text: bar_colors.text.clone(),
+                            });
+                    (popup_box, look.corner_x.max(cell_height / 2.))
+                } else {
+                    // Too many tabs for one horizontal row: lay out an aligned
+                    // multi-column grid anchored to the folder, scrolling cleanly
+                    // if the rows exceed available vertical room.
+                    let ring_w = look.marker_width.max(2.);
+                    let corner_run = look.grid_corner_run(cell_height);
+                    let grid_pad_x = (cell_width * 0.5).round().max(corner_run * 0.85).max(8.);
+                    let grid_pad_y = (cell_height * 0.35).round().max(6.);
+                    let col_gap = (cell_width * 0.5).round().max(6.);
+                    let row_gap = (cell_height * 0.18).round().max(4.);
+                    let cell_pad_x = (cell_width * 0.45).round().max(ring_w + 3.).max(6.);
+                    let cell_pad_y = (cell_height * 0.18).round().max(ring_w + 1.).max(3.);
+                    let cell_content_h =
+                        cell_height + if hints.is_empty() { 0. } else { 2. * TAB_BORDER };
+                    let grid_row_h = cell_content_h + 2. * cell_pad_y;
+                    let footer_h = cell_height + 2. * cell_pad_y;
+
+                    let chrome_x = 2. * (TAB_BORDER + grid_pad_x);
+                    let chrome_y = 2. * (TAB_BORDER + grid_pad_y);
+                    let max_grid_w = (window_width - 2. * popup_margin - chrome_x).max(1.);
+                    let avail_side_h = if at_bottom {
+                        anchor.y as f32 - point_height - popup_margin - chrome_y
+                    } else {
+                        window_height
+                            - (anchor.y + anchor.height) as f32
+                            - point_height
+                            - popup_margin
+                            - chrome_y
+                    };
+                    let max_grid_h = avail_side_h
+                        .min(window_height * 0.72 - chrome_y)
+                        .max(grid_row_h);
+
+                    let min_col_w = (cell_width * 14.).round();
+                    let max_col_w = (cell_width * 26.).round();
+                    let preferred_col_w = max_inline_item_width.clamp(min_col_w, max_col_w);
+
+                    let plan = tabgrouppopup::plan_popup_grid(
+                        group_entries.len(),
+                        max_grid_w,
+                        max_grid_h,
+                        grid_row_h,
+                        col_gap,
+                        row_gap,
+                        footer_h,
+                        min_col_w,
+                        preferred_col_w,
+                    );
+                    let scroll_row = if let Some(modal) = self.get_modal() {
+                        if let Some(popup) = modal.downcast_ref::<tabgrouppopup::TabGroupPopup>() {
+                            popup.set_scroll_bounds(plan.max_scroll_row);
+                            popup.scroll_row()
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+
+                    let cell_corners = look.grid_cell_corners(cell_height);
+                    let cell_content_w = (plan.cell_width - 2. * cell_pad_x).max(1.);
+                    let grid_hint_gap = Dimension::Pixels((cell_width * 0.35).round().max(4.));
+                    let grid_inner_w =
+                        plan.cols as f32 * plan.cell_width + (plan.cols - 1) as f32 * col_gap;
+                    let active_tab_colors = colors.active_tab();
+                    let hover_bg_lift =
+                        |base: LinearRgba| lift_contrast(base, base, hover_fg, 1.15);
+
+                    let mut row_elements = Vec::with_capacity(plan.visible_rows + 1);
+                    let first_row = scroll_row;
+                    let last_row = (scroll_row + plan.visible_rows).min(plan.total_rows);
+                    for row_idx in first_row..last_row {
+                        let mut cells = Vec::with_capacity(plan.cols);
+                        for col_idx in 0..plan.cols {
+                            let item_idx = row_idx * plan.cols + col_idx;
+                            let right_gap = if col_idx + 1 < plan.cols {
+                                Dimension::Pixels(col_gap)
+                            } else {
+                                Dimension::Pixels(0.)
+                            };
+                            let Some((tab_idx, active, entry)) = group_entries.get(item_idx) else {
+                                continue;
+                            };
+                            let painted = paint_title(
+                                &entry.title,
+                                style.title_background_paints,
+                                !*active || style.active_tab_title_background,
+                            );
+                            let raw_bg_attr = painted
+                                .get_cell(0)
+                                .map(|c| c.attrs().background())
+                                .filter(|col| *col != ColorAttribute::Default);
+                            let bg_color =
+                                raw_bg_attr.map(|col| palette.resolve_bg(col).to_linear());
+                            let fg_color =
+                                painted
+                                    .get_cell(0)
+                                    .and_then(|c| match c.attrs().foreground() {
+                                        ColorAttribute::Default => None,
+                                        col => Some(palette.resolve_fg(col).to_linear()),
+                                    });
+
+                            let (cell_bg, cell_fg, cell_hover) = if *active {
+                                let bg = bg_color
+                                    .unwrap_or_else(|| active_tab_colors.bg_color.to_linear());
+                                let fg = fg_color.unwrap_or_else(|| {
+                                    let base = active_tab_colors.fg_color.to_linear();
+                                    if bg_color.is_some() {
+                                        lift_contrast(base, bg, base, 7.0)
+                                    } else {
+                                        base
+                                    }
+                                });
+                                (bg, fg, None)
+                            } else {
+                                let bg = bg_color.unwrap_or(popup_cell_bg);
+                                let fg = fg_color.unwrap_or_else(|| popup_sibling_fg(bg, hover_fg));
+                                let hbg = hover_bg_lift(bg);
+                                let hfg = lift_contrast(hover_fg, hbg, hover_fg, 9.0);
+                                (
+                                    bg,
+                                    fg,
+                                    Some(ElementColors {
+                                        border: BorderColor::new(hbg),
+                                        bg: hbg.into(),
+                                        text: hfg.into(),
+                                    }),
+                                )
+                            };
+
+                            let (hint_elem, hint_w) = match hints.get(item_idx) {
+                                Some(&hint) => {
+                                    let el =
+                                        make_hint_elem(hint, *tab_idx, cell_bg, grid_hint_gap);
+                                    let w = self
+                                        .compute_element(&popup_context, &el)?
+                                        .bounds
+                                        .width();
+                                    (Some(el), w)
+                                }
+                                None => (None, 0.),
+                            };
+                            let title_budget = (cell_content_w - hint_w - 2.).max(1.);
+
+                            // Fit title cleanly with an ellipsis inside the cell budget.
+                            let mut fitted_line = {
+                                let full_el = Element::with_line(&font, &painted, palette);
+                                let full_w = self
+                                    .compute_element(&popup_context, &full_el)?
+                                    .bounds
+                                    .width();
+                                if full_w <= title_budget || painted.len() <= 2 {
+                                    painted.into_owned()
+                                } else {
+                                    let (mut lo, mut hi) = (2usize, painted.len());
+                                    while hi - lo > 1 {
+                                        let mid = (lo + hi) / 2;
+                                        let cand = truncate_line_to_cells(&painted, mid);
+                                        let cand_w = self
+                                            .compute_element(
+                                                &popup_context,
+                                                &Element::with_line(&font, &cand, palette),
+                                            )?
+                                            .bounds
+                                            .width();
+                                        if cand_w <= title_budget {
+                                            lo = mid;
+                                        } else {
+                                            hi = mid;
+                                        }
+                                    }
+                                    truncate_line_to_cells(&painted, lo)
+                                }
+                            };
+                            // Clear cell-uniform background from title runs so the
+                            // tile's own fill and hover fill paint edge to edge.
+                            if let Some(bg_attr) = raw_bg_attr {
+                                for cell in fitted_line.cells_mut_for_attr_changes_only() {
+                                    if cell.attrs().background() == bg_attr {
+                                        cell.attrs_mut().set_background(ColorAttribute::Default);
+                                    }
+                                }
+                            }
+
+                            // Flatten Element::with_line's text runs directly into
+                            // the cell so each run inherits cell_elem's text and
+                            // hover_colors (box_model inherits only one level).
+                            let mut cell_children = Vec::with_capacity(4);
+                            if let Some(hint_el) = hint_elem {
+                                cell_children.push(hint_el);
+                            }
+                            if let ElementContent::Children(runs) =
+                                Element::with_line(&font, &fitted_line, palette).content
+                            {
+                                for run in runs {
+                                    cell_children.push(run.vertical_align(VerticalAlign::Middle));
+                                }
+                            }
+                            if cell_children.is_empty() {
+                                cell_children.push(
+                                    Element::new(&font, ElementContent::Text(String::new()))
+                                        .vertical_align(VerticalAlign::Middle),
+                                );
+                            }
+                            let mut cell_elem =
+                                Element::new(&font, ElementContent::Children(cell_children))
+                                    .item_type(UIItemType::TabGroupPopup(Some(*tab_idx)))
+                                    .min_width(Some(Dimension::Pixels(cell_content_w)))
+                                    .max_width(Some(Dimension::Pixels(plan.cell_width)))
+                                    .min_height(Some(Dimension::Pixels(cell_content_h)))
+                                    .margin(BoxDimension {
+                                        left: Dimension::Pixels(0.),
+                                        right: right_gap,
+                                        top: Dimension::Pixels(0.),
+                                        bottom: Dimension::Pixels(0.),
+                                    })
+                                    .padding(BoxDimension {
+                                        left: Dimension::Pixels(cell_pad_x),
+                                        right: Dimension::Pixels(cell_pad_x),
+                                        top: Dimension::Pixels(cell_pad_y),
+                                        bottom: Dimension::Pixels(cell_pad_y),
+                                    })
+                                    .border(BoxDimension::new(Dimension::Pixels(0.)))
+                                    .border_corners(cell_corners.clone())
+                                    .colors(ElementColors {
+                                        border: BorderColor::new(cell_bg),
+                                        bg: cell_bg.into(),
+                                        text: cell_fg.into(),
+                                    })
+                                    .hover_colors(cell_hover);
+                            if *active {
+                                cell_elem = look.mark_grid_cell(
+                                    cell_elem,
+                                    &font,
+                                    cell_height,
+                                    marker_color,
+                                    cell_pad_x,
+                                    cell_pad_y,
+                                    plan.cell_width,
+                                );
+                            } else if marked == group.ids.get(item_idx).copied() {
+                                cell_elem = look.surround_grid_cell(
+                                    cell_elem,
+                                    &font,
+                                    cell_height,
+                                    marked_ring_color,
+                                    PixelDimension {
+                                        left: ring_w,
+                                        right: ring_w,
+                                        top: ring_w,
+                                        bottom: ring_w,
+                                    },
+                                    cell_pad_x,
+                                    cell_pad_y,
+                                    plan.cell_width,
+                                );
+                            }
+                            cells.push(cell_elem);
+                        }
+                        let bottom_gap = if row_idx + 1 < last_row || plan.max_scroll_row > 0 {
+                            Dimension::Pixels(row_gap)
+                        } else {
+                            Dimension::Pixels(0.)
+                        };
+                        row_elements.push(
+                            Element::new(&font, ElementContent::Children(cells))
+                                .display(DisplayType::Block)
+                                .margin(BoxDimension {
+                                    left: Dimension::Pixels(0.),
+                                    right: Dimension::Pixels(0.),
+                                    top: Dimension::Pixels(0.),
+                                    bottom: bottom_gap,
+                                }),
+                        );
+                    }
+
+                    if plan.max_scroll_row > 0 {
+                        let above_n = first_row * plan.cols;
+                        let below_n = group_entries.len().saturating_sub(last_row * plan.cols);
+                        let mut parts = vec![];
+                        if above_n > 0 {
+                            parts.push(format!("\u{2191} {above_n} above"));
+                        }
+                        if below_n > 0 {
+                            parts.push(format!("\u{2193} {below_n} more"));
+                        }
+                        parts.push("scroll / \u{2191}\u{2193}".to_string());
+                        let footer_fg = lift_contrast(
+                            colors.inactive_tab().fg_color.to_linear(),
+                            popup_bg,
+                            hover_fg,
+                            5.5,
+                        );
+                        row_elements.push(
+                            Element::new(&font, ElementContent::Text(parts.join("  \u{00b7}  ")))
+                                .display(DisplayType::Block)
+                                .item_type(UIItemType::TabGroupPopup(None))
+                                .max_width(Some(Dimension::Pixels(grid_inner_w)))
+                                .padding(BoxDimension {
+                                    left: Dimension::Pixels(cell_pad_x),
+                                    right: Dimension::Pixels(cell_pad_x),
+                                    top: Dimension::Pixels(cell_pad_y),
+                                    bottom: Dimension::Pixels(0.),
+                                })
+                                .colors(ElementColors {
+                                    border: BorderColor::default(),
+                                    bg: popup_bg.into(),
+                                    text: footer_fg.into(),
+                                }),
+                        );
+                    }
+
+                    let inner_popup = Element::new(&font, ElementContent::Children(row_elements))
+                        .vertical_align(VerticalAlign::Top)
+                        .padding(BoxDimension {
+                            left: Dimension::Pixels(grid_pad_x),
+                            right: Dimension::Pixels(grid_pad_x),
+                            top: Dimension::Pixels(grid_pad_y),
+                            bottom: Dimension::Pixels(grid_pad_y),
+                        })
+                        .border(BoxDimension::new(Dimension::Pixels(0.)))
+                        .border_corners(look.grid_popup_corners_inset(cell_height, TAB_BORDER))
+                        .colors(ElementColors {
+                            border: BorderColor::new(popup_bg),
+                            bg: popup_bg.into(),
+                            text: bar_colors.text.clone(),
+                        });
+                    let popup_box =
+                        Element::new(&font, ElementContent::Children(vec![inner_popup]))
+                            .item_type(UIItemType::TabGroupPopup(None))
+                            .vertical_align(VerticalAlign::Middle)
+                            .padding(BoxDimension::new(Dimension::Pixels(TAB_BORDER)))
+                            .border(BoxDimension::new(Dimension::Pixels(0.)))
+                            .border_corners(look.grid_popup_corners(cell_height))
+                            .colors(ElementColors {
+                                border: BorderColor::new(popup_border),
+                                bg: popup_border.into(),
+                                text: bar_colors.text.clone(),
+                            });
+                    (popup_box, corner_run.max(cell_height / 2.))
                 };
+
                 let mut boxed = self.compute_element(&popup_context, &popup_box)?;
                 let item = euclid::rect(
                     anchor.x as f32,
@@ -1831,8 +2627,6 @@ impl crate::TermWindow {
                     anchor.width as f32,
                     anchor.height as f32,
                 );
-                let point_height = (cell_height * 0.5).round().max(4.);
-                let point_width = (point_height * 1.6).round();
                 let (origin, above) = tabgrouppopup::popup_origin(
                     item,
                     boxed.bounds.size.to_untyped(),
@@ -1840,7 +2634,7 @@ impl crate::TermWindow {
                     computed.bounds.to_untyped(),
                     self.config.tab_bar_at_bottom,
                     point_height,
-                    4.,
+                    popup_margin,
                 );
                 boxed.translate(euclid::vec2(origin.x, origin.y));
                 let point = Element::new(
@@ -1861,7 +2655,7 @@ impl crate::TermWindow {
                 .colors(ElementColors {
                     border: BorderColor::default(),
                     bg: LinearRgba::TRANSPARENT.into(),
-                    text: edge.into(),
+                    text: popup_border.into(),
                 });
                 let mut point = self.compute_element(&popup_context, &point)?;
                 let point_x = tabgrouppopup::point_x(
@@ -1869,7 +2663,7 @@ impl crate::TermWindow {
                     origin.x,
                     boxed.bounds.width(),
                     point_width,
-                    look.corner_x.max(cell_height / 2.),
+                    pointer_inset,
                 );
                 let point_y = if above {
                     origin.y + boxed.bounds.height() - 1.
@@ -2611,5 +3405,143 @@ mod test {
             Some(&base),
             Some(&items_changed)
         ));
+    }
+
+    #[test]
+    fn popup_chrome_and_tinted_text_meet_contrast_on_dark_and_light_bars() {
+        let mut colors = TabBarColors::default();
+        colors.inactive_tab = Some(config::TabBarColor {
+            bg_color: config::RgbaColor::from((0x0E, 0x0B, 0x15)),
+            fg_color: config::RgbaColor::from((0x8E, 0x86, 0xA6)),
+            ..Default::default()
+        });
+        colors.inactive_tab_hover = Some(config::TabBarColor {
+            bg_color: config::RgbaColor::from((0x16, 0x10, 0x1F)),
+            fg_color: config::RgbaColor::from((0xDC, 0xD4, 0xF9)),
+            ..Default::default()
+        });
+        colors.active_tab = Some(config::TabBarColor {
+            bg_color: config::RgbaColor::from((0x9B, 0x1C, 0x54)),
+            fg_color: config::RgbaColor::from((0xFF, 0xF8, 0xFF)),
+            ..Default::default()
+        });
+
+        // Dark bar: previously border (#16101F vs #080710) was ~1.08:1.
+        let dark_bar = config::RgbaColor::from((0x08, 0x07, 0x10)).to_linear();
+        let (pop_bg, pop_border, pop_cell) = popup_chrome_colors(dark_bar, &colors);
+        assert!(contrast_ratio(pop_bg, dark_bar) >= 1.08);
+        assert!(contrast_ratio(pop_cell, pop_bg) >= 1.06);
+        assert!(contrast_ratio(pop_border, dark_bar) >= 2.75);
+        assert!(contrast_ratio(pop_border, pop_bg) >= 2.45);
+
+        // Tinted inactive text lifts low-contrast fills (#0d3242 was 3.94:1) to >= 7.0:1.
+        let quiet_tint = config::RgbaColor::from((0x0D, 0x32, 0x42)).to_linear();
+        let stop_tint = config::RgbaColor::from((0x15, 0x30, 0x1F)).to_linear();
+        let inact_fg = colors.inactive_tab().fg_color.to_linear();
+        let hover_fg = colors.inactive_tab_hover().fg_color.to_linear();
+        assert!(contrast_ratio(inact_fg, quiet_tint) < 4.5);
+        assert!(
+            contrast_ratio(
+                tinted_inactive_fg(quiet_tint, inact_fg, hover_fg),
+                quiet_tint
+            ) >= 6.95
+        );
+        assert!(
+            contrast_ratio(tinted_inactive_fg(stop_tint, inact_fg, hover_fg), stop_tint) >= 6.95
+        );
+        assert!(contrast_ratio(popup_sibling_fg(quiet_tint, hover_fg), quiet_tint) >= 6.95);
+
+        // Light bar: adapts cleanly in the opposite luminance direction.
+        let mut light_colors = TabBarColors::default();
+        light_colors.inactive_tab = Some(config::TabBarColor {
+            bg_color: config::RgbaColor::from((0xF2, 0xF2, 0xF5)),
+            fg_color: config::RgbaColor::from((0x30, 0x30, 0x40)),
+            ..Default::default()
+        });
+        light_colors.inactive_tab_hover = Some(config::TabBarColor {
+            bg_color: config::RgbaColor::from((0xEB, 0xEB, 0xF0)),
+            fg_color: config::RgbaColor::from((0x18, 0x18, 0x24)),
+            ..Default::default()
+        });
+        let light_bar = config::RgbaColor::from((0xF2, 0xF2, 0xF5)).to_linear();
+        let (l_bg, l_border, _) = popup_chrome_colors(light_bar, &light_colors);
+        assert!(relative_luminance(l_bg) < relative_luminance(light_bar));
+        assert!(contrast_ratio(l_border, light_bar) >= 2.75);
+    }
+
+    #[test]
+    fn grid_popup_corners_cap_pill_radius_and_use_45_degree_slant_chamfers() {
+        let pill = look(
+            FancyTabBarStyle {
+                tab_shape: TabShape::Pill,
+                ..Default::default()
+            },
+            true,
+        );
+        let pc = pill.grid_popup_corners(27.).unwrap();
+        let pr = pc.top_left.width.evaluate_as_pixels(WIDTH);
+        assert!(pr <= 27. * 0.65 && pr >= 4., "pill grid radius={}", pr);
+        let pci = pill.grid_popup_corners_inset(27., TAB_BORDER).unwrap();
+        assert_eq!(
+            pci.top_left.width.evaluate_as_pixels(WIDTH),
+            pr - TAB_BORDER
+        );
+
+        let slant = look(
+            FancyTabBarStyle {
+                tab_shape: TabShape::Slant,
+                tab_corner_size: Dimension::Cells(0.6),
+                ..Default::default()
+            },
+            true,
+        );
+        let sc = slant.grid_popup_corners(27.).unwrap();
+        assert_eq!(sc.top_left.width, sc.top_left.height);
+        assert_eq!(sc.top_right.width, sc.top_left.width);
+        assert_eq!(sc.top_right.height, Dimension::Pixels(0.));
+        assert_eq!(sc.bottom_left.width, sc.top_left.width);
+        assert_eq!(sc.bottom_left.height, Dimension::Pixels(0.));
+        assert_eq!(sc.bottom_right.width, sc.bottom_right.height);
+        let sci = slant.grid_popup_corners_inset(27., TAB_BORDER).unwrap();
+        assert_eq!(sci.top_left.width, sci.top_left.height);
+        assert_eq!(sci.top_right.width, sci.top_left.width);
+        assert_eq!(sci.bottom_left.width, sci.top_left.width);
+        assert!(
+            sci.top_left.width.evaluate_as_pixels(WIDTH)
+                <= sc.top_left.width.evaluate_as_pixels(WIDTH)
+        );
+
+        // Pill grid tiles shrink their corner radius concentrically when ringed.
+        let tile = pill.grid_cell_corners(27.).unwrap();
+        let tile_r = tile.top_left.width.evaluate_as_pixels(WIDTH);
+        let tile_in = pill.grid_cell_corners_inset(27., 2.).unwrap();
+        assert_eq!(
+            tile_in.top_left.width.evaluate_as_pixels(WIDTH),
+            tile_r - 2.
+        );
+        assert_eq!(slant.grid_cell_corners(27.), None);
+    }
+
+    #[test]
+    fn truncate_line_to_cells_appends_ellipsis_without_splitting_wide_glyphs() {
+        let attrs = CellAttributes::default();
+        let ascii = Line::from_text("12: long-tab-title", &attrs, SEQ_ZERO, None);
+        let cut = truncate_line_to_cells(&ascii, 8);
+        assert_eq!(cut.as_str(), "12: lon\u{2026}");
+        assert!(cut.len() <= 8);
+
+        // Wide CJK glyphs (2 cells each): cutting at 4 cells keeps 1 wide glyph (2) + ellipsis (1) = 3 <= 4.
+        let cjk = Line::from_text(
+            "\u{6d4b}\u{8bd5}\u{6807}\u{9898}\u{5f88}\u{957f}",
+            &attrs,
+            SEQ_ZERO,
+            None,
+        );
+        let cut_cjk = truncate_line_to_cells(&cjk, 4);
+        assert_eq!(cut_cjk.as_str(), "\u{6d4b}\u{2026}");
+        assert!(cut_cjk.len() <= 4);
+
+        // Unchanged when already within budget.
+        assert_eq!(truncate_line_to_cells(&ascii, 20).as_str(), ascii.as_str());
     }
 }

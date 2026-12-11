@@ -459,9 +459,23 @@ impl super::TermWindow {
                 self.mouse_event_close_tab(idx, event, context);
             }
             UIItemType::TabGroupPopup(entry) => {
-                if let (Some(tab_idx), WMEK::Press(MousePress::Left)) = (entry, &event.kind) {
-                    self.activate_tab(tab_idx as isize).ok();
-                    self.close_tab_group_popup();
+                match event.kind {
+                    WMEK::Press(MousePress::Left) => {
+                        if let Some(tab_idx) = entry {
+                            self.activate_tab(tab_idx as isize).ok();
+                            self.close_tab_group_popup();
+                        }
+                    }
+                    WMEK::VertWheel(n) if n != 0 => {
+                        if let Some(modal) = self.get_modal() {
+                            if let Some(popup) =
+                                modal.downcast_ref::<super::tabgrouppopup::TabGroupPopup>()
+                            {
+                                popup.scroll_by(if n < 0 { 1 } else { -1 }, self);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 context.set_cursor(Some(CursorIcon::Default));
             }
