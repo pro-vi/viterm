@@ -47,6 +47,8 @@ window title still names the active tab, and the `panes` that
 `format-window-title` and `format-tab-title` receive are the active tab's.
 [window:is_command_overlay_shown()](../window/is_command_overlay_shown.md)
 tells whether it is shown.
+[command_overlay_tab](../config/command_overlay_tab.md) adds an item to the tab
+bar that shows and hides it with a click.
 
 ```lua
 config.keys = {

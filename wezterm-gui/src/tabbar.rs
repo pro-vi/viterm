@@ -29,7 +29,15 @@ pub enum TabBarItem {
     None,
     LeftStatus,
     RightStatus,
-    Tab { tab_idx: usize, active: bool },
+    Tab {
+        tab_idx: usize,
+        active: bool,
+    },
+    /// The item `command_overlay_tab` asks for; `active` while the window
+    /// shows its command overlay.
+    CommandOverlay {
+        active: bool,
+    },
     NewTabButton,
     WindowButton(IntegratedTitleButton),
 }
@@ -429,6 +437,7 @@ impl TabBarState {
         config: &ConfigHandle,
         left_status: &str,
         right_status: &str,
+        command_overlay_shown: bool,
     ) -> Self {
         let colors = colors.cloned().unwrap_or_else(TabBarColors::default);
 
@@ -492,8 +501,25 @@ impl TabBarState {
         let titles_len: usize = tab_titles.iter().map(|s| s.len).sum();
         let number_of_tabs = tab_titles.len();
 
-        let available_cells =
-            title_width.saturating_sub(number_of_tabs.saturating_sub(1) + new_tab.len());
+        // The command_overlay_tab item: titled as the command palette titles
+        // its command.
+        let overlay_text = config.command_overlay_tab.as_ref().map(|overlay| {
+            let label = overlay
+                .label_for_palette()
+                .unwrap_or_else(|| "Command overlay".to_string());
+            if config.use_fancy_tab_bar {
+                label
+            } else {
+                format!(" {label} ")
+            }
+        });
+        let overlay_width = overlay_text
+            .as_ref()
+            .map(|text| parse_status_text(text, CellAttributes::default()).len())
+            .unwrap_or(0);
+
+        let available_cells = title_width
+            .saturating_sub(number_of_tabs.saturating_sub(1) + new_tab.len() + overlay_width);
         let tab_width_max = if config.use_fancy_tab_bar || available_cells >= titles_len {
             // We can render each title with its full width
             usize::max_value()
@@ -543,6 +569,36 @@ impl TabBarState {
             });
             x += left_status_line.len();
             line.append_line(left_status_line, SEQ_ZERO);
+        }
+
+        if let Some(text) = &overlay_text {
+            let width = overlay_width;
+            let hover = !command_overlay_shown && is_tab_hover(mouse_x, x, width);
+            let cell_attrs = if command_overlay_shown {
+                &active_cell_attrs
+            } else if hover {
+                &inactive_hover_attrs
+            } else {
+                &inactive_cell_attrs
+            };
+            let title = parse_status_text(
+                text,
+                if config.use_fancy_tab_bar {
+                    CellAttributes::default()
+                } else {
+                    cell_attrs.clone()
+                },
+            );
+            items.push(TabEntry {
+                item: TabBarItem::CommandOverlay {
+                    active: command_overlay_shown,
+                },
+                title: title.clone(),
+                x,
+                width,
+            });
+            line.append_line(title, SEQ_ZERO);
+            x += width;
         }
 
         for (tab_idx, tab_title) in tab_titles.iter().enumerate() {
@@ -830,6 +886,8 @@ pub fn parse_status_text(text: &str, default_cell: CellAttributes) -> Line {
 #[cfg(test)]
 mod command_overlay_test {
     use super::*;
+    use config::keyassignment::SpawnCommand;
+    use config::Config;
 
     fn tabs(active: Option<usize>) -> Vec<TabInformation> {
         (0..3)
@@ -847,7 +905,7 @@ mod command_overlay_test {
 
     fn active_tabs(tabs: &[TabInformation]) -> Vec<usize> {
         let config = ConfigHandle::default_config();
-        TabBarState::new(200, None, tabs, &[], None, &config, "", "")
+        TabBarState::new(200, None, tabs, &[], None, &config, "", "", false)
             .items()
             .iter()
             .filter_map(|entry| match entry.item {
@@ -865,5 +923,96 @@ mod command_overlay_test {
         config::designate_this_as_the_main_thread();
         assert_eq!(active_tabs(&tabs(Some(1))), vec![1]);
         assert_eq!(active_tabs(&tabs(None)), Vec::<usize>::new());
+    }
+
+    fn bar(config: &ConfigHandle, shown: bool) -> TabBarState {
+        TabBarState::new(200, None, &tabs(Some(1)), &[], None, config, "", "", shown)
+    }
+
+    fn overlay_items(bar: &TabBarState) -> Vec<(usize, bool, String)> {
+        bar.items()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| match entry.item {
+                TabBarItem::CommandOverlay { active } => {
+                    Some((i, active, entry.title.as_str().trim().to_string()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn command_overlay_tab_is_one_item_before_the_tabs_and_lit_while_shown() {
+        config::designate_this_as_the_main_thread();
+        let mut with_tab = Config::default_config();
+        with_tab.command_overlay_tab = Some(SpawnCommand {
+            label: Some("\u{d8}".to_string()),
+            args: Some(vec!["top".to_string()]),
+            ..Default::default()
+        });
+        let config = ConfigHandle::from_config(with_tab);
+
+        let hidden = bar(&config, false);
+        let first_tab = hidden
+            .items()
+            .iter()
+            .position(|entry| matches!(entry.item, TabBarItem::Tab { .. }))
+            .unwrap();
+        assert_eq!(
+            overlay_items(&hidden),
+            vec![(first_tab - 1, false, "\u{d8}".to_string())]
+        );
+
+        let shown = bar(&config, true);
+        assert_eq!(overlay_items(&shown).len(), 1);
+        assert!(overlay_items(&shown)[0].1);
+
+        let without = bar(&ConfigHandle::default_config(), false);
+        assert!(overlay_items(&without).is_empty());
+    }
+    #[test]
+    fn command_overlay_tab_without_a_label_is_titled_by_its_args() {
+        config::designate_this_as_the_main_thread();
+        let mut with_tab = Config::default_config();
+        with_tab.command_overlay_tab = Some(SpawnCommand {
+            args: Some(vec!["htop".to_string(), "-d".to_string(), "5".to_string()]),
+            ..Default::default()
+        });
+        let bar = bar(&ConfigHandle::from_config(with_tab), false);
+        assert_eq!(overlay_items(&bar)[0].2, "htop -d 5");
+    }
+
+    #[test]
+    fn the_retro_bar_leaves_room_for_command_overlay_tab() {
+        config::designate_this_as_the_main_thread();
+        let mut with_tab = Config::default_config();
+        with_tab.use_fancy_tab_bar = false;
+        with_tab.command_overlay_tab = Some(SpawnCommand {
+            // Longer than the slack the bar keeps for tab separators.
+            label: Some("a-long-command-overlay-label".to_string()),
+            ..Default::default()
+        });
+        let config = ConfigHandle::from_config(with_tab);
+        let many: Vec<TabInformation> = (0..8)
+            .map(|idx| TabInformation {
+                tab_id: idx,
+                tab_index: idx,
+                is_active: idx == 0,
+                is_last_active: false,
+                active_pane: None,
+                window_id: 0,
+                tab_title: format!("a-long-tab-title-{idx}"),
+            })
+            .collect();
+        let width = 60;
+        let bar = TabBarState::new(width, None, &many, &[], None, &config, "", "", false);
+        let end = bar
+            .items()
+            .iter()
+            .map(|entry| entry.x + entry.width)
+            .max()
+            .unwrap();
+        assert!(end <= width, "items end at {}, past {}", end, width);
     }
 }

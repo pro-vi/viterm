@@ -2033,6 +2033,7 @@ impl TermWindow {
             &self.config,
             &self.left_status,
             &self.right_status,
+            self.is_command_overlay_shown(),
         );
         if new_tab_bar != self.tab_bar {
             self.tab_bar = new_tab_bar;

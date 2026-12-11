@@ -501,6 +501,12 @@ pub struct Config {
     #[dynamic(default = "default_true")]
     pub show_new_tab_button_in_tab_bar: bool,
 
+    /// When set, the tab bar shows an item before the tabs that shows and
+    /// hides this command over the window's tabs, as ToggleCommandOverlay
+    /// does. The item is titled by the command's `label`, or its `args`.
+    #[dynamic(default)]
+    pub command_overlay_tab: Option<SpawnCommand>,
+
     #[dynamic(default = "default_true")]
     pub show_close_tab_button_in_tabs: bool,
 
