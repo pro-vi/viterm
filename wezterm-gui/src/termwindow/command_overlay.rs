@@ -4,8 +4,8 @@
 //! The pane belongs to no tab. While it is shown, the window renders it, and
 //! sends input to it, in place of the active tab's panes, so the panes of
 //! every tab keep their size. Hiding it leaves its command running. It is
-//! shown over the tab that was active when it was shown, and activating
-//! another tab hides it.
+//! shown over the tab that was active when it was shown, and activating any
+//! tab hides it.
 
 use super::{TermWindow, TermWindowNotif};
 use ::window::WindowOps;
@@ -40,9 +40,27 @@ impl CommandOverlayState {
     }
 }
 
+/// A started pane on its way to the window. If the window is gone before it
+/// arrives, dropping this removes the pane from the mux, which ends its
+/// command; otherwise nothing would.
+struct StartedPane(Option<Arc<dyn Pane>>);
+
+impl StartedPane {
+    fn take(mut self) -> Arc<dyn Pane> {
+        self.0.take().expect("taken once")
+    }
+}
+
+impl Drop for StartedPane {
+    fn drop(&mut self) {
+        if let Some(pane) = self.0.take() {
+            Mux::get().remove_pane(pane.pane_id());
+        }
+    }
+}
+
 impl TermWindow {
-    /// The tab the overlay is shown over: the window's active tab.
-    fn command_overlay_tab(&self) -> Option<TabId> {
+    fn current_tab_id(&self) -> Option<TabId> {
         Mux::get()
             .get_active_tab_for_window(self.mux_window_id)
             .map(|tab| tab.tab_id())
@@ -53,7 +71,7 @@ impl TermWindow {
     /// off another tab in the moment between the two.
     pub(super) fn shown_command_overlay(&self) -> Option<Arc<dyn Pane>> {
         let shown_on_tab = self.command_overlay.shown_on_tab?;
-        if self.command_overlay_tab() == Some(shown_on_tab) {
+        if self.current_tab_id() == Some(shown_on_tab) {
             self.command_overlay.pane.clone()
         } else {
             None
@@ -64,20 +82,44 @@ impl TermWindow {
         self.shown_command_overlay().is_some()
     }
 
+    /// The pane to draw over the tab area and send input to while the
+    /// overlay is shown: the overlay's pane, or the overlay on that pane
+    /// (copy mode, search). A tab overlay on the covered tab, such as a
+    /// confirmation or the launcher, is drawn instead, so that it is not
+    /// hidden behind this one.
+    pub(super) fn command_overlay_on_top(&self) -> Option<Arc<dyn Pane>> {
+        let pane = self.shown_command_overlay()?;
+        let tab_id = self.command_overlay.shown_on_tab?;
+        if self.tab_state(tab_id).overlay.is_some() {
+            return None;
+        }
+        let pane_overlay = self
+            .pane_state(pane.pane_id())
+            .overlay
+            .as_ref()
+            .map(|overlay| Arc::clone(&overlay.pane));
+        Some(pane_overlay.unwrap_or(pane))
+    }
+
     /// Show the overlay, or hide it if it is shown. With no live overlay,
     /// start `spawn` in one and show it.
     pub(super) fn toggle_command_overlay(&mut self, spawn: &SpawnCommand) {
-        if let Some(pane) = self.command_overlay.pane.as_ref() {
+        if let Some(pane) = self.command_overlay.pane.clone() {
+            let shown = self.is_command_overlay_shown();
             if !pane.is_dead() {
-                self.command_overlay.shown_on_tab = if self.is_command_overlay_shown() {
-                    None
-                } else {
-                    self.command_overlay_tab()
-                };
+                self.command_overlay.shown_on_tab =
+                    if shown { None } else { self.current_tab_id() };
                 self.command_overlay_changed();
                 return;
             }
+            // Its command ended and exit_behavior kept its pane: a toggle
+            // that would hide it closes it, and one that would show it starts
+            // the command again.
             self.close_command_overlay();
+            if shown {
+                self.command_overlay_changed();
+                return;
+            }
         }
         if self.command_overlay.starting {
             return;
@@ -91,13 +133,15 @@ impl TermWindow {
         let size = self.terminal_size;
         let term_config = Arc::new(TermConfig::with_config(self.config.clone()));
         promise::spawn::spawn(async move {
-            let started = start_command(spawn, size, term_config).await;
+            let started = start_command(spawn, size, term_config)
+                .await
+                .map(|pane| StartedPane(Some(pane)));
             window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
                 tw.command_overlay.starting = false;
                 match started {
                     Ok(pane) => {
-                        tw.command_overlay.pane = Some(pane);
-                        tw.command_overlay.shown_on_tab = tw.command_overlay_tab();
+                        tw.command_overlay.pane = Some(pane.take());
+                        tw.command_overlay.shown_on_tab = tw.current_tab_id();
                         // The window may have changed size while it started.
                         tw.resize_overlays();
                         tw.command_overlay_changed();
@@ -109,10 +153,29 @@ impl TermWindow {
         .detach();
     }
 
+    /// Hide the overlay, leaving its command running.
+    pub(super) fn hide_command_overlay(&mut self) {
+        if self.command_overlay.shown_on_tab.take().is_some() {
+            self.command_overlay_changed();
+        }
+    }
+
+    /// If the overlay is drawn over the tabs, end it and return true: a
+    /// close action then closes what the user sees, not the covered pane.
+    pub(super) fn close_command_overlay_on_top(&mut self) -> bool {
+        if self.command_overlay_on_top().is_none() {
+            return false;
+        }
+        self.close_command_overlay();
+        self.command_overlay_changed();
+        true
+    }
+
     /// Hide the overlay and end its command.
     pub(super) fn close_command_overlay(&mut self) {
         self.command_overlay.shown_on_tab = None;
         if let Some(pane) = self.command_overlay.pane.take() {
+            self.forget_command_overlay_pane(pane.pane_id());
             Mux::get().remove_pane(pane.pane_id());
             if let Some(window) = self.window.as_ref() {
                 window.invalidate();
@@ -120,13 +183,19 @@ impl TermWindow {
         }
     }
 
+    /// Drop the window's state for the overlay's pane, including a copy
+    /// mode or search overlay on it and the key table that came with it.
+    fn forget_command_overlay_pane(&mut self, pane_id: PaneId) {
+        self.cancel_overlay_for_pane(pane_id);
+        self.pane_state.borrow_mut().remove(&pane_id);
+    }
+
     /// The mux window changed, which includes its active tab changing: if
     /// the overlay was shown over another tab, it is hidden now, so it stays
     /// hidden when that tab is activated again.
     pub(super) fn command_overlay_window_changed(&mut self) {
-        if self.command_overlay.shown_on_tab.is_some() && !self.is_command_overlay_shown() {
-            self.command_overlay.shown_on_tab = None;
-            self.command_overlay_changed();
+        if !self.is_command_overlay_shown() {
+            self.hide_command_overlay();
         }
     }
 
@@ -142,6 +211,7 @@ impl TermWindow {
         {
             self.command_overlay.pane = None;
             self.command_overlay.shown_on_tab = None;
+            self.forget_command_overlay_pane(pane_id);
             self.command_overlay_changed();
         }
     }
