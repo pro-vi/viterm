@@ -5,6 +5,7 @@ use crate::termwindow::render::{
     same_hyperlink, CursorProperties, LineQuadCacheKey, LineQuadCacheValue, LineToEleShapeCacheKey,
     RenderScreenLineParams,
 };
+use crate::termwindow::shadertoy::{DrawnCursor, PaneFrame};
 use crate::termwindow::{ScrollHit, UIItem, UIItemType};
 use ::window::bitmaps::TextureRect;
 use ::window::DeadKeyStatus;
@@ -165,7 +166,7 @@ impl crate::TermWindow {
                         .mul_alpha(config.window_background_opacity),
                 )
                 .context("filled_rectangle")?;
-            quad.set_hsv(if pos.is_active {
+            quad.set_hsv(if pos.is_active && !self.pane_unfocused_by_modal() {
                 None
             } else {
                 Some(config.inactive_pane_hsb)
@@ -213,7 +214,7 @@ impl crate::TermWindow {
                     .filled_rectangle(layers, 0, background_rect, background)
                     .context("filled_rectangle")?;
 
-                quad.set_hsv(if pos.is_active {
+                quad.set_hsv(if pos.is_active && !self.pane_unfocused_by_modal() {
                     None
                 } else {
                     Some(config.inactive_pane_hsb)
@@ -335,6 +336,7 @@ impl crate::TermWindow {
                 window_is_transparent: bool,
                 layers: &'a mut TripleLayerQuadAllocator<'b>,
                 error: Option<anyhow::Error>,
+                drawn_cursor: Option<DrawnCursor>,
             }
 
             let left_pixel_x = padding_left
@@ -365,6 +367,7 @@ impl crate::TermWindow {
                 window_is_transparent,
                 layers,
                 error: None,
+                drawn_cursor: None,
             };
 
             impl<'a, 'b> LineRender<'a, 'b> {
@@ -423,10 +426,12 @@ impl crate::TermWindow {
 
                     let shape_hash = self.term_window.shape_hash_for_line(line);
 
+                    let visual_active =
+                        self.pos.is_active && !self.term_window.pane_unfocused_by_modal();
                     let quad_key = LineQuadCacheKey {
                         pane_id: self.pane_id,
                         password_input,
-                        pane_is_active: self.pos.is_active,
+                        pane_is_active: visual_active,
                         config_generation: self.term_window.config.generation(),
                         shape_generation: self.term_window.shape_generation,
                         quad_generation: self.term_window.quad_generation,
@@ -462,6 +467,9 @@ impl crate::TermWindow {
                                 .layers
                                 .apply_to(self.layers)
                                 .context("cached_quad.layers.apply_to")?;
+                            if cached_quad.cursor.is_some() {
+                                self.drawn_cursor = cached_quad.cursor;
+                            }
                             self.term_window.update_next_frame_time(cached_quad.expires);
                             return Ok(());
                         }
@@ -503,7 +511,7 @@ impl crate::TermWindow {
                                 config: &self.term_window.config,
                                 cursor_border_color: self.cursor_border_color,
                                 foreground: self.foreground,
-                                is_active: self.pos.is_active,
+                                is_active: visual_active,
                                 pane: Some(&self.pos.pane),
                                 selection_fg: self.selection_fg,
                                 selection_bg: self.selection_bg,
@@ -534,9 +542,14 @@ impl crate::TermWindow {
                     buf.apply_to(self.layers)
                         .context("HeapQuadAllocator::apply_to")?;
 
+                    if render_result.cursor.is_some() {
+                        self.drawn_cursor = render_result.cursor;
+                    }
+
                     let quad_value = LineQuadCacheValue {
                         layers: buf,
                         expires,
+                        cursor: render_result.cursor,
                         invalidate_on_hover_change: render_result.invalidate_on_hover_change,
                         current_highlight: if render_result.invalidate_on_hover_change {
                             self.term_window.current_highlight.clone()
@@ -568,6 +581,35 @@ impl crate::TermWindow {
             pos.pane.with_lines_mut(stable_range.clone(), &mut render);
             if let Some(error) = render.error.take() {
                 return Err(error).context("error while calling with_lines_mut");
+            }
+
+            let drawn_cursor = render.drawn_cursor;
+            if self.has_pane_shader() {
+                // The pane's area, in whole pixels within the window. Both
+                // edges are rounded, so neighbouring panes share an edge.
+                let x0 = background_rect.min_x().round().max(0.);
+                let y0 = background_rect.min_y().round().max(0.);
+                let x1 = background_rect
+                    .max_x()
+                    .round()
+                    .min(self.dimensions.pixel_width as f32);
+                let y1 = background_rect
+                    .max_y()
+                    .round()
+                    .min(self.dimensions.pixel_height as f32);
+                let focused = self.focused.is_some() && pos.is_active;
+                self.shader_panes.borrow_mut().push(PaneFrame {
+                    pane_id,
+                    area: [
+                        x0 as u32,
+                        y0 as u32,
+                        (x1 - x0).max(0.) as u32,
+                        (y1 - y0).max(0.) as u32,
+                    ],
+                    cursor: drawn_cursor,
+                    focused,
+                    palette: palette.clone(),
+                });
             }
         }
 

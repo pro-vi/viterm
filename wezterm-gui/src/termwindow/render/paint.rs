@@ -114,6 +114,41 @@ impl crate::TermWindow {
         );
         metrics::histogram!("gui.paint.impl").record(self.last_frame_duration);
         metrics::histogram!("gui.paint.impl.rate").record(1.);
+        if let Some(waited) = self.key_to_paint.painted(Instant::now()) {
+            metrics::histogram!("gui.key_to_paint").record(waited);
+        }
+
+        // Schedule continuous rendering for animated shaders
+        if let Some(ref webgpu) = self.webgpu {
+            if webgpu.has_postprocess() {
+                let fps = self.config.webgpu_shader_fps;
+                // A pane shader may be set to animate only for a while after
+                // a change that starts its effects: the focused pane's cursor
+                // or composed text, or a pane gaining focus.
+                let animating = match self.config.webgpu_shader_animation_duration_ms {
+                    Some(ms) if webgpu.pane_shader.borrow().is_some() => self
+                        .shader_inputs
+                        .borrow()
+                        .last_change()
+                        .map_or(false, |t| t.elapsed() < Duration::from_millis(ms)),
+                    _ => true,
+                };
+                if fps > 0 && animating {
+                    let frame_interval = Duration::from_millis(1000 / fps as u64);
+                    let next_frame = Instant::now() + frame_interval;
+                    let mut has_anim = self.has_animation.borrow_mut();
+                    match *has_anim {
+                        None => {
+                            *has_anim = Some(next_frame);
+                        }
+                        Some(existing) if next_frame < existing => {
+                            *has_anim = Some(next_frame);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
 
         // If self.has_animation is some, then the last render detected
         // image attachments with multiple frames, so we also need to
@@ -171,6 +206,7 @@ impl crate::TermWindow {
 
         // Clear out UI item positions; we'll rebuild these as we render
         self.ui_items.clear();
+        self.shader_panes.borrow_mut().clear();
 
         let panes = self.get_panes_to_render();
         let focused = self.focused.is_some();
@@ -249,12 +285,18 @@ impl crate::TermWindow {
             .context("filled_rectangle for window background")?;
         }
 
+        // A command overlay belongs to no tab, so it is not recorded as the
+        // focused pane: the covered tab's pane keeps that, and gets no focus
+        // events from being covered.
+        let command_overlay_on_top = self.command_overlay_on_top().is_some();
         for pos in panes {
             if pos.is_active {
                 self.update_text_cursor(&pos);
-                if focused {
+                if focused && !self.pane_unfocused_by_modal() {
                     pos.pane.advise_focus();
-                    mux::Mux::get().record_focus_for_current_identity(pos.pane.pane_id());
+                    if !command_overlay_on_top {
+                        mux::Mux::get().record_focus_for_current_identity(pos.pane.pane_id());
+                    }
                 }
             }
             self.paint_pane(&pos, &mut layers).context("paint_pane")?;

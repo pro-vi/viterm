@@ -6,10 +6,10 @@ upstream contribution checkout, and the workflow in `CONTRIBUTING.md` — commit
 branch, open a pull request against wezterm/wezterm — describes upstream's
 process, not this one. Read this file first.
 
-If you are reading this, you are on the `build` branch. This file, `PATCHES.md`,
-`BACKLOG.md` and `docs/plans/` exist only there, on purpose: a unit branch must
-contain nothing but its own change. `.inbox/` holds local investigation notes
-and is deliberately untracked.
+If you are reading this, you are on the `build` branch. This file, `PATCHES.md`
+and `BACKLOG.md` exist only there, on purpose: a unit branch must contain
+nothing but its own change. `.inbox/` holds local investigation notes and
+`docs/plans/` local plans; both are deliberately untracked.
 
 ## The four kinds of branch
 
@@ -48,12 +48,37 @@ It is: *does this need another unit's code in order to compile and work?*
   `unit/tab-bar-row-status` is the example: there is no second row to put a
   status on without `unit/tab-bar-rows`.
 
+Before writing a unit for a defect in upstream's code, search wezterm/wezterm
+for a pull request that already fixes it, and carry that one as
+`pr-<number>-<slug>`: it keeps its author, and `git cherry` retires the unit
+when upstream merges it, which a second patch for the same defect cannot do.
+Search by the name of the function or type as well as by the symptom
+(`gh search issues --repo wezterm/wezterm --include-prs '<name>'`), and read
+the pull requests an issue's thread links: a pull request is titled after its
+code change, so a search for the symptom can miss it.
+
+`upstream/main` here means the upstream commit `build` stands on,
+`git merge-base build upstream/main`. Once a fetch has moved `upstream/main`
+past it, cut the unit from that commit: `git merge --no-ff` brings in the
+unit's whole history, so a unit cut from the newer `upstream/main` would carry
+upstream's new commits into `build` outside a reassembly. Its ledger `base`
+still says `upstream/main`, and the next reassembly rebases it with the rest.
+
+Build the unit in a worktree of its own, so `build` stays checked out here. A
+new worktree has no compiled target, so clone the one of a worktree on the
+same base: `cp -cR <that worktree>/target <new worktree>/target`. On APFS the
+clone takes no extra disk space, and Cargo then rebuilds the workspace crates,
+whose paths differ, and reuses the rest: on 2026-11-25 the GUI's debug build
+compiled 61 crates, 60 of them the workspace's own, in 2 min 26 s with
+`CARGO_BUILD_JOBS=1`.
+
 ```bash
-git switch -c unit/<slug> upstream/main     # or off the unit it truly needs
+git worktree add -b unit/<slug> ~/Development/_worktrees/viterm-<slug> \
+  $(git merge-base build upstream/main)      # or off the unit it truly needs
 # … one change, one commit, message written for an upstream reader:
 #   no mention of bootstrap, ViTerm, this machine, or a plan …
 cargo check                                  # the unit must pass on its own
-git switch build
+# then, in this checkout, where build is checked out:
 git merge --no-ff unit/<slug>
 # add its row to PATCHES.md and commit that separately
 ```
@@ -63,7 +88,7 @@ Two rules that are easy to break by accident:
 - **Do not commit to `build` directly.** A change that exists only on `build`
   can never be sent upstream and will be lost the next time `build` is
   reassembled. Fork-only files (`AGENTS.md`, `CLAUDE.md`, `PATCHES.md`,
-  `BACKLOG.md`, `docs/plans/`, `fork/`) are the sole exception. Engine patches land on `build` only as
+  `BACKLOG.md`, `fork/`) are the sole exception. Engine patches land on `build` only as
   the contents of the `--no-ff` merge commits, conflict resolution included —
   never as a follow-up commit after the merge.
 - **Never install a unit-branch build or use it as evidence of what this machine runs.**
@@ -114,6 +139,7 @@ the fork-only files. Units are never rebased onto `build`.
 | PATCHES `base` is another unit | merge the base first |
 | Same-file conflict, both based on `upstream/main` | resolve in that `--no-ff` merge; do not rebase the incoming unit onto the partner |
 | Unit tip does not contain current `upstream/main` | rebase onto its PATCHES `base` before merging |
+| Unit already merged into `build` needs a fix | a new commit on the unit, merged again; never amend or rebase it (below) |
 
 If a unit based on `upstream/main` conflicts with an already-merged unit
 (`tabbar.rs` between a carried tabbar patch and `unit/tab-bar-row-status` is
@@ -122,6 +148,22 @@ kept from each side. The incoming unit's `PATCHES.md` row notes the conflict
 partner and that the resolution is in the merge commit, not in the unit
 branch. Rebasing the incoming unit onto the conflict partner to hide the
 conflict forges a fake `base`.
+
+Once `build` has merged a unit, fix the unit with `git commit --fixup=<its
+commit>` on its branch and merge it again: `build` takes only the new commit.
+Amending or rebasing the unit instead leaves `build` holding the earlier
+version, so a merge of the rewritten one brings the whole change in again and
+conflicts where the two versions differ; a rewritten unit reaches `build` only
+through `fork/reassemble.sh`. The next reassembly's autosquash rebase folds the
+fixups in (*When upstream moves*). A unit stacked on the fixed one stays where
+it is until then, when `fork/reassemble.sh check` reports it behind its base
+and it is rebased onto that base before `start`.
+
+Only unit branches are held to `cargo fmt` (criterion 3), so `build` can carry
+unformatted lines from earlier merge resolutions: on 2026-12-11
+`fancy_tab_bar.rs` held 75, from merge `c86a26209`. Format only the lines a
+merge resolves; `rustfmt` or `cargo fmt` over the whole file moves those
+earlier lines into this merge commit.
 
 ## Toggling a unit
 
@@ -153,6 +195,7 @@ cp -R WezTerm-macos-<tag>/WezTerm.app "$e.new" &&
   mv "$e" "$e.prev-$old" &&
   mv "$e.new" "$e" &&
   rm -rf WezTerm-macos-<tag> WezTerm-macos-<tag>.zip
+viterm reload-gui --all                      # open windows move to the new engine, panes kept
 ```
 
 `~/.local/opt/viterm-engine.app` is the engine: the binaries ViTerm runs. It is
@@ -172,8 +215,12 @@ swapping the names back is the rollback. The new bundle is copied in under
 (`ls -td ~/.local/opt/viterm-engine.app.prev-*`) and remove the older ones,
 except a copy that a running process still uses: a GUI or mux server keeps
 running the bundle it started from, and `lsof -c wezterm | grep -F .app.prev-`
-lists it under its new name (checked on macOS 26.7.1, 2026-10-19). Never keep a
-copy under `target/`, which `cargo clean` deletes.
+lists it under its new name (checked on macOS 26.7.1, 2026-10-19).
+`viterm reload-gui --all` replaces each window's GUI and keeps every pane, so
+code the GUI runs (the picker, the tab bar) loads without anyone quitting
+ViTerm; the mux server stays on the engine it started from until
+`viterm restart`, which ends every pane's program (bootstrap 481ea951,
+2026-12-10). Never keep a copy under `target/`, which `cargo clean` deletes.
 
 The engine is signed with the fixed local identity `uttr-dev` (a self-signed
 code-signing certificate in the login keychain, the one uttr's
@@ -210,6 +257,63 @@ A throwaway GUI proves a rendering change without touching the mux server, the
 attention state or any shell rc file: a config of its own that loads no plugin,
 defines no unix domain, and runs `sleep` rather than a shell.
 
+Open it in the checks VM, where its window cannot take the owner's screen or
+keyboard focus. `checks-vm` (bootstrap's, on PATH) runs a command in a hidden
+macOS virtual machine that shares `~/Development` at the same path and keeps
+its own WezTerm state, so a GUI there cannot reach `human-main` either.
+`fork/vm-gui/shot.sh` opens the GUI there, waits for its window, prints
+`wezterm cli list` from the GUI's own socket, pictures the window and ends the
+GUI by its pid:
+
+```bash
+checks-vm run --timeout 180 -- fork/vm-gui/shot.sh \
+  $PWD/target/debug/wezterm-gui $PWD/target/probe.lua $PWD/target/probe.png
+```
+
+What the VM changes, checked 2026-12-07 with a release build of `build` at
+758c9fe4, `checks-vm` as of bootstrap 1c66bfbe, and a macOS 26.6.2 guest:
+
+- The GUI creates a window only with `front_end = "WebGpu"` in its config. The
+  default, OpenGL, and `Software` stop with `failed to create
+  NSOpenGLPixelFormat`. The owner's config also sets WebGpu; say with a result
+  which renderer it covers.
+- Every path, configs and outputs included, must be inside `~/Development`,
+  the only folder the VM shares.
+- A Unix socket cannot be made inside that shared folder: binding one fails
+  with `Operation not supported (os error 45)`. A harness that keeps its mux
+  server's socket in its output folder takes a folder on the guest's own disk
+  (`mktemp -d /tmp/<harness>.XXXX`), and the same command copies it into
+  `~/Development` before it ends.
+- One command holds the VM at a time and the next waits for it, so the steps
+  that wait for the GUI and query it run inside that same command, as
+  `shot.sh` does. `checks-vm shot <png>` pictures the whole VM screen from the
+  host while a command runs.
+- The window appeared 3 to 5 s after start on a running VM, and an earlier
+  first run took more than 18 s, so wait for the window, never a fixed time.
+- Point `wezterm cli` only at the socket of the GUI the command started, with
+  `--no-auto-start`: against a socket left by an earlier run it started a mux
+  server in the guest.
+- A time or memory figure measured in the VM compares only with figures
+  measured there.
+- A binary replaced at the same path can keep running in its old form in the
+  guest: on 2026-12-11 several runs tested the first build of a GUI after the
+  host had replaced it. Copy the binary (or the app bundle) to a new path for
+  each run.
+- Choose the guest's input method before the GUI starts: on 2026-12-11 a
+  Shift tap, Ctrl-Space and a TIS select call all failed to switch it while the
+  GUI ran.
+- A screen recording can start after a harness's scripted keys have already
+  run (seen 2026-12-12 with `screencapture -v` and keys posted from JXA); check
+  the first frame before trusting a clip.
+
+The harnesses under `fork/` that open a GUI run the same way, as `checks-vm run
+-- <the harness command>`; their configs pick WebGpu when `CHECKS_VM` is set,
+which the VM sets. On 2026-12-07 the title-coalesce probe ran there in both
+modes and the window-name probe's `gui` scenario passed there; the other five
+had not been run there.
+
+Open the GUI on the owner's display only when the owner asks to see it there:
+
 ```bash
 env -u WEZTERM_UNIX_SOCKET -u WEZTERM_PANE \
   ./target/debug/wezterm-gui --config-file /path/to/throwaway.lua start --class probe
@@ -217,9 +321,10 @@ env -u WEZTERM_UNIX_SOCKET -u WEZTERM_PANE \
 
 It opens on whichever display is not showing a fullscreen space, which is
 usually the built-in one. `wezterm cli list` against its own socket
-(`~/.local/share/wezterm/gui-sock-<pid>`) reports its tabs and pane sizes, and
-a single window can be captured with `screencapture -x -o -l<window id>` once
-the id is known. Kill it by the pid you started, never by pattern.
+(`~/.local/share/wezterm/gui-sock-<pid>`) reports its tabs and pane sizes.
+`screencapture` from an agent's shell on the host captures nothing (macOS
+26.7.1), so the owner looks at the window. Kill it by the pid you started,
+never by pattern.
 
 **Do not attach a second GUI to the live `human-main` mux to preview a change.**
 The attention plugin acknowledges markers in the focused window, so a second
@@ -279,7 +384,11 @@ by hand.
 ## Where the rest of the story is
 
 - `PATCHES.md` — what each unit is and how it was proven.
-- `docs/plans/` — carry and fix plans that exist only on `build`.
+- `docs/plans/` — carry and fix plans. This repo is public and plans name
+  folders on this machine, so they stay here, untracked (`.git/info/exclude`).
+  `build` commits from before 2026-10-28 still track them: checking one out
+  overwrites the local copies with the committed ones, and switching back
+  deletes them, so copy the folder aside first.
 - `.inbox/` — the investigations behind the units, notably the 2026-09-06 note
   tracing the ViTerm freeze to the focus-echo loop and proposing the unit list.
   These are notes, not rules; this file holds the rules. They stay on this

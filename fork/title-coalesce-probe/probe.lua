@@ -2,6 +2,8 @@
 -- No plugin, no unix domain unless PROBE_DOMAIN is set; every pane runs sleep.
 local wezterm = require 'wezterm'
 local config = wezterm.config_builder()
+-- The checks VM (CHECKS_VM=1) can create a window only with WebGpu.
+if os.getenv("CHECKS_VM") then config.front_end = "WebGpu" end
 config.automatically_reload_config = false
 config.default_prog = { '/bin/sleep', '3600' }
 config.use_fancy_tab_bar = true

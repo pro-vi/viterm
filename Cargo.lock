@@ -3655,6 +3655,7 @@ dependencies = [
  "log",
  "num-traits",
  "once_cell",
+ "pp-rs",
  "rustc-hash 1.1.0",
  "spirv",
  "strum",
@@ -4464,6 +4465,15 @@ name = "powerfmt"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
+
+[[package]]
+name = "pp-rs"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb458bb7f6e250e6eb79d5026badc10a3ebb8f9a15d1fff0f13d17c71f4d6dee"
+dependencies = [
+ "unicode-xid",
+]
 
 [[package]]
 name = "ppv-lite86"
@@ -6503,6 +6513,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4ac048d71ede7ee76d585517add45da530660ef4390e49b098733c6e897f254"
 
 [[package]]
+name = "unicode-xid"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
+
+[[package]]
 name = "unsafe-libyaml"
 version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7144,6 +7160,7 @@ dependencies = [
  "mlua",
  "mux",
  "mux-lua",
+ "naga",
  "nucleo-matcher",
  "ordered-float 4.6.0",
  "parking_lot",
@@ -7181,6 +7198,7 @@ dependencies = [
  "wezterm-mux-server-impl",
  "wezterm-open-url",
  "wezterm-ssh",
+ "wezterm-stats",
  "wezterm-term",
  "wezterm-toast-notification",
  "wgpu",
@@ -7230,6 +7248,7 @@ dependencies = [
  "wezterm-blob-leases",
  "wezterm-gui-subcommands",
  "wezterm-mux-server-impl",
+ "wezterm-stats",
  "wezterm-term",
  "winapi",
 ]
@@ -7249,6 +7268,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "log",
+ "metrics",
  "mux",
  "portable-pty",
  "promise",
@@ -7307,6 +7327,19 @@ dependencies = [
  "thiserror 2.0.20",
  "wezterm-uds",
  "whoami",
+]
+
+[[package]]
+name = "wezterm-stats"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "config",
+ "hdrhistogram",
+ "lazy_static",
+ "metrics",
+ "parking_lot",
+ "tabout",
 ]
 
 [[package]]
