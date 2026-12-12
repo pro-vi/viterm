@@ -1,5 +1,5 @@
 use crate::customglyph::*;
-use crate::tabbar::{TabBarItem, TabEntry};
+use crate::tabbar::{format_stub_label, local_expand_window, StubDirection, TabBarItem, TabEntry};
 use crate::termwindow::box_model::*;
 use crate::termwindow::render::corners::*;
 
@@ -954,6 +954,276 @@ impl TabLook {
             cell_width,
         )
     }
+
+    /// Horizontal outer border pad, inner tray pad, and total outer height for
+    /// an inline-expanded tab group capsule wrapping height-`look.height` items.
+    fn local_expand_capsule_geometry(&self) -> (f32, f32, f32) {
+        let capsule_height = self.height + 2. * TAB_BORDER;
+        let outer_pad_x = self.outline_pad_x(capsule_height, TAB_BORDER);
+        let inner_pad_x = match self.style.tab_shape {
+            TabShape::Slant | TabShape::Pill => 2.,
+            TabShape::Rounded | TabShape::Square => 3.,
+        };
+        (outer_pad_x, inner_pad_x, capsule_height)
+    }
+
+    /// Horizontal padding for a stub or header chip inside an inline-expanded
+    /// tab group so its text clears the chip's corner cut in every `TabShape`.
+    fn stub_padding_x(&self) -> f32 {
+        match self.style.tab_shape {
+            TabShape::Slant => self.padding_x.max(self.corner_x + 2.),
+            TabShape::Pill => self.padding_x.max(self.height * 0.4),
+            TabShape::Rounded => (self.padding_x * 0.65).max(self.corner_x),
+            TabShape::Square => (self.padding_x * 0.6).max(4.),
+        }
+    }
+
+    /// Corners for a stub or header chip inside an inline-expanded tab group.
+    fn stub_corners(&self) -> Option<Corners> {
+        match self.style.tab_shape {
+            TabShape::Slant | TabShape::Pill => self.corners(false, self.height),
+            TabShape::Rounded => self.popup_corners(self.height),
+            TabShape::Square => None,
+        }
+    }
+
+    /// Horizontal gap between a stub/cap chip and its adjacent member tab inside
+    /// an inline-expanded capsule. On slanted tabs, leaves a slightly wider
+    /// parallel diagonal seam than `tab_gap` without dead triangular space; on
+    /// other shapes, guarantees a small positive separation.
+    fn stub_gap(&self, cell_width: f32) -> f32 {
+        match self.style.tab_shape {
+            TabShape::Slant => (-self.corner_x + (cell_width * 0.25).max(4.))
+                .max(self.tab_gap_px)
+                .min(0.),
+            _ => self.tab_gap_px.max(3.),
+        }
+    }
+}
+
+/// Maximum group size for which inline local expansion considers showing every
+/// member tab without overflow stubs. Larger groups stay bounded to at most a
+/// `±2` neighbor window so one folder cannot dominate the bar.
+const LOCAL_EXPAND_ALL_MAX_TABS: usize = 5;
+
+/// How many neighbors on each side of the active tab an inline-expanded tab
+/// group shows inside its capsule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalExpandChoice {
+    /// Show every tab in the group (small groups that fit the row budget).
+    All,
+    /// Show up to `2 * r + 1` tabs centered on the active tab, collapsing
+    /// hidden tabs into clickable left/right overflow stubs.
+    Radius(usize),
+}
+
+impl LocalExpandChoice {
+    pub fn radius(self) -> Option<usize> {
+        match self {
+            LocalExpandChoice::All => None,
+            LocalExpandChoice::Radius(r) => Some(r),
+        }
+    }
+}
+
+/// Worst-case horizontal pixel width of an inline-expanded tab group capsule
+/// for `choice` across every active-tab offset in a `group_len`-tab group.
+/// Measuring from worst-case member and stub widths keeps the chosen radius
+/// invariant as the active tab steps within the folder.
+#[allow(clippy::too_many_arguments)]
+pub fn local_expand_worst_width(
+    group_len: usize,
+    choice: LocalExpandChoice,
+    worst_tab_w: f32,
+    cap_w: f32,
+    left_stub_w: f32,
+    right_stub_w: f32,
+    chrome_w: f32,
+    tab_gap: f32,
+    stub_gap: f32,
+) -> f32 {
+    if group_len == 0 {
+        return chrome_w;
+    }
+    let visible = match choice {
+        LocalExpandChoice::All => group_len,
+        LocalExpandChoice::Radius(r) => r.saturating_mul(2).saturating_add(1).min(group_len),
+    };
+    let tabs_w = visible as f32 * worst_tab_w + visible.saturating_sub(1) as f32 * tab_gap;
+    let ends_w = if visible >= group_len {
+        cap_w + stub_gap
+    } else if visible + 1 == group_len {
+        (left_stub_w + stub_gap).max(cap_w + stub_gap + stub_gap + right_stub_w)
+    } else {
+        left_stub_w.max(cap_w) + stub_gap + stub_gap + right_stub_w
+    };
+    (chrome_w + ends_w + tabs_w).max(chrome_w)
+}
+
+/// Picks the widest stable inline-expand radius that fits inside
+/// `available_budget` across every active-tab offset in the group:
+/// `All` (when `group_len <= LOCAL_EXPAND_ALL_MAX_TABS`) -> `Radius(2)` ->
+/// `Radius(1)` -> `Radius(0)`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_local_expand_radius(
+    group_len: usize,
+    available_budget: f32,
+    worst_tab_w: f32,
+    cap_w: f32,
+    left_stub_w: f32,
+    right_stub_w: f32,
+    chrome_w: f32,
+    tab_gap: f32,
+    stub_gap: f32,
+) -> LocalExpandChoice {
+    let fits = |choice: LocalExpandChoice| {
+        local_expand_worst_width(
+            group_len,
+            choice,
+            worst_tab_w,
+            cap_w,
+            left_stub_w,
+            right_stub_w,
+            chrome_w,
+            tab_gap,
+            stub_gap,
+        ) <= available_budget
+    };
+    if group_len <= LOCAL_EXPAND_ALL_MAX_TABS && fits(LocalExpandChoice::All) {
+        return LocalExpandChoice::All;
+    }
+    for radius in [2usize, 1] {
+        let visible = radius * 2 + 1;
+        if visible >= group_len {
+            continue;
+        }
+        if fits(LocalExpandChoice::Radius(radius)) {
+            return LocalExpandChoice::Radius(radius);
+        }
+    }
+    LocalExpandChoice::Radius(0)
+}
+
+/// Builds a clickable stub or folder header chip inside an inline-expanded
+/// tab group capsule.
+#[allow(clippy::too_many_arguments)]
+fn make_local_expand_stub(
+    font: &Rc<LoadedFont>,
+    look: &TabLook,
+    label: String,
+    group_idx: usize,
+    scroll_to_end: Option<bool>,
+    right_gap: f32,
+    bar_bg: LinearRgba,
+    popup_bg: LinearRgba,
+    popup_cell_bg: LinearRgba,
+    colors: &TabBarColors,
+) -> Element {
+    let hover_fg = colors.inactive_tab_hover().fg_color.to_linear();
+    let stub_bg = lerp_linear(bar_bg, popup_bg, 0.35);
+    let stub_fg = lift_contrast(
+        colors.inactive_tab().fg_color.to_linear(),
+        stub_bg,
+        hover_fg,
+        5.5,
+    );
+    let hover_bg = lift_contrast(popup_cell_bg, popup_bg, hover_fg, 1.2);
+    let hover_text = lift_contrast(hover_fg, hover_bg, hover_fg, 8.0);
+    let pad_x = look.stub_padding_x();
+
+    Element::new(font, ElementContent::Text(label))
+        .vertical_align(VerticalAlign::Middle)
+        .item_type(UIItemType::TabBar(TabBarItem::TabGroupStub {
+            group_idx,
+            scroll_to_end,
+        }))
+        .margin(BoxDimension {
+            left: Dimension::Pixels(0.),
+            right: Dimension::Pixels(right_gap),
+            top: Dimension::Pixels(0.),
+            bottom: Dimension::Pixels(0.),
+        })
+        .padding(pixel_box(PixelDimension {
+            left: pad_x,
+            right: pad_x,
+            top: look.padding_y,
+            bottom: look.padding_y,
+        }))
+        .border(BoxDimension::new(Dimension::Pixels(TAB_BORDER)))
+        .border_corners(look.stub_corners())
+        .colors(ElementColors {
+            border: BorderColor::new(stub_bg),
+            bg: stub_bg.into(),
+            text: stub_fg.into(),
+        })
+        .hover_colors(Some(ElementColors {
+            border: BorderColor::new(hover_bg),
+            bg: hover_bg.into(),
+            text: hover_text.into(),
+        }))
+}
+
+/// Picks the tab-bar UI item that anchors an open `TabGroupPopup`: the folded
+/// `TabGroup` when collapsed, the matching `TabGroupStub` when inline-expanded
+/// (matching `initial_scroll` so the pointer aims at the clicked stub), or the
+/// active member `Tab` as a final fallback.
+fn find_group_popup_anchor(
+    ui_items: &[UIItem],
+    group_idx: usize,
+    group_tabs: &std::ops::Range<usize>,
+    initial_scroll: tabgrouppopup::PopupInitialScroll,
+) -> Option<UIItem> {
+    if let Some(item) = ui_items.iter().find(|item| {
+        matches!(
+            item.item_type,
+            UIItemType::TabBar(TabBarItem::TabGroup { group_idx: g, .. }) if g == group_idx
+        )
+    }) {
+        return Some(item.clone());
+    }
+    let want_scroll = match initial_scroll {
+        tabgrouppopup::PopupInitialScroll::Top => Some(false),
+        tabgrouppopup::PopupInitialScroll::Bottom => Some(true),
+        tabgrouppopup::PopupInitialScroll::Active => None,
+    };
+    if let Some(item) = ui_items.iter().find(|item| {
+        matches!(
+            item.item_type,
+            UIItemType::TabBar(TabBarItem::TabGroupStub {
+                group_idx: g,
+                scroll_to_end,
+            }) if g == group_idx && scroll_to_end == want_scroll
+        )
+    }) {
+        return Some(item.clone());
+    }
+    if let Some(item) = ui_items.iter().find(|item| {
+        matches!(
+            item.item_type,
+            UIItemType::TabBar(TabBarItem::TabGroupStub { group_idx: g, .. }) if g == group_idx
+        )
+    }) {
+        return Some(item.clone());
+    }
+    ui_items
+        .iter()
+        .find(|item| {
+            matches!(
+                item.item_type,
+                UIItemType::TabBar(TabBarItem::Tab { tab_idx, active: true })
+                    if group_tabs.contains(&tab_idx)
+            )
+        })
+        .or_else(|| {
+            ui_items.iter().find(|item| {
+                matches!(
+                    item.item_type,
+                    UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. })
+                        if group_tabs.contains(&tab_idx)
+                )
+            })
+        })
+        .cloned()
 }
 
 const X_BUTTON: &[Poly] = &[
@@ -1090,7 +1360,10 @@ impl crate::TermWindow {
             let active_tab = colors.active_tab();
 
             match item.item {
-                TabBarItem::RightStatus | TabBarItem::LeftStatus | TabBarItem::None => element
+                TabBarItem::RightStatus
+                | TabBarItem::LeftStatus
+                | TabBarItem::None
+                | TabBarItem::TabGroupStub { .. } => element
                     .item_type(UIItemType::TabBar(TabBarItem::None))
                     .line_height(Some(style.row_height as f64))
                     .margin(BoxDimension {
@@ -1267,6 +1540,10 @@ impl crate::TermWindow {
         }
 
         let stack_layers = stack_layer_colors(&colors, bar_bg);
+        let active_tab_idx = mux::Mux::get()
+            .get_window(self.mux_window_id)
+            .map(|window| window.get_active_tab_idx());
+        let mut active_expand_slot: Option<(usize, usize)> = None;
 
         for item in items {
             match item.item {
@@ -1282,13 +1559,19 @@ impl crate::TermWindow {
                     }
                 }
                 TabBarItem::Tab { .. } | TabBarItem::TabGroup { .. } => {
-                    let (tab_idx, active, is_group) = match item.item {
-                        TabBarItem::Tab { tab_idx, active } => (tab_idx, active, false),
+                    let (tab_idx, active, group_idx) = match item.item {
+                        TabBarItem::Tab { tab_idx, active } => (tab_idx, active, None),
                         // A group's tab index would only number a close
                         // button, which a group does not have.
-                        TabBarItem::TabGroup { active, .. } => (0, active, true),
+                        TabBarItem::TabGroup { group_idx, active } => (0, active, Some(group_idx)),
                         _ => unreachable!(),
                     };
+                    let is_group = group_idx.is_some();
+                    if self.config.tab_group_expand_active && active {
+                        if let Some(gidx) = group_idx {
+                            active_expand_slot = Some((left_eles.len(), gidx));
+                        }
+                    }
                     let mut elem = item_to_elem(item);
                     elem.max_width = Some(Dimension::Pixels(max_tab_width));
                     elem.content = match elem.content {
@@ -1330,14 +1613,7 @@ impl crate::TermWindow {
             }
         }
 
-        let mut children = vec![];
-
-        if !left_status.is_empty() {
-            children.push(
-                Element::new(&font, ElementContent::Children(left_status))
-                    .colors(bar_colors.clone()),
-            );
-        }
+        let border = self.get_os_border();
 
         let window_buttons_at_left = self
             .config
@@ -1362,6 +1638,335 @@ impl crate::TermWindow {
         } else {
             Dimension::Cells(0.5)
         };
+
+        // Inline-expand the active folded group into a bounded neighbor capsule
+        // sized to the row's remaining width without growing row height.
+        if let Some((slot_idx, group_idx)) = active_expand_slot {
+            if let Some(group) = self.tab_bar.folded().get(group_idx) {
+                let measure_context = LayoutContext {
+                    height: height_context,
+                    width: width_context,
+                    bounds: euclid::rect(
+                        0.,
+                        0.,
+                        self.dimensions.pixel_width as f32,
+                        tab_bar_height,
+                    ),
+                    metrics: &metrics,
+                    gl_state: self.render_state.as_ref().unwrap(),
+                    zindex: 10,
+                };
+                let (popup_bg, popup_border, popup_cell_bg) = popup_chrome_colors(bar_bg, &colors);
+                let hover_fg = colors.inactive_tab_hover().fg_color.to_linear();
+                let cell_width = metrics.cell_size.width as f32;
+                let (outer_pad_x, inner_pad_x, capsule_height) =
+                    look.local_expand_capsule_geometry();
+                let capsule_chrome_w = 2. * (outer_pad_x + inner_pad_x);
+                let stub_gap = look.stub_gap(cell_width);
+                let show_index = self.config.show_tab_index_in_tab_bar;
+                let zero_based = self.config.tab_and_split_indices_are_zero_based;
+
+                let mut other_w = left_padding.evaluate_as_pixels(width_context);
+                for el in &left_status {
+                    other_w += self.compute_element(&measure_context, el)?.bounds.width();
+                }
+                for el in &right_eles {
+                    other_w += self.compute_element(&measure_context, el)?.bounds.width();
+                }
+                for (idx, el) in left_eles.iter().enumerate() {
+                    if idx != slot_idx {
+                        other_w += self.compute_element(&measure_context, el)?.bounds.width();
+                    }
+                }
+                let bar_content_w =
+                    self.dimensions.pixel_width as f32 - (border.left + border.right).get() as f32;
+                let group_margin_right =
+                    look.group_margin().right.evaluate_as_pixels(width_context);
+                let available_budget = (bar_content_w - other_w - group_margin_right).max(0.);
+
+                let group_entries = group.entries(active_tab_idx);
+                let make_member_elem =
+                    |tab_idx: usize, active: bool, entry: &TabEntry, right_gap: f32| -> Element {
+                        let mut elem = item_to_elem(entry);
+                        elem.max_width = Some(Dimension::Pixels(max_tab_width));
+                        elem.content = match elem.content {
+                            ElementContent::Children(mut kids) => {
+                                if self.config.show_close_tab_button_in_tabs {
+                                    kids.push(make_x_button(
+                                        &font, &metrics, &colors, tab_idx, active,
+                                    ));
+                                }
+                                ElementContent::Children(kids)
+                            }
+                            other => other,
+                        };
+                        if !active {
+                            if let InheritableColor::Color(bg) = elem.colors.bg {
+                                let bg = if bg == bar_bg || bg == popup_bg {
+                                    elem.colors.bg = popup_cell_bg.into();
+                                    elem.colors.border = BorderColor::new(popup_cell_bg);
+                                    popup_cell_bg
+                                } else {
+                                    bg
+                                };
+                                elem.colors.text = popup_sibling_fg(bg, hover_fg).into();
+                                let hbg = lift_contrast(bg, bg, hover_fg, 1.15);
+                                let hfg = lift_contrast(hover_fg, hbg, hover_fg, 9.0);
+                                elem.hover_colors = Some(ElementColors {
+                                    border: BorderColor::new(hbg),
+                                    bg: hbg.into(),
+                                    text: hfg.into(),
+                                });
+                            }
+                        } else {
+                            elem = look.mark(elem, &font, marker_color);
+                        }
+                        elem.vertical_align = VerticalAlign::Middle;
+                        elem.margin = BoxDimension {
+                            left: Dimension::Pixels(0.),
+                            right: Dimension::Pixels(right_gap),
+                            top: Dimension::Pixels(0.),
+                            bottom: Dimension::Pixels(0.),
+                        };
+                        elem
+                    };
+
+                let mut worst_tab_w = 0.0f32;
+                for (tab_idx, active, entry) in &group_entries {
+                    let probe = make_member_elem(*tab_idx, *active, entry, 0.);
+                    let w = self
+                        .compute_element(&measure_context, &probe)?
+                        .bounds
+                        .width();
+                    worst_tab_w = worst_tab_w.max(w);
+                }
+
+                let cap_label = format_stub_label(
+                    Some(&group.label),
+                    &(0..0),
+                    &[],
+                    0,
+                    StubDirection::Header,
+                    show_index,
+                    zero_based,
+                );
+                let cap_w = self
+                    .compute_element(
+                        &measure_context,
+                        &make_local_expand_stub(
+                            &font,
+                            &look,
+                            cap_label.clone(),
+                            group_idx,
+                            None,
+                            0.,
+                            bar_bg,
+                            popup_bg,
+                            popup_cell_bg,
+                            &colors,
+                        ),
+                    )?
+                    .bounds
+                    .width();
+                let worst_left_range =
+                    group.tabs.start..group.tabs.end.saturating_sub(1).max(group.tabs.start);
+                let worst_left_label = format_stub_label(
+                    Some(&group.label),
+                    &worst_left_range,
+                    &[],
+                    2,
+                    StubDirection::Left,
+                    show_index,
+                    zero_based,
+                );
+                let left_stub_w = self
+                    .compute_element(
+                        &measure_context,
+                        &make_local_expand_stub(
+                            &font,
+                            &look,
+                            worst_left_label,
+                            group_idx,
+                            Some(false),
+                            0.,
+                            bar_bg,
+                            popup_bg,
+                            popup_cell_bg,
+                            &colors,
+                        ),
+                    )?
+                    .bounds
+                    .width();
+                let worst_right_range = (group.tabs.start + 1).min(group.tabs.end)..group.tabs.end;
+                let worst_right_label = format_stub_label(
+                    None,
+                    &worst_right_range,
+                    &[],
+                    2,
+                    StubDirection::Right,
+                    show_index,
+                    zero_based,
+                );
+                let right_stub_w = self
+                    .compute_element(
+                        &measure_context,
+                        &make_local_expand_stub(
+                            &font,
+                            &look,
+                            worst_right_label,
+                            group_idx,
+                            Some(true),
+                            0.,
+                            bar_bg,
+                            popup_bg,
+                            popup_cell_bg,
+                            &colors,
+                        ),
+                    )?
+                    .bounds
+                    .width();
+
+                let choice = plan_local_expand_radius(
+                    group_entries.len(),
+                    available_budget,
+                    worst_tab_w,
+                    cap_w,
+                    left_stub_w,
+                    right_stub_w,
+                    capsule_chrome_w,
+                    look.tab_gap_px,
+                    stub_gap,
+                );
+                let active_offset = active_tab_idx
+                    .and_then(|idx| idx.checked_sub(group.tabs.start))
+                    .filter(|&off| off < group_entries.len())
+                    .unwrap_or(0);
+                let window =
+                    local_expand_window(group_entries.len(), active_offset, choice.radius());
+
+                let mut capsule_children = Vec::with_capacity(window.len() + 2);
+                if window.start == 0 {
+                    capsule_children.push(make_local_expand_stub(
+                        &font,
+                        &look,
+                        cap_label,
+                        group_idx,
+                        None,
+                        stub_gap,
+                        bar_bg,
+                        popup_bg,
+                        popup_cell_bg,
+                        &colors,
+                    ));
+                } else {
+                    let left_range = group.tabs.start..(group.tabs.start + window.start);
+                    let left_label = format_stub_label(
+                        Some(&group.label),
+                        &left_range,
+                        &[],
+                        2,
+                        StubDirection::Left,
+                        show_index,
+                        zero_based,
+                    );
+                    capsule_children.push(make_local_expand_stub(
+                        &font,
+                        &look,
+                        left_label,
+                        group_idx,
+                        Some(false),
+                        stub_gap,
+                        bar_bg,
+                        popup_bg,
+                        popup_cell_bg,
+                        &colors,
+                    ));
+                }
+
+                let has_right_stub = window.end < group_entries.len();
+                for offset in window.clone() {
+                    let (tab_idx, active, entry) = &group_entries[offset];
+                    let is_last_visible = offset + 1 == window.end;
+                    let right_gap = if !is_last_visible {
+                        look.tab_gap_px
+                    } else if has_right_stub {
+                        stub_gap
+                    } else {
+                        0.
+                    };
+                    capsule_children.push(make_member_elem(*tab_idx, *active, entry, right_gap));
+                }
+
+                if has_right_stub {
+                    let right_range = (group.tabs.start + window.end)..group.tabs.end;
+                    let right_label = format_stub_label(
+                        None,
+                        &right_range,
+                        &[],
+                        2,
+                        StubDirection::Right,
+                        show_index,
+                        zero_based,
+                    );
+                    capsule_children.push(make_local_expand_stub(
+                        &font,
+                        &look,
+                        right_label,
+                        group_idx,
+                        Some(true),
+                        0.,
+                        bar_bg,
+                        popup_bg,
+                        popup_cell_bg,
+                        &colors,
+                    ));
+                }
+
+                let inner_capsule = Element::new(&font, ElementContent::Children(capsule_children))
+                    .vertical_align(VerticalAlign::Top)
+                    .margin(BoxDimension::new(Dimension::Pixels(0.)))
+                    .padding(pixel_box(PixelDimension {
+                        left: inner_pad_x,
+                        right: inner_pad_x,
+                        top: 0.,
+                        bottom: 0.,
+                    }))
+                    .border(BoxDimension::new(Dimension::Pixels(0.)))
+                    .border_corners(look.popup_corners_inset(capsule_height, TAB_BORDER))
+                    .colors(ElementColors {
+                        border: BorderColor::new(popup_bg),
+                        bg: popup_bg.into(),
+                        text: bar_colors.text.clone(),
+                    });
+                let outer_capsule =
+                    Element::new(&font, ElementContent::Children(vec![inner_capsule]))
+                        .vertical_align(look.vertical_align())
+                        .margin(look.group_margin())
+                        .padding(pixel_box(PixelDimension {
+                            left: outer_pad_x,
+                            right: outer_pad_x,
+                            top: TAB_BORDER,
+                            bottom: TAB_BORDER,
+                        }))
+                        .border(BoxDimension::new(Dimension::Pixels(0.)))
+                        .border_corners(look.popup_corners(capsule_height))
+                        .colors(ElementColors {
+                            border: BorderColor::new(popup_border),
+                            bg: popup_border.into(),
+                            text: bar_colors.text.clone(),
+                        });
+                left_eles[slot_idx] = outer_capsule;
+            }
+        }
+
+        let mut children = vec![];
+
+        if !left_status.is_empty() {
+            children.push(
+                Element::new(&font, ElementContent::Children(left_status))
+                    .colors(bar_colors.clone()),
+            );
+        }
 
         children.push(
             Element::new(&font, ElementContent::Children(left_eles))
@@ -1390,8 +1995,6 @@ impl crate::TermWindow {
             .min_height(Some(Dimension::Pixels(tab_bar_height)))
             .vertical_align(look.vertical_align())
             .colors(bar_colors.clone());
-
-        let border = self.get_os_border();
 
         let mut computed = self.compute_element(
             &LayoutContext {
@@ -1423,20 +2026,29 @@ impl crate::TermWindow {
         // The open popup: the group's tabs, drawn by the same element code as
         // the bar's tabs, in a box of the bar's color with the style's
         // corners, next to the group's item, with a point aimed at it.
+        let open_popup_scroll = self
+            .get_modal()
+            .and_then(|modal| {
+                modal
+                    .downcast_ref::<tabgrouppopup::TabGroupPopup>()
+                    .map(|p| p.initial_scroll)
+            })
+            .unwrap_or(tabgrouppopup::PopupInitialScroll::Top);
         let open_group = self.open_popup_tab().and_then(|open| {
             let group_idx = self.tab_bar.folded_group_of(open)?;
-            let anchor = computed.ui_items().into_iter().find(|item| {
-                matches!(item.item_type,
-                    UIItemType::TabBar(TabBarItem::TabGroup { group_idx: g, .. }) if g == group_idx)
-            })?;
+            let ui_items = computed.ui_items();
+            let anchor = find_group_popup_anchor(
+                &ui_items,
+                group_idx,
+                &self.tab_bar.folded()[group_idx].tabs,
+                open_popup_scroll,
+            )?;
             Some((group_idx, anchor))
         });
         let popup = match open_group {
             Some((group_idx, anchor)) => {
                 let group = &self.tab_bar.folded()[group_idx];
-                let active_tab = mux::Mux::get()
-                    .get_window(self.mux_window_id)
-                    .map(|window| window.get_active_tab_idx());
+                let active_tab = active_tab_idx;
                 let (popup_bg, popup_border, popup_cell_bg) = popup_chrome_colors(bar_bg, &colors);
                 let hover_fg = colors.inactive_tab_hover().fg_color.to_linear();
                 let cell_width = metrics.cell_size.width as f32;
@@ -1531,7 +2143,7 @@ impl crate::TermWindow {
                 let (popup_box, pointer_inset) = if total_inline_width <= max_inline_content_w {
                     if let Some(modal) = self.get_modal() {
                         if let Some(popup) = modal.downcast_ref::<tabgrouppopup::TabGroupPopup>() {
-                            popup.set_scroll_bounds(0);
+                            popup.resolve_scroll_row(0, None, 1);
                         }
                     }
                     let inner_popup = Element::new(&font, ElementContent::Children(inline_entries))
@@ -1603,10 +2215,17 @@ impl crate::TermWindow {
                         min_col_w,
                         preferred_col_w,
                     );
+                    let active_row = group_entries
+                        .iter()
+                        .position(|(_, active, _)| *active)
+                        .map(|idx| idx / plan.cols);
                     let scroll_row = if let Some(modal) = self.get_modal() {
                         if let Some(popup) = modal.downcast_ref::<tabgrouppopup::TabGroupPopup>() {
-                            popup.set_scroll_bounds(plan.max_scroll_row);
-                            popup.scroll_row()
+                            popup.resolve_scroll_row(
+                                plan.max_scroll_row,
+                                active_row,
+                                plan.visible_rows,
+                            )
                         } else {
                             0
                         }
@@ -2556,5 +3175,157 @@ mod test {
 
         // Unchanged when already within budget.
         assert_eq!(truncate_line_to_cells(&ascii, 20).as_str(), ascii.as_str());
+    }
+
+    #[test]
+    fn plan_local_expand_radius_scales_down_from_all_to_radius_zero() {
+        // Small folder (3 tabs) expands all when budget allows, drops to Radius(0) when tight.
+        let small_all =
+            local_expand_worst_width(3, LocalExpandChoice::All, 100., 70., 120., 100., 8., 4., 4.);
+        assert_eq!(
+            plan_local_expand_radius(3, small_all, 100., 70., 120., 100., 8., 4., 4.),
+            LocalExpandChoice::All
+        );
+        assert_eq!(
+            plan_local_expand_radius(3, small_all - 1., 100., 70., 120., 100., 8., 4., 4.),
+            LocalExpandChoice::Radius(0)
+        );
+
+        // Large folder (14 tabs) caps at Radius(2) even on a wide bar, then steps down to 1 and 0.
+        let r2_w = local_expand_worst_width(
+            14,
+            LocalExpandChoice::Radius(2),
+            100.,
+            70.,
+            120.,
+            100.,
+            8.,
+            4.,
+            4.,
+        );
+        let r1_w = local_expand_worst_width(
+            14,
+            LocalExpandChoice::Radius(1),
+            100.,
+            70.,
+            120.,
+            100.,
+            8.,
+            4.,
+            4.,
+        );
+        assert!(r2_w > r1_w);
+        assert_eq!(
+            plan_local_expand_radius(14, 5000., 100., 70., 120., 100., 8., 4., 4.),
+            LocalExpandChoice::Radius(2)
+        );
+        assert_eq!(
+            plan_local_expand_radius(14, r2_w, 100., 70., 120., 100., 8., 4., 4.),
+            LocalExpandChoice::Radius(2)
+        );
+        assert_eq!(
+            plan_local_expand_radius(14, r2_w - 1., 100., 70., 120., 100., 8., 4., 4.),
+            LocalExpandChoice::Radius(1)
+        );
+        assert_eq!(
+            plan_local_expand_radius(14, r1_w - 1., 100., 70., 120., 100., 8., 4., 4.),
+            LocalExpandChoice::Radius(0)
+        );
+    }
+
+    #[test]
+    fn find_group_popup_anchor_prefers_group_then_matching_stub_then_active_tab() {
+        let mk = |x: usize, item_type: UIItemType| UIItem {
+            x,
+            y: 0,
+            width: 50,
+            height: 20,
+            item_type,
+        };
+        let left_stub = mk(
+            10,
+            UIItemType::TabBar(TabBarItem::TabGroupStub {
+                group_idx: 2,
+                scroll_to_end: Some(false),
+            }),
+        );
+        let right_stub = mk(
+            200,
+            UIItemType::TabBar(TabBarItem::TabGroupStub {
+                group_idx: 2,
+                scroll_to_end: Some(true),
+            }),
+        );
+        let active_member = mk(
+            100,
+            UIItemType::TabBar(TabBarItem::Tab {
+                tab_idx: 6,
+                active: true,
+            }),
+        );
+        let expanded = vec![left_stub.clone(), active_member.clone(), right_stub.clone()];
+
+        assert_eq!(
+            find_group_popup_anchor(
+                &expanded,
+                2,
+                &(4..10),
+                tabgrouppopup::PopupInitialScroll::Top
+            )
+            .map(|i| i.x),
+            Some(10)
+        );
+        assert_eq!(
+            find_group_popup_anchor(
+                &expanded,
+                2,
+                &(4..10),
+                tabgrouppopup::PopupInitialScroll::Bottom
+            )
+            .map(|i| i.x),
+            Some(200)
+        );
+        // Active scroll with no header cap falls back to an available stub for the group.
+        assert_eq!(
+            find_group_popup_anchor(
+                &expanded,
+                2,
+                &(4..10),
+                tabgrouppopup::PopupInitialScroll::Active
+            )
+            .map(|i| i.x),
+            Some(10)
+        );
+        // With no stubs, falls back to the active member tab in the group.
+        assert_eq!(
+            find_group_popup_anchor(
+                &[active_member],
+                2,
+                &(4..10),
+                tabgrouppopup::PopupInitialScroll::Active
+            )
+            .map(|i| i.x),
+            Some(100)
+        );
+        // Folded group takes priority whenever present.
+        let folded = mk(
+            5,
+            UIItemType::TabBar(TabBarItem::TabGroup {
+                group_idx: 2,
+                active: false,
+            }),
+        );
+        let mut with_folded = expanded;
+        with_folded.push(folded);
+        assert_eq!(
+            find_group_popup_anchor(
+                &with_folded,
+                2,
+                &(4..10),
+                tabgrouppopup::PopupInitialScroll::Bottom
+            )
+            .map(|i| i.x),
+            Some(5)
+        );
     }
 }

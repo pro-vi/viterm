@@ -12,7 +12,7 @@ use termwiz::escape::csi::Sgr;
 use termwiz::escape::parser::Parser;
 use termwiz::escape::{Action, ControlCode, CSI};
 use termwiz::surface::SEQ_ZERO;
-use termwiz_funcs::{format_as_escapes, FormatColor, FormatItem};
+use termwiz_funcs::{format_as_escapes, truncate_right, FormatColor, FormatItem};
 use wezterm_term::{Line, Progress};
 use window::{IntegratedTitleButton, IntegratedTitleButtonAlignment, IntegratedTitleButtonStyle};
 
@@ -44,6 +44,13 @@ pub enum TabBarItem {
         group_idx: usize,
         active: bool,
     },
+    /// A collapsed overflow stub or folder cap inside an inline-expanded tab
+    /// group. Clicking it opens the full group popup; `scroll_to_end` targets
+    /// the start (`Some(false)`), end (`Some(true)`), or active tab (`None`).
+    TabGroupStub {
+        group_idx: usize,
+        scroll_to_end: Option<bool>,
+    },
     NewTabButton,
     WindowButton(IntegratedTitleButton),
 }
@@ -64,6 +71,120 @@ pub struct FoldedTabGroup {
     /// The ids of the tabs in `tabs`, which name the group while tabs move.
     pub ids: Vec<TabId>,
     pub titles: Vec<Line>,
+    /// Display label from the group's spec, used for inline expansion headers
+    /// and collapsed neighbor stubs.
+    pub label: String,
+}
+
+/// Which side of an inline-expanded tab group a stub represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StubDirection {
+    Left,
+    Right,
+    Header,
+}
+
+/// The subrange of offsets within a `len`-tab group to show inline around
+/// `active_offset`. `radius = None` shows all tabs; `Some(r)` shows up to
+/// `2 * r + 1` tabs, borrowing slots inward from the opposite side when near
+/// an edge so edge tabs stay as informative as middle tabs.
+pub fn local_expand_window(
+    len: usize,
+    active_offset: usize,
+    radius: Option<usize>,
+) -> Range<usize> {
+    if len == 0 {
+        return 0..0;
+    }
+    let Some(rad) = radius else {
+        return 0..len;
+    };
+    let active = active_offset.min(len - 1);
+    let want = rad.saturating_mul(2).saturating_add(1).min(len);
+    let mut start = active.saturating_sub(rad);
+    let mut end = (active.saturating_add(rad).saturating_add(1)).min(len);
+    while end - start < want {
+        if start > 0 {
+            start -= 1;
+        } else if end < len {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    start..end
+}
+
+fn shorten_stub_label(label: &str, max_cells: usize) -> String {
+    if unicode_column_width(label, None) <= max_cells {
+        return label.to_string();
+    }
+    format!(
+        "{}\u{2026}",
+        truncate_right(label, max_cells.saturating_sub(1))
+    )
+}
+
+/// Formats a collapsed stub or folder header label inside an inline-expanded
+/// tab group. Hidden ranges keep up to `max_marks` priority-ordered attention
+/// marks and append `+N` whenever additional marks are omitted so urgent
+/// statuses are never silently dropped.
+pub fn format_stub_label(
+    label: Option<&str>,
+    range: &Range<usize>,
+    marks: &[(usize, &str)],
+    max_marks: usize,
+    dir: StubDirection,
+    show_index: bool,
+    zero_based: bool,
+) -> String {
+    let base = if zero_based { 0 } else { 1 };
+    match dir {
+        StubDirection::Header => {
+            let short = shorten_stub_label(label.unwrap_or(""), 12);
+            if short.is_empty() {
+                " \u{25be} ".to_string()
+            } else {
+                format!(" {short} \u{25be} ")
+            }
+        }
+        StubDirection::Left | StubDirection::Right => {
+            let mut parts: Vec<String> = Vec::new();
+            if dir == StubDirection::Left {
+                parts.push("\u{25c0}".to_string());
+                if let Some(lbl) = label.filter(|s| !s.is_empty()) {
+                    parts.push(shorten_stub_label(lbl, 10));
+                }
+            }
+            if show_index && !range.is_empty() {
+                let first = range.start + base;
+                let last = range.end - 1 + base;
+                if first == last {
+                    parts.push(format!("{first}"));
+                } else {
+                    parts.push(format!("{first}\u{2013}{last}"));
+                }
+            } else if !range.is_empty() {
+                parts.push(format!("+{}", range.len()));
+            }
+            let shown = marks.len().min(max_marks);
+            for &(tab_idx, glyph) in &marks[..shown] {
+                if show_index {
+                    parts.push(format!("{}{}", tab_idx + base, glyph));
+                } else {
+                    parts.push(glyph.to_string());
+                }
+            }
+            let dropped = marks.len().saturating_sub(shown);
+            if dropped > 0 {
+                parts.push(format!("+{dropped}"));
+            }
+            if dir == StubDirection::Right {
+                parts.push("\u{25b6}".to_string());
+            }
+            format!(" {} ", parts.join(" "))
+        }
+    }
 }
 
 impl FoldedTabGroup {
@@ -724,6 +845,7 @@ impl TabBarState {
                     tabs: range.clone(),
                     ids: tab_ids[range.clone()].to_vec(),
                     titles,
+                    label: groups[group_idx].label.clone(),
                 });
                 line.append_line(group_line, SEQ_ZERO);
                 x += width;
@@ -1176,5 +1298,81 @@ mod test {
             .count();
         assert_eq!(tabs_drawn, 4);
         assert!(bar.folded().is_empty());
+    }
+
+    #[test]
+    fn local_expand_window_centers_and_borrows_slots_at_edges() {
+        assert_eq!(local_expand_window(0, 0, Some(1)), 0..0);
+        assert_eq!(local_expand_window(3, 1, None), 0..3);
+        // Middle of 14-tab group with radius 2 -> 5 centered tabs.
+        assert_eq!(local_expand_window(14, 7, Some(2)), 5..10);
+        // Start edge borrows rightward so 5 tabs still show.
+        assert_eq!(local_expand_window(14, 0, Some(2)), 0..5);
+        assert_eq!(local_expand_window(14, 1, Some(2)), 0..5);
+        // End edge borrows leftward so 5 tabs still show.
+        assert_eq!(local_expand_window(14, 13, Some(2)), 9..14);
+        assert_eq!(local_expand_window(14, 12, Some(2)), 9..14);
+        // Radius 0 shows only the active tab.
+        assert_eq!(local_expand_window(14, 6, Some(0)), 6..7);
+        // Radius larger than group clamps to whole group.
+        assert_eq!(local_expand_window(3, 1, Some(2)), 0..3);
+    }
+
+    #[test]
+    fn format_stub_label_preserves_marks_and_overflow_count() {
+        assert_eq!(
+            format_stub_label(
+                Some("viterm"),
+                &(0..0),
+                &[],
+                2,
+                StubDirection::Header,
+                true,
+                false
+            ),
+            " viterm \u{25be} "
+        );
+        assert_eq!(
+            format_stub_label(
+                Some("glass-bead-game"),
+                &(1..7),
+                &[(4, "!"), (5, "\u{2713}"), (6, "\u{2691}")],
+                2,
+                StubDirection::Left,
+                true,
+                false,
+            ),
+            " \u{25c0} glass-bea\u{2026} 2\u{2013}7 5! 6\u{2713} +1 "
+        );
+        // Single hidden tab renders as one number rather than a redundant range.
+        assert_eq!(
+            format_stub_label(None, &(14..15), &[], 2, StubDirection::Right, true, false),
+            " 15 \u{25b6} "
+        );
+        // Zero-based indexing and hidden tab numbers.
+        assert_eq!(
+            format_stub_label(
+                None,
+                &(0..3),
+                &[(1, "!")],
+                2,
+                StubDirection::Right,
+                true,
+                true
+            ),
+            " 0\u{2013}2 1! \u{25b6} "
+        );
+        assert_eq!(
+            format_stub_label(
+                None,
+                &(0..3),
+                &[(1, "!")],
+                2,
+                StubDirection::Right,
+                false,
+                false
+            ),
+            " +3 ! \u{25b6} "
+        );
     }
 }

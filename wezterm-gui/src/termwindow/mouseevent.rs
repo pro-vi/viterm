@@ -525,6 +525,12 @@ impl super::TermWindow {
                 TabBarItem::TabGroup { group_idx, .. } => {
                     self.click_tab_group(group_idx);
                 }
+                TabBarItem::TabGroupStub {
+                    group_idx,
+                    scroll_to_end,
+                } => {
+                    self.click_tab_group_stub(group_idx, scroll_to_end);
+                }
                 TabBarItem::NewTabButton { .. } => {
                     self.do_new_tab_button_click(MousePress::Left);
                 }
@@ -579,13 +585,16 @@ impl super::TermWindow {
                     self.do_new_tab_button_click(MousePress::Middle);
                 }
                 TabBarItem::TabGroup { .. }
+                | TabBarItem::TabGroupStub { .. }
                 | TabBarItem::None
                 | TabBarItem::LeftStatus
                 | TabBarItem::RightStatus
                 | TabBarItem::WindowButton(_) => {}
             },
             WMEK::Press(MousePress::Right) => match item {
-                TabBarItem::Tab { .. } | TabBarItem::TabGroup { .. } => {
+                TabBarItem::Tab { .. }
+                | TabBarItem::TabGroup { .. }
+                | TabBarItem::TabGroupStub { .. } => {
                     self.show_tab_navigator();
                 }
                 TabBarItem::NewTabButton { .. } => {
@@ -613,6 +622,7 @@ impl super::TermWindow {
                 TabBarItem::WindowButton(_)
                 | TabBarItem::Tab { .. }
                 | TabBarItem::TabGroup { .. }
+                | TabBarItem::TabGroupStub { .. }
                 | TabBarItem::NewTabButton { .. } => {}
             },
             WMEK::VertWheel(n) => {

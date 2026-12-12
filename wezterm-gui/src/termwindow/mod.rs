@@ -1975,10 +1975,11 @@ impl TermWindow {
             .unwrap_or(tab_idx)
     }
 
-    /// Clicking a folded group in the tab bar: closes the popup when this
-    /// group's popup is already open; otherwise switches to the group's last
-    /// active tab and opens its popup with the pane visually unfocused until
-    /// clicked (or closed with Escape).
+    /// Clicking a folded group in the tab bar: when `tab_group_expand_active`
+    /// is enabled, activates the group's last-active tab with the pane focused
+    /// so the group expands inline in the tab bar. Otherwise closes an open
+    /// popup for this group or activates the last-active tab and opens its
+    /// popup with the pane unfocused.
     pub fn click_tab_group(&mut self, group_idx: usize) {
         let (ids, target_idx) = match (
             self.tab_bar.folded().get(group_idx),
@@ -1995,12 +1996,43 @@ impl TermWindow {
             return;
         }
         self.activate_tab(target_idx as isize).ok();
+        if self.config.tab_group_expand_active {
+            return;
+        }
         if let Some(pane) = self.get_active_pane_or_overlay() {
             pane.focus_changed(false);
         }
         if let Some(&tab_id) = ids.first() {
             self.set_modal(Rc::new(
                 tabgrouppopup::TabGroupPopup::new(tab_id).with_unfocused_pane(true),
+            ));
+            self.invalidate_fancy_tab_bar();
+        }
+    }
+
+    /// Clicking a collapsed stub or folder cap inside an inline-expanded tab
+    /// group: toggles the full group popup, scrolling overflowing grids to the
+    /// stub's side (`Some(false)` = top, `Some(true)` = bottom, `None` = active).
+    pub fn click_tab_group_stub(&mut self, group_idx: usize, scroll_to_end: Option<bool>) {
+        let ids = match self.tab_bar.folded().get(group_idx) {
+            Some(group) => group.ids.clone(),
+            None => return,
+        };
+        if self
+            .open_popup_tab()
+            .map_or(false, |open| ids.contains(&open))
+        {
+            self.close_tab_group_popup();
+            return;
+        }
+        let initial_scroll = match scroll_to_end {
+            Some(false) => tabgrouppopup::PopupInitialScroll::Top,
+            Some(true) => tabgrouppopup::PopupInitialScroll::Bottom,
+            None => tabgrouppopup::PopupInitialScroll::Active,
+        };
+        if let Some(&tab_id) = ids.first() {
+            self.set_modal(Rc::new(
+                tabgrouppopup::TabGroupPopup::new(tab_id).with_initial_scroll(initial_scroll),
             ));
             self.invalidate_fancy_tab_bar();
         }
