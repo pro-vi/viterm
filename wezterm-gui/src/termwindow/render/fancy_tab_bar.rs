@@ -1166,6 +1166,88 @@ pub fn plan_local_expand_radius(
     LocalExpandChoice::Radius(0)
 }
 
+/// Picks the attention tint color for a collapsed stub covering `range`.
+/// Prefers the highest-priority marked member in `marks` (ordered by caller
+/// priority) that carries an explicit title background color distinct from the
+/// bare bar and default inactive tab fill, falling back to the first tinted
+/// hidden member in `range`.
+fn pick_stub_tint_color(
+    titles: &[Line],
+    group_start: usize,
+    range: &std::ops::Range<usize>,
+    marks: &[(usize, &str)],
+    palette: &ColorPalette,
+    bar_bg: LinearRgba,
+    inactive_bg: LinearRgba,
+) -> Option<LinearRgba> {
+    let color_for = |tab_idx: usize| -> Option<LinearRgba> {
+        let offset = tab_idx.checked_sub(group_start)?;
+        let title = titles.get(offset)?;
+        title
+            .visible_cells()
+            .find_map(|c| match c.attrs().background() {
+                ColorAttribute::Default => None,
+                col => {
+                    let linear = palette.resolve_bg(col).to_linear();
+                    (linear != bar_bg && linear != inactive_bg).then_some(linear)
+                }
+            })
+    };
+    for &(tab_idx, _) in marks {
+        if range.contains(&tab_idx) {
+            if let Some(color) = color_for(tab_idx) {
+                return Some(color);
+            }
+        }
+    }
+    for tab_idx in range.clone() {
+        if let Some(color) = color_for(tab_idx) {
+            return Some(color);
+        }
+    }
+    None
+}
+
+/// Resolves `(bg, fg, hover_bg, hover_fg)` for an inline-expand stub chip,
+/// honoring `TitleBackgroundPaint::Fill` (tints the chip surface) and
+/// `TitleBackgroundPaint::Text` (keeps the neutral chip surface and tints text).
+fn stub_surface_colors(
+    tint: Option<LinearRgba>,
+    paint_mode: TitleBackgroundPaint,
+    bar_bg: LinearRgba,
+    popup_bg: LinearRgba,
+    popup_cell_bg: LinearRgba,
+    colors: &TabBarColors,
+) -> (LinearRgba, LinearRgba, LinearRgba, LinearRgba) {
+    let hover_fg = colors.inactive_tab_hover().fg_color.to_linear();
+    let neutral_bg = lerp_linear(bar_bg, popup_bg, 0.35);
+    let (stub_bg, stub_fg) = match (tint, paint_mode) {
+        (Some(bg), TitleBackgroundPaint::Fill) => (bg, popup_sibling_fg(bg, hover_fg)),
+        (Some(fg), TitleBackgroundPaint::Text) => {
+            (neutral_bg, lift_contrast(fg, neutral_bg, hover_fg, 5.5))
+        }
+        (None, _) => (
+            neutral_bg,
+            lift_contrast(
+                colors.inactive_tab().fg_color.to_linear(),
+                neutral_bg,
+                hover_fg,
+                5.5,
+            ),
+        ),
+    };
+    let hover_bg = match (tint, paint_mode) {
+        (Some(bg), TitleBackgroundPaint::Fill) => lift_contrast(bg, bg, hover_fg, 1.15),
+        _ => lift_contrast(popup_cell_bg, popup_bg, hover_fg, 1.2),
+    };
+    let hover_text = match (tint, paint_mode) {
+        (Some(fg), TitleBackgroundPaint::Text) => lift_contrast(fg, hover_bg, hover_fg, 7.0),
+        (Some(_), TitleBackgroundPaint::Fill) => lift_contrast(hover_fg, hover_bg, hover_fg, 9.0),
+        (None, _) => lift_contrast(hover_fg, hover_bg, hover_fg, 8.0),
+    };
+    (stub_bg, stub_fg, hover_bg, hover_text)
+}
+
 /// Builds a clickable stub or folder header chip inside an inline-expanded
 /// tab group capsule.
 #[allow(clippy::too_many_arguments)]
@@ -1176,21 +1258,15 @@ fn make_local_expand_stub(
     group_idx: usize,
     scroll_to_end: Option<bool>,
     right_gap: f32,
+    tint: Option<LinearRgba>,
+    paint_mode: TitleBackgroundPaint,
     bar_bg: LinearRgba,
     popup_bg: LinearRgba,
     popup_cell_bg: LinearRgba,
     colors: &TabBarColors,
 ) -> Element {
-    let hover_fg = colors.inactive_tab_hover().fg_color.to_linear();
-    let stub_bg = lerp_linear(bar_bg, popup_bg, 0.35);
-    let stub_fg = lift_contrast(
-        colors.inactive_tab().fg_color.to_linear(),
-        stub_bg,
-        hover_fg,
-        5.5,
-    );
-    let hover_bg = lift_contrast(popup_cell_bg, popup_bg, hover_fg, 1.2);
-    let hover_text = lift_contrast(hover_fg, hover_bg, hover_fg, 8.0);
+    let (stub_bg, stub_fg, hover_bg, hover_text) =
+        stub_surface_colors(tint, paint_mode, bar_bg, popup_bg, popup_cell_bg, colors);
     let pad_x = look.stub_padding_x();
 
     Element::new(font, ElementContent::Text(label))
@@ -2153,6 +2229,8 @@ impl crate::TermWindow {
                 group_idx,
                 None,
                 0.,
+                None,
+                style.title_background_paints,
                 bar_bg,
                 popup_bg,
                 popup_cell_bg,
@@ -2187,6 +2265,8 @@ impl crate::TermWindow {
                 group_idx,
                 Some(false),
                 0.,
+                None,
+                style.title_background_paints,
                 bar_bg,
                 popup_bg,
                 popup_cell_bg,
@@ -2208,6 +2288,8 @@ impl crate::TermWindow {
                 group_idx,
                 Some(true),
                 0.,
+                None,
+                style.title_background_paints,
                 bar_bg,
                 popup_bg,
                 popup_cell_bg,
@@ -2252,6 +2334,7 @@ impl crate::TermWindow {
                 .unwrap_or(0);
             let window = local_expand_window(group_entries.len(), active_offset, choice.radius());
 
+            let inactive_bg = colors.inactive_tab().bg_color.to_linear();
             let has_right_stub = window.end < group_entries.len();
             let mut capsule_children = Vec::with_capacity(window.len() + 2);
             if window.start == 0 {
@@ -2263,6 +2346,8 @@ impl crate::TermWindow {
                         group_idx,
                         None,
                         stub_gap,
+                        None,
+                        style.title_background_paints,
                         bar_bg,
                         popup_bg,
                         popup_cell_bg,
@@ -2286,6 +2371,15 @@ impl crate::TermWindow {
                     show_index,
                     zero_based,
                 );
+                let left_tint = pick_stub_tint_color(
+                    &group.titles,
+                    group.tabs.start,
+                    &left_range,
+                    &left_marks,
+                    palette,
+                    bar_bg,
+                    inactive_bg,
+                );
                 capsule_children.push(make_local_expand_stub(
                     &font,
                     &look,
@@ -2293,6 +2387,8 @@ impl crate::TermWindow {
                     group_idx,
                     Some(false),
                     stub_gap,
+                    left_tint,
+                    style.title_background_paints,
                     bar_bg,
                     popup_bg,
                     popup_cell_bg,
@@ -2330,6 +2426,15 @@ impl crate::TermWindow {
                     show_index,
                     zero_based,
                 );
+                let right_tint = pick_stub_tint_color(
+                    &group.titles,
+                    group.tabs.start,
+                    &right_range,
+                    &right_marks,
+                    palette,
+                    bar_bg,
+                    inactive_bg,
+                );
                 capsule_children.push(make_local_expand_stub(
                     &font,
                     &look,
@@ -2337,6 +2442,8 @@ impl crate::TermWindow {
                     group_idx,
                     Some(true),
                     0.,
+                    right_tint,
+                    style.title_background_paints,
                     bar_bg,
                     popup_bg,
                     popup_cell_bg,
@@ -4375,5 +4482,91 @@ mod test {
         with_folded.push(folded);
         let folded_anchor = find_group_popup_anchor(&with_folded, 2, &(4..10)).unwrap();
         assert_eq!((folded_anchor.x, folded_anchor.width), (5, 50));
+    }
+
+    #[test]
+    fn pick_stub_tint_color_and_surface_colors_follow_marks_and_paint_mode() {
+        use termwiz::color::SrgbaTuple;
+        let palette = ColorPalette::default();
+        let bar_rgb = SrgbaTuple::from_hsla(0., 0., 0.04, 1.);
+        let inactive_rgb = SrgbaTuple::from_hsla(0., 0., 0.06, 1.);
+        let teal = SrgbaTuple(0.05, 0.17, 0.22, 1.);
+        let crimson = SrgbaTuple(0.16, 0.06, 0.10, 1.);
+        let green = SrgbaTuple(0.07, 0.16, 0.12, 1.);
+        let bright_green = SrgbaTuple(0.27, 0.87, 0.70, 1.);
+
+        let mk_title = |bg: Option<SrgbaTuple>| {
+            let mut attrs = CellAttributes::default();
+            if let Some(rgb) = bg {
+                attrs.set_background(ColorAttribute::TrueColorWithDefaultFallback(rgb));
+            }
+            Line::from_text("t", &attrs, SEQ_ZERO, None)
+        };
+        let titles = vec![
+            mk_title(Some(bar_rgb)),
+            mk_title(Some(teal)),
+            mk_title(Some(crimson)),
+            mk_title(Some(green)),
+            mk_title(None),
+        ];
+        let bar_bg = bar_rgb.to_linear();
+        let inactive_bg = inactive_rgb.to_linear();
+
+        // Priority-ordered marks beat earlier-index tinted tabs.
+        assert_eq!(
+            pick_stub_tint_color(
+                &titles,
+                2,
+                &(2..6),
+                &[(4, "!"), (5, "\u{2713}")],
+                &palette,
+                bar_bg,
+                inactive_bg,
+            ),
+            Some(crimson.to_linear())
+        );
+        // Without marks, falls back to the first tinted tab in range (skipping bar_bg).
+        assert_eq!(
+            pick_stub_tint_color(&titles, 2, &(2..6), &[], &palette, bar_bg, inactive_bg),
+            Some(teal.to_linear())
+        );
+        // Untinted-only range returns None.
+        assert_eq!(
+            pick_stub_tint_color(&titles, 2, &(6..7), &[], &palette, bar_bg, inactive_bg),
+            None
+        );
+
+        let colors = TabBarColors::default();
+        let (popup_bg, _, popup_cell_bg) = popup_chrome_colors(bar_bg, &colors);
+        let (neutral_bg, _, _, _) = stub_surface_colors(
+            None,
+            TitleBackgroundPaint::Fill,
+            bar_bg,
+            popup_bg,
+            popup_cell_bg,
+            &colors,
+        );
+        // Fill mode paints the stub background with the tint and keeps legible contrast.
+        let (fill_bg, fill_fg, _, _) = stub_surface_colors(
+            Some(green.to_linear()),
+            TitleBackgroundPaint::Fill,
+            bar_bg,
+            popup_bg,
+            popup_cell_bg,
+            &colors,
+        );
+        assert_eq!(fill_bg, green.to_linear());
+        assert!(contrast_ratio(fill_fg, fill_bg) >= 5.5);
+        // Text mode keeps the neutral stub fill and tints the text.
+        let (text_bg, text_fg, _, _) = stub_surface_colors(
+            Some(bright_green.to_linear()),
+            TitleBackgroundPaint::Text,
+            bar_bg,
+            popup_bg,
+            popup_cell_bg,
+            &colors,
+        );
+        assert_eq!(text_bg, neutral_bg);
+        assert_eq!(text_fg, bright_green.to_linear());
     }
 }
