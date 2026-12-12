@@ -442,51 +442,50 @@ impl crate::TermWindow {
                 quad.set_fg_color(cursor_border_color);
                 quad.set_alt_color_and_mix_value(cursor_border_color_alt, cursor_border_mix);
 
-                // While an input method or a dead key composes text, this quad is
-                // the background of that text, as wide as the text, rather than
-                // the cursor. Ghostty draws no cursor while it shows such text
-                // (as of Ghostty 90c60853de), and its shader keeps the last
-                // cursor it saw; record none here either.
-                if composition_width == 0 {
-                    let block = DrawnCursor {
-                        left: pos_x - gl_x,
-                        top: params.top_pixel_y,
-                        width: (cursor_range.end - cursor_range.start) as f32 * cell_width,
-                        height: cell_height,
-                        style: CURSORSTYLE_BLOCK,
-                        color: cursor_border_color,
-                    };
-                    let line = gl_state
-                        .glyph_cache
-                        .borrow()
-                        .cursor_line_width(&params.render_metrics);
-                    drawn_cursor = Some(match shape {
-                        _ if !draw_basic => DrawnCursor {
-                            style: CURSORSTYLE_LOCK,
-                            ..block
-                        },
-                        CursorShape::BlinkingBar | CursorShape::SteadyBar => DrawnCursor {
-                            width: line,
-                            style: CURSORSTYLE_BAR,
-                            ..block
-                        },
-                        CursorShape::BlinkingUnderline | CursorShape::SteadyUnderline => {
-                            DrawnCursor {
-                                top: block.top + cell_height - line,
-                                height: line,
-                                style: CURSORSTYLE_UNDERLINE,
-                                ..block
-                            }
-                        }
-                        // compute_cell_fg_bg asks for an outline where the cell
-                        // does not show the cursor's colors itself.
-                        CursorShape::BlinkingBlock | CursorShape::SteadyBlock => DrawnCursor {
-                            style: CURSORSTYLE_BLOCK_HOLLOW,
-                            ..block
-                        },
-                        CursorShape::Default => block,
-                    });
-                }
+                let block = DrawnCursor {
+                    left: pos_x - gl_x,
+                    top: params.top_pixel_y,
+                    width: (cursor_range.end - cursor_range.start) as f32 * cell_width,
+                    height: cell_height,
+                    style: CURSORSTYLE_BLOCK,
+                    color: cursor_border_color,
+                    composing: false,
+                };
+                let line = gl_state
+                    .glyph_cache
+                    .borrow()
+                    .cursor_line_width(&params.render_metrics);
+                drawn_cursor = Some(match shape {
+                    // While an input method or a dead key composes text, this
+                    // quad is the background of that text, as wide as the
+                    // text, rather than the cursor.
+                    _ if composition_width > 0 => DrawnCursor {
+                        composing: true,
+                        ..block
+                    },
+                    _ if !draw_basic => DrawnCursor {
+                        style: CURSORSTYLE_LOCK,
+                        ..block
+                    },
+                    CursorShape::BlinkingBar | CursorShape::SteadyBar => DrawnCursor {
+                        width: line,
+                        style: CURSORSTYLE_BAR,
+                        ..block
+                    },
+                    CursorShape::BlinkingUnderline | CursorShape::SteadyUnderline => DrawnCursor {
+                        top: block.top + cell_height - line,
+                        height: line,
+                        style: CURSORSTYLE_UNDERLINE,
+                        ..block
+                    },
+                    // compute_cell_fg_bg asks for an outline where the cell
+                    // does not show the cursor's colors itself.
+                    CursorShape::BlinkingBlock | CursorShape::SteadyBlock => DrawnCursor {
+                        style: CURSORSTYLE_BLOCK_HOLLOW,
+                        ..block
+                    },
+                    CursorShape::Default => block,
+                });
             }
         }
 

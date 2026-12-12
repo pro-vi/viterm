@@ -20,8 +20,14 @@ use window::color::{LinearRgba, SrgbaTuple};
 
 /// Declarations put before the shader. They match the names and types of the
 /// uniforms in Ghostty's prelude, so that a shader written for Ghostty
-/// compiles unchanged. The last member, `wezterm_pane_origin`, is ours: where
-/// the pane's area starts in the window.
+/// compiles unchanged. The members from `wezterm_pane_origin` on are ours:
+/// where the pane's area starts in the window, and the text an input method
+/// or a dead key is composing. Ghostty draws no cursor while such text is
+/// shown, and neither do its cursor inputs here; a shader that wants to light
+/// the composition reads `wezterm_composing` (1 while text is composed), its
+/// box `wezterm_composing_rect` (given like `iCurrentCursor`, and kept after
+/// the composition ends), `wezterm_composing_color`, and
+/// `wezterm_time_composing`, when it last started, changed or ended.
 ///
 /// `iChannelTime` is a constant outside the block. Ghostty never sets it, so
 /// it is zero there too; and in the block it would be read wrongly on Metal:
@@ -62,6 +68,10 @@ layout(set = 0, binding = 0, std140) uniform Globals {
     vec3  iSelectionForegroundColor;
     vec3  iSelectionBackgroundColor;
     vec2  wezterm_pane_origin;
+    float wezterm_time_composing;
+    int   wezterm_composing;
+    vec4  wezterm_composing_rect;
+    vec4  wezterm_composing_color;
 };
 
 const float iChannelTime[4] = float[4](0.0, 0.0, 0.0, 0.0);
@@ -178,7 +188,10 @@ pub struct ShadertoyUniform {
     pub selection_background_color: [f32; 3],
     _pad3: f32,
     pub pane_origin: [f32; 2],
-    _pad4: [f32; 2],
+    pub time_composing: f32,
+    pub composing: i32,
+    pub composing_rect: [f32; 4],
+    pub composing_color: [f32; 4],
 }
 
 /// The cursor as the renderer drew it, in window pixels with y growing
@@ -192,6 +205,10 @@ pub struct DrawnCursor {
     /// One of the `CURSORSTYLE_*` values.
     pub style: i32,
     pub color: LinearRgba,
+    /// What was drawn in the cursor's place is the background of text an
+    /// input method or a dead key is composing, as wide as that text: no
+    /// cursor is shown.
+    pub composing: bool,
 }
 
 /// One pane as drawn in a frame.
@@ -220,6 +237,10 @@ struct PaneState {
     changed: Option<Instant>,
     focused: bool,
     focus_gained: Option<Instant>,
+    composing: bool,
+    composing_rect: [f32; 4],
+    composing_color: [f32; 4],
+    composing_changed: Option<Instant>,
 }
 
 /// How long before now a change that never happened is placed: far enough
@@ -251,11 +272,11 @@ impl ShadertoyInputs {
         }
     }
 
-    /// When a pane's cursor or focus last changed, if any did.
+    /// When a pane's cursor, focus or composed text last changed, if any did.
     pub fn last_change(&self) -> Option<Instant> {
         self.panes
             .values()
-            .flat_map(|state| [state.changed, state.focus_gained])
+            .flat_map(|state| [state.changed, state.focus_gained, state.composing_changed])
             .flatten()
             .max()
     }
@@ -292,12 +313,18 @@ impl ShadertoyInputs {
             .iter()
             .map(|pane| {
                 let [x, y, w, h] = pane.area.map(|v| v as f32);
-                let cursor = pane.cursor.map(|c| {
+                let drawn = pane.cursor.map(|c| {
                     // Ghostty gives the corner with the larger y: the
                     // bottom-left, with y growing downward.
                     let rect = [c.left - x, c.top + c.height - y, c.width, c.height];
-                    (rect, srgb(c.color.to_srgb()), c.style)
+                    (rect, srgb(c.color.to_srgb()), c.style, c.composing)
                 });
+                let cursor = drawn
+                    .filter(|d| !d.3)
+                    .map(|(rect, color, style, _)| (rect, color, style));
+                let composition = drawn
+                    .filter(|d| d.3)
+                    .map(|(rect, color, _, _)| (rect, color));
 
                 let state = self.panes.entry(pane.pane_id).or_insert_with(|| {
                     let (rect, color, style) = cursor.unwrap_or_default();
@@ -311,8 +338,33 @@ impl ShadertoyInputs {
                         changed: None,
                         focused: false,
                         focus_gained: None,
+                        composing: false,
+                        composing_rect: [0.; 4],
+                        composing_color: [0.; 4],
+                        composing_changed: None,
                     }
                 });
+
+                match composition {
+                    Some((rect, color)) => {
+                        if !state.composing
+                            || rect != state.composing_rect
+                            || color != state.composing_color
+                        {
+                            state.composing = true;
+                            state.composing_rect = rect;
+                            state.composing_color = color;
+                            state.composing_changed = Some(now);
+                        }
+                    }
+                    // The box stays where it was, for a shader that animates
+                    // from it to the cursor once the text is committed.
+                    None if state.composing => {
+                        state.composing = false;
+                        state.composing_changed = Some(now);
+                    }
+                    None => {}
+                }
 
                 if let Some((rect, color, style)) = cursor {
                     if rect != state.current || color != state.current_color {
@@ -358,6 +410,10 @@ impl ShadertoyInputs {
                 let [r, g, b, _] = srgb(palette.selection_bg);
                 uniform.selection_background_color = [r, g, b];
                 uniform.pane_origin = [x, y];
+                uniform.time_composing = state.composing_changed.map_or(time - NEVER, seconds);
+                uniform.composing = state.composing as i32;
+                uniform.composing_rect = state.composing_rect;
+                uniform.composing_color = state.composing_color;
                 uniform
             })
             .collect()
@@ -464,6 +520,19 @@ mod test {
                 "wezterm_pane_origin",
                 offset_of!(ShadertoyUniform, pane_origin),
             ),
+            (
+                "wezterm_time_composing",
+                offset_of!(ShadertoyUniform, time_composing),
+            ),
+            ("wezterm_composing", offset_of!(ShadertoyUniform, composing)),
+            (
+                "wezterm_composing_rect",
+                offset_of!(ShadertoyUniform, composing_rect),
+            ),
+            (
+                "wezterm_composing_color",
+                offset_of!(ShadertoyUniform, composing_color),
+            ),
         ];
 
         let theirs: Vec<(&str, usize)> = members
@@ -522,10 +591,64 @@ mod test {
                 height: 20.,
                 style: CURSORSTYLE_BLOCK,
                 color: LinearRgba::with_components(1., 0., 0., 1.),
+                composing: false,
             }),
             focused,
             palette: ColorPalette::default(),
         }
+    }
+
+    /// A frame showing text being composed at `left`, `width` pixels wide.
+    fn composing(id: PaneId, left: f32, width: f32) -> PaneFrame {
+        let mut f = frame(id, left, true);
+        f.cursor = Some(DrawnCursor {
+            width,
+            color: LinearRgba::with_components(0., 0., 1., 1.),
+            composing: true,
+            ..f.cursor.unwrap()
+        });
+        f
+    }
+
+    #[test]
+    fn composed_text_is_not_the_cursor() {
+        let start = Instant::now();
+        let mut inputs = ShadertoyInputs::new(start);
+        inputs.frame_uniforms(&[frame(1, 120., true)], start);
+        let u = inputs.frame_uniforms(&[frame(1, 120., true)], start)[0];
+        assert_eq!(u.composing, 0);
+        assert_eq!(u.time_composing, u.time - NEVER);
+
+        // Composing: the cursor is hidden where it was, and the box is given.
+        let typed = start + Duration::from_millis(100);
+        let u = inputs.frame_uniforms(&[composing(1, 120., 30.)], typed)[0];
+        assert_eq!(u.cursor_visible, 0);
+        assert_eq!(u.current_cursor, [20., 40., 10., 20.]);
+        assert_eq!(u.time_cursor_change, u.time - NEVER);
+        assert_eq!(u.composing, 1);
+        assert_eq!(u.composing_rect, [20., 40., 30., 20.]);
+        assert_eq!(
+            u.composing_color,
+            srgb(LinearRgba::with_components(0., 0., 1., 1.).to_srgb())
+        );
+        assert_eq!(u.time_composing, u.time);
+        assert_eq!(inputs.last_change(), Some(typed));
+
+        // The box grows as more is typed.
+        let more = typed + Duration::from_millis(100);
+        let u = inputs.frame_uniforms(&[composing(1, 120., 50.)], more)[0];
+        assert_eq!(u.composing_rect[2], 50.);
+        assert_eq!(u.time_composing, u.time);
+
+        // Committed: the cursor moves past the text, the box is kept.
+        let committed = more + Duration::from_millis(100);
+        let u = inputs.frame_uniforms(&[frame(1, 160., true)], committed)[0];
+        assert_eq!(u.cursor_visible, 1);
+        assert_eq!(u.previous_cursor[0], 20.);
+        assert_eq!(u.current_cursor[0], 60.);
+        assert_eq!(u.composing, 0);
+        assert_eq!(u.composing_rect, [20., 40., 50., 20.]);
+        assert_eq!(u.time_composing, u.time);
     }
 
     #[test]
