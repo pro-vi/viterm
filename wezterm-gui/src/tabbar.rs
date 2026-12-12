@@ -266,18 +266,31 @@ pub fn format_stub_label(
                     parts.push(shorten_stub_label(lbl, 10));
                 }
             }
-            if show_index && !range.is_empty() {
-                let first = range.start + base;
-                let last = range.end - 1 + base;
-                if first == last {
-                    parts.push(format!("{first}"));
-                } else {
-                    parts.push(format!("{first}\u{2013}{last}"));
-                }
-            } else if !range.is_empty() {
-                parts.push(format!("+{}", range.len()));
-            }
             let shown = marks.len().min(max_marks);
+            let dropped = marks.len().saturating_sub(shown);
+            // When every hidden tab in `range` is already named by a displayed
+            // indexed mark (e.g. a single marked tab `58✓`, or two marked tabs
+            // `58! 59✓`), omit the leading index range so we never repeat `58 58✓`.
+            let all_hidden_named_by_marks = show_index
+                && !range.is_empty()
+                && dropped == 0
+                && shown > 0
+                && range
+                    .clone()
+                    .all(|idx| marks[..shown].iter().any(|&(m, _)| m == idx));
+            if !all_hidden_named_by_marks {
+                if show_index && !range.is_empty() {
+                    let first = range.start + base;
+                    let last = range.end - 1 + base;
+                    if first == last {
+                        parts.push(format!("{first}"));
+                    } else {
+                        parts.push(format!("{first}\u{2013}{last}"));
+                    }
+                } else if !range.is_empty() {
+                    parts.push(format!("+{}", range.len()));
+                }
+            }
             for &(tab_idx, glyph) in &marks[..shown] {
                 if show_index {
                     parts.push(format!("{}{}", tab_idx + base, glyph));
@@ -285,7 +298,6 @@ pub fn format_stub_label(
                     parts.push(glyph.to_string());
                 }
             }
-            let dropped = marks.len().saturating_sub(shown);
             if dropped > 0 {
                 parts.push(format!("+{dropped}"));
             }
@@ -2052,6 +2064,57 @@ mod command_overlay_test {
         assert_eq!(
             format_stub_label(None, &(14..15), &[], 2, StubDirection::Right, true, false),
             " 15 \u{25b6} "
+        );
+        // Single hidden tab with a displayed indexed mark drops the duplicate bare index.
+        assert_eq!(
+            format_stub_label(
+                None,
+                &(57..58),
+                &[(57, "\u{2713}")],
+                2,
+                StubDirection::Right,
+                true,
+                false,
+            ),
+            " 58\u{2713} \u{25b6} "
+        );
+        assert_eq!(
+            format_stub_label(
+                Some("viterm"),
+                &(55..56),
+                &[(55, "!")],
+                2,
+                StubDirection::Left,
+                true,
+                false,
+            ),
+            " \u{25c0} viterm 56! "
+        );
+        // Two hidden tabs both covered by displayed marks drop the redundant range;
+        // when one tab has no mark, the full range stays so hidden tabs stay accounted for.
+        assert_eq!(
+            format_stub_label(
+                None,
+                &(57..59),
+                &[(57, "!"), (58, "\u{2713}")],
+                2,
+                StubDirection::Right,
+                true,
+                false,
+            ),
+            " 58! 59\u{2713} \u{25b6} "
+        );
+        assert_eq!(
+            format_stub_label(
+                None,
+                &(57..59),
+                &[(57, "!")],
+                2,
+                StubDirection::Right,
+                true,
+                false,
+            ),
+            " 58\u{2013}59 58! \u{25b6} "
         );
         // Zero-based indexing and hidden tab numbers.
         assert_eq!(
