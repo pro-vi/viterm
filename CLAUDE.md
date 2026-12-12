@@ -295,6 +295,16 @@ What the VM changes, checked 2026-12-07 with a release build of `build` at
   server in the guest.
 - A time or memory figure measured in the VM compares only with figures
   measured there.
+- A binary replaced at the same path can keep running in its old form in the
+  guest: on 2026-12-11 several runs tested the first build of a GUI after the
+  host had replaced it. Copy the binary (or the app bundle) to a new path for
+  each run.
+- Choose the guest's input method before the GUI starts: on 2026-12-11 a
+  Shift tap, Ctrl-Space and a TIS select call all failed to switch it while the
+  GUI ran.
+- A screen recording can start after a harness's scripted keys have already
+  run (seen 2026-12-12 with `screencapture -v` and keys posted from JXA); check
+  the first frame before trusting a clip.
 
 The harnesses under `fork/` that open a GUI run the same way, as `checks-vm run
 -- <the harness command>`; their configs pick WebGpu when `CHECKS_VM` is set,

@@ -15,6 +15,14 @@ machine and not part of this repo.
 
 `pr-7763-focus-storm` was absorbed by `unit/pr-7871-focus-storm` (carried #7871, not #7763 `44a8f93`).
 
+### `pane-shader-load-off-first-frame`
+
+- side: gui
+- state: proposed
+- needs: a decision that about a second at the first window start after each shader edit or engine install is worth a change to window creation
+- why: built on `unit/glsl-pane-shader`. `load_pane_shader` compiles the GLSL pane shader and builds its pipeline during window creation, before the first frame. On 2026-12-12, on an M5 Max, Metal took about 0.2 s to compile the lantern shader's MSL and 0.8 s to build its pipeline when uncached, and about 0 once cached. Drawing the first frames without the pane shader and swapping it in when its pipeline is ready would remove that wait
+- notes: `2026-12-12-pane-shader-follow-ups.md`
+
 ### `tab-bar-title-memo`
 
 Named `tabbar-title-memo` until 2026-10-02; plans written before then use that name.
