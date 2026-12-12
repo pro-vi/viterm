@@ -1051,7 +1051,7 @@ pub fn local_expand_worst_width(
     };
     let tabs_w = visible as f32 * worst_tab_w + visible.saturating_sub(1) as f32 * tab_gap;
     let ends_w = if visible >= group_len {
-        cap_w + stub_gap
+        0.
     } else if visible + 1 == group_len {
         (left_stub_w + stub_gap).max(cap_w + stub_gap + stub_gap + right_stub_w)
     } else {
@@ -1163,15 +1163,15 @@ fn make_local_expand_stub(
         }))
 }
 
-/// Picks the tab-bar UI item that anchors an open `TabGroupPopup`: the folded
-/// `TabGroup` when collapsed, the matching `TabGroupStub` when inline-expanded
-/// (matching `initial_scroll` so the pointer aims at the clicked stub), or the
-/// active member `Tab` as a final fallback.
+/// Computes the tab-bar UI rect that anchors an open `TabGroupPopup`: the
+/// folded `TabGroup` when collapsed, or the union bounding box of every UI
+/// item belonging to the inline-expanded capsule (its outer frame, stubs, and
+/// visible member tabs) so the popup and its pointer always center over the
+/// whole folder regardless of which part was clicked.
 fn find_group_popup_anchor(
     ui_items: &[UIItem],
     group_idx: usize,
     group_tabs: &std::ops::Range<usize>,
-    initial_scroll: tabgrouppopup::PopupInitialScroll,
 ) -> Option<UIItem> {
     if let Some(item) = ui_items.iter().find(|item| {
         matches!(
@@ -1181,49 +1181,38 @@ fn find_group_popup_anchor(
     }) {
         return Some(item.clone());
     }
-    let want_scroll = match initial_scroll {
-        tabgrouppopup::PopupInitialScroll::Top => Some(false),
-        tabgrouppopup::PopupInitialScroll::Bottom => Some(true),
-        tabgrouppopup::PopupInitialScroll::Active => None,
-    };
-    if let Some(item) = ui_items.iter().find(|item| {
-        matches!(
-            item.item_type,
-            UIItemType::TabBar(TabBarItem::TabGroupStub {
-                group_idx: g,
-                scroll_to_end,
-            }) if g == group_idx && scroll_to_end == want_scroll
-        )
-    }) {
-        return Some(item.clone());
-    }
-    if let Some(item) = ui_items.iter().find(|item| {
-        matches!(
+    let mut union: Option<(usize, usize, usize, usize, UIItemType)> = None;
+    for item in ui_items {
+        let belongs = matches!(
             item.item_type,
             UIItemType::TabBar(TabBarItem::TabGroupStub { group_idx: g, .. }) if g == group_idx
-        )
-    }) {
-        return Some(item.clone());
+        ) || matches!(
+            item.item_type,
+            UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. }) if group_tabs.contains(&tab_idx)
+        );
+        if !belongs {
+            continue;
+        }
+        let x2 = item.x.saturating_add(item.width);
+        let y2 = item.y.saturating_add(item.height);
+        union = Some(match union {
+            None => (item.x, item.y, x2, y2, item.item_type.clone()),
+            Some((min_x, min_y, max_x, max_y, ty)) => (
+                min_x.min(item.x),
+                min_y.min(item.y),
+                max_x.max(x2),
+                max_y.max(y2),
+                ty,
+            ),
+        });
     }
-    ui_items
-        .iter()
-        .find(|item| {
-            matches!(
-                item.item_type,
-                UIItemType::TabBar(TabBarItem::Tab { tab_idx, active: true })
-                    if group_tabs.contains(&tab_idx)
-            )
-        })
-        .or_else(|| {
-            ui_items.iter().find(|item| {
-                matches!(
-                    item.item_type,
-                    UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. })
-                        if group_tabs.contains(&tab_idx)
-                )
-            })
-        })
-        .cloned()
+    union.map(|(min_x, min_y, max_x, max_y, item_type)| UIItem {
+        x: min_x,
+        y: min_y,
+        width: max_x.saturating_sub(min_x),
+        height: max_y.saturating_sub(min_y),
+        item_type,
+    })
 }
 
 const X_BUTTON: &[Poly] = &[
@@ -1844,20 +1833,23 @@ impl crate::TermWindow {
                 let window =
                     local_expand_window(group_entries.len(), active_offset, choice.radius());
 
+                let has_right_stub = window.end < group_entries.len();
                 let mut capsule_children = Vec::with_capacity(window.len() + 2);
                 if window.start == 0 {
-                    capsule_children.push(make_local_expand_stub(
-                        &font,
-                        &look,
-                        cap_label,
-                        group_idx,
-                        None,
-                        stub_gap,
-                        bar_bg,
-                        popup_bg,
-                        popup_cell_bg,
-                        &colors,
-                    ));
+                    if has_right_stub {
+                        capsule_children.push(make_local_expand_stub(
+                            &font,
+                            &look,
+                            cap_label,
+                            group_idx,
+                            None,
+                            stub_gap,
+                            bar_bg,
+                            popup_bg,
+                            popup_cell_bg,
+                            &colors,
+                        ));
+                    }
                 } else {
                     let left_range = group.tabs.start..(group.tabs.start + window.start);
                     let left_label = format_stub_label(
@@ -1883,7 +1875,6 @@ impl crate::TermWindow {
                     ));
                 }
 
-                let has_right_stub = window.end < group_entries.len();
                 for offset in window.clone() {
                     let (tab_idx, active, entry) = &group_entries[offset];
                     let is_last_visible = offset + 1 == window.end;
@@ -1940,6 +1931,10 @@ impl crate::TermWindow {
                     });
                 let outer_capsule =
                     Element::new(&font, ElementContent::Children(vec![inner_capsule]))
+                        .item_type(UIItemType::TabBar(TabBarItem::TabGroupStub {
+                            group_idx,
+                            scroll_to_end: None,
+                        }))
                         .vertical_align(look.vertical_align())
                         .margin(look.group_margin())
                         .padding(pixel_box(PixelDimension {
@@ -2026,14 +2021,6 @@ impl crate::TermWindow {
         // The open popup: the group's tabs, drawn by the same element code as
         // the bar's tabs, in a box of the bar's color with the style's
         // corners, next to the group's item, with a point aimed at it.
-        let open_popup_scroll = self
-            .get_modal()
-            .and_then(|modal| {
-                modal
-                    .downcast_ref::<tabgrouppopup::TabGroupPopup>()
-                    .map(|p| p.initial_scroll)
-            })
-            .unwrap_or(tabgrouppopup::PopupInitialScroll::Top);
         let open_group = self.open_popup_tab().and_then(|open| {
             let group_idx = self.tab_bar.folded_group_of(open)?;
             let ui_items = computed.ui_items();
@@ -2041,7 +2028,6 @@ impl crate::TermWindow {
                 &ui_items,
                 group_idx,
                 &self.tab_bar.folded()[group_idx].tabs,
-                open_popup_scroll,
             )?;
             Some((group_idx, anchor))
         });
@@ -3179,9 +3165,11 @@ mod test {
 
     #[test]
     fn plan_local_expand_radius_scales_down_from_all_to_radius_zero() {
-        // Small folder (3 tabs) expands all when budget allows, drops to Radius(0) when tight.
+        // Small folder (3 tabs) expands all without a header cap when budget allows,
+        // and drops to Radius(0) when tight.
         let small_all =
             local_expand_worst_width(3, LocalExpandChoice::All, 100., 70., 120., 100., 8., 4., 4.);
+        assert_eq!(small_all, 8. + 3. * 100. + 2. * 4.);
         assert_eq!(
             plan_local_expand_radius(3, small_all, 100., 70., 120., 100., 8., 4., 4.),
             LocalExpandChoice::All
@@ -3234,7 +3222,7 @@ mod test {
     }
 
     #[test]
-    fn find_group_popup_anchor_prefers_group_then_matching_stub_then_active_tab() {
+    fn find_group_popup_anchor_unions_expanded_capsule_and_prefers_folded_group() {
         let mk = |x: usize, item_type: UIItemType| UIItem {
             x,
             y: 0,
@@ -3242,18 +3230,18 @@ mod test {
             height: 20,
             item_type,
         };
+        let unrelated = mk(
+            0,
+            UIItemType::TabBar(TabBarItem::Tab {
+                tab_idx: 1,
+                active: false,
+            }),
+        );
         let left_stub = mk(
             10,
             UIItemType::TabBar(TabBarItem::TabGroupStub {
                 group_idx: 2,
                 scroll_to_end: Some(false),
-            }),
-        );
-        let right_stub = mk(
-            200,
-            UIItemType::TabBar(TabBarItem::TabGroupStub {
-                group_idx: 2,
-                scroll_to_end: Some(true),
             }),
         );
         let active_member = mk(
@@ -3263,50 +3251,37 @@ mod test {
                 active: true,
             }),
         );
-        let expanded = vec![left_stub.clone(), active_member.clone(), right_stub.clone()];
+        let sibling_member = mk(
+            150,
+            UIItemType::TabBar(TabBarItem::Tab {
+                tab_idx: 7,
+                active: false,
+            }),
+        );
+        let right_stub = mk(
+            200,
+            UIItemType::TabBar(TabBarItem::TabGroupStub {
+                group_idx: 2,
+                scroll_to_end: Some(true),
+            }),
+        );
+        let expanded = vec![
+            unrelated.clone(),
+            left_stub,
+            active_member.clone(),
+            sibling_member.clone(),
+            right_stub,
+        ];
 
-        assert_eq!(
-            find_group_popup_anchor(
-                &expanded,
-                2,
-                &(4..10),
-                tabgrouppopup::PopupInitialScroll::Top
-            )
-            .map(|i| i.x),
-            Some(10)
-        );
-        assert_eq!(
-            find_group_popup_anchor(
-                &expanded,
-                2,
-                &(4..10),
-                tabgrouppopup::PopupInitialScroll::Bottom
-            )
-            .map(|i| i.x),
-            Some(200)
-        );
-        // Active scroll with no header cap falls back to an available stub for the group.
-        assert_eq!(
-            find_group_popup_anchor(
-                &expanded,
-                2,
-                &(4..10),
-                tabgrouppopup::PopupInitialScroll::Active
-            )
-            .map(|i| i.x),
-            Some(10)
-        );
-        // With no stubs, falls back to the active member tab in the group.
-        assert_eq!(
-            find_group_popup_anchor(
-                &[active_member],
-                2,
-                &(4..10),
-                tabgrouppopup::PopupInitialScroll::Active
-            )
-            .map(|i| i.x),
-            Some(100)
-        );
+        // Spans from left stub (10) to right stub's right edge (250) -> center at 130.
+        let anchor = find_group_popup_anchor(&expanded, 2, &(4..10)).unwrap();
+        assert_eq!((anchor.x, anchor.width), (10, 240));
+
+        // Fully expanded small group with no stubs unions its member tabs cleanly.
+        let stubless = vec![unrelated, active_member, sibling_member];
+        let stubless_anchor = find_group_popup_anchor(&stubless, 2, &(4..10)).unwrap();
+        assert_eq!((stubless_anchor.x, stubless_anchor.width), (100, 100));
+
         // Folded group takes priority whenever present.
         let folded = mk(
             5,
@@ -3317,15 +3292,7 @@ mod test {
         );
         let mut with_folded = expanded;
         with_folded.push(folded);
-        assert_eq!(
-            find_group_popup_anchor(
-                &with_folded,
-                2,
-                &(4..10),
-                tabgrouppopup::PopupInitialScroll::Bottom
-            )
-            .map(|i| i.x),
-            Some(5)
-        );
+        let folded_anchor = find_group_popup_anchor(&with_folded, 2, &(4..10)).unwrap();
+        assert_eq!((folded_anchor.x, folded_anchor.width), (5, 50));
     }
 }

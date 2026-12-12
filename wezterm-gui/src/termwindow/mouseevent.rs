@@ -230,8 +230,25 @@ impl super::TermWindow {
         // toggles that group's popup instead; anywhere else it goes no
         // further, and neither does its release.
         if let WMEK::Press(press) = &event.kind {
-            if self.open_popup_tab().is_some() {
-                match press_on_popup(ui_item.as_ref().map(|item| &item.item_type)) {
+            if let Some(open_tab) = self.open_popup_tab() {
+                let toggles_open_expanded_group = self.config.tab_group_expand_active
+                    && matches!(press, MousePress::Left)
+                    && matches!(
+                        ui_item.as_ref().map(|item| &item.item_type),
+                        Some(UIItemType::TabBar(TabBarItem::Tab {
+                            tab_idx,
+                            active: true,
+                        })) if self
+                            .tab_bar
+                            .folded_group_of(open_tab)
+                            .map_or(false, |g| self.tab_bar.folded()[g].tabs.contains(tab_idx))
+                    );
+                let action = if toggles_open_expanded_group {
+                    PressOnPopup::Keep
+                } else {
+                    press_on_popup(ui_item.as_ref().map(|item| &item.item_type))
+                };
+                match action {
                     PressOnPopup::Keep => {}
                     PressOnPopup::CloseAndAct => self.close_tab_group_popup(),
                     PressOnPopup::CloseOnly => {
@@ -519,7 +536,18 @@ impl super::TermWindow {
     ) {
         match event.kind {
             WMEK::Press(MousePress::Left) => match item {
-                TabBarItem::Tab { tab_idx, .. } => {
+                TabBarItem::Tab { tab_idx, active } => {
+                    if active && self.config.tab_group_expand_active {
+                        if let Some(group_idx) = self
+                            .tab_bar
+                            .folded()
+                            .iter()
+                            .position(|g| g.tabs.contains(&tab_idx))
+                        {
+                            self.click_tab_group_stub(group_idx, None);
+                            return;
+                        }
+                    }
                     self.activate_tab(tab_idx as isize).ok();
                 }
                 TabBarItem::TabGroup { group_idx, .. } => {
