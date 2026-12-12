@@ -21,6 +21,15 @@ use wezterm_term::color::{ColorAttribute, ColorPalette};
 use wezterm_term::{KeyCode, KeyModifiers, MouseEvent};
 use window::color::LinearRgba;
 
+/// Which scroll position a scrollable tab group popup opens at before the user
+/// scrolls it manually.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopupInitialScroll {
+    Top,
+    Bottom,
+    Active,
+}
+
 pub struct TabGroupPopup {
     /// A tab of the group the popup lists. Tab indices change when tabs
     /// move; the id names the group for as long as the tab is in it.
@@ -36,6 +45,11 @@ pub struct TabGroupPopup {
     /// plain typing keys are swallowed until the user picks a sibling, presses
     /// Escape, or clicks the pane.
     pub unfocus_pane: bool,
+    /// Initial vertical scroll target when opening an overflowing grid popup
+    /// (for example from a left or right inline-expand stub).
+    pub initial_scroll: PopupInitialScroll,
+    /// Whether `initial_scroll` has been applied (or overridden by user scroll).
+    scroll_initialized: Cell<bool>,
     /// First visible row when the popup lays out into a scrollable grid.
     scroll_row: Cell<usize>,
     /// Largest valid `scroll_row` from the latest layout pass.
@@ -50,6 +64,8 @@ impl TabGroupPopup {
             marked,
             opened_on,
             unfocus_pane: false,
+            initial_scroll: PopupInitialScroll::Top,
+            scroll_initialized: Cell::new(false),
             scroll_row: Cell::new(0),
             max_scroll_row: Cell::new(0),
             elements: RefCell::new(vec![]),
@@ -58,6 +74,11 @@ impl TabGroupPopup {
 
     pub fn with_unfocused_pane(mut self, unfocus_pane: bool) -> Self {
         self.unfocus_pane = unfocus_pane;
+        self
+    }
+
+    pub fn with_initial_scroll(mut self, initial_scroll: PopupInitialScroll) -> Self {
+        self.initial_scroll = initial_scroll;
         self
     }
 
@@ -75,7 +96,34 @@ impl TabGroupPopup {
         self.scroll_row.set(clamped);
     }
 
+    /// Updates scroll bounds for the current grid layout, applying
+    /// `initial_scroll` once on first layout, and returns the first visible row.
+    pub fn resolve_scroll_row(
+        &self,
+        max_scroll_row: usize,
+        active_row: Option<usize>,
+        visible_rows: usize,
+    ) -> usize {
+        self.max_scroll_row.set(max_scroll_row);
+        if !self.scroll_initialized.get() {
+            let start = initial_scroll_row(
+                self.initial_scroll,
+                max_scroll_row,
+                active_row,
+                visible_rows,
+            );
+            self.scroll_row.set(start);
+            self.scroll_initialized.set(true);
+            start
+        } else {
+            let clamped = self.scroll_row.get().min(max_scroll_row);
+            self.scroll_row.set(clamped);
+            clamped
+        }
+    }
+
     pub fn scroll_by(&self, delta: isize, term_window: &mut TermWindow) -> bool {
+        self.scroll_initialized.set(true);
         let current = self.scroll_row.get();
         let next = clamp_scroll_row(current, delta, self.max_scroll_row.get());
         if next != current {
@@ -88,6 +136,28 @@ impl TabGroupPopup {
         } else {
             false
         }
+    }
+}
+
+/// Computes the starting scroll row for a newly opened grid popup.
+pub fn initial_scroll_row(
+    target: PopupInitialScroll,
+    max_scroll_row: usize,
+    active_row: Option<usize>,
+    visible_rows: usize,
+) -> usize {
+    if max_scroll_row == 0 {
+        return 0;
+    }
+    match target {
+        PopupInitialScroll::Top => 0,
+        PopupInitialScroll::Bottom => max_scroll_row,
+        PopupInitialScroll::Active => active_row
+            .map(|row| {
+                row.saturating_sub(visible_rows.saturating_sub(1))
+                    .min(max_scroll_row)
+            })
+            .unwrap_or(0),
     }
 }
 
@@ -412,7 +482,8 @@ pub enum PressOnPopup {
 pub fn press_on_popup(item: Option<&UIItemType>) -> PressOnPopup {
     match item {
         Some(UIItemType::TabGroupPopup(_))
-        | Some(UIItemType::TabBar(TabBarItem::TabGroup { .. })) => PressOnPopup::Keep,
+        | Some(UIItemType::TabBar(TabBarItem::TabGroup { .. }))
+        | Some(UIItemType::TabBar(TabBarItem::TabGroupStub { .. })) => PressOnPopup::Keep,
         Some(UIItemType::TabBar(_)) | Some(UIItemType::CloseTab(_)) => PressOnPopup::CloseAndAct,
         _ => PressOnPopup::CloseOnly,
     }
@@ -914,5 +985,43 @@ mod test {
             scroll_key_delta(&KeyCode::DownArrow, KeyModifiers::SUPER, 2),
             None
         );
+    }
+
+    #[test]
+    fn initial_scroll_row_targets_top_bottom_and_active_row() {
+        assert_eq!(
+            initial_scroll_row(PopupInitialScroll::Top, 4, Some(9), 6),
+            0
+        );
+        assert_eq!(
+            initial_scroll_row(PopupInitialScroll::Bottom, 4, Some(0), 6),
+            4
+        );
+        assert_eq!(
+            initial_scroll_row(PopupInitialScroll::Active, 4, Some(2), 6),
+            0
+        );
+        assert_eq!(
+            initial_scroll_row(PopupInitialScroll::Active, 4, Some(8), 6),
+            3
+        );
+        assert_eq!(
+            initial_scroll_row(PopupInitialScroll::Bottom, 0, Some(0), 6),
+            0
+        );
+
+        let popup = TabGroupPopup::new(1, None, None).with_initial_scroll(PopupInitialScroll::Bottom);
+        assert_eq!(popup.resolve_scroll_row(4, Some(0), 6), 4);
+        // Subsequent layouts preserve the current scroll position unless clamped.
+        assert_eq!(popup.resolve_scroll_row(2, Some(0), 6), 2);
+    }
+
+    #[test]
+    fn a_press_on_a_group_stub_keeps_the_popup() {
+        let stub = UIItemType::TabBar(TabBarItem::TabGroupStub {
+            group_idx: 0,
+            scroll_to_end: Some(true),
+        });
+        assert_eq!(press_on_popup(Some(&stub)), PressOnPopup::Keep);
     }
 }

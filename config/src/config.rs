@@ -557,6 +557,12 @@ pub struct Config {
     #[dynamic(default)]
     pub hide_tab_bar_if_only_one_tab: bool,
 
+    /// When true and `use_fancy_tab_bar` is enabled, a folded tab group holding
+    /// the active tab expands inline into a bounded window of local neighbor
+    /// tabs inside the tab bar's existing width instead of staying collapsed.
+    #[dynamic(default)]
+    pub tab_group_expand_active: bool,
+
     #[dynamic(default)]
     pub enable_scroll_bar: bool,
 
@@ -2310,5 +2316,21 @@ mod unfocused_status_update_interval_tests {
             Config::from_dynamic(&Value::Object(map.into()), FromDynamicOptions::default())
                 .unwrap();
         assert_eq!(parsed.unfocused_status_update_interval, Some(5000));
+    }
+
+    #[test]
+    fn tab_group_expand_active_defaults_false_and_parses_true() {
+        let default = Config::default_config();
+        assert!(!default.tab_group_expand_active);
+
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            Value::String("tab_group_expand_active".into()),
+            Value::Bool(true),
+        );
+        let parsed =
+            Config::from_dynamic(&Value::Object(map.into()), FromDynamicOptions::default())
+                .expect("config should parse tab_group_expand_active");
+        assert!(parsed.tab_group_expand_active);
     }
 }
