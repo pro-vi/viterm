@@ -37,3 +37,12 @@ from `iChannel0` and the uniforms Ghostty provides: `iResolution`, `iTime`,
 `iSelectionBackgroundColor`. `fragCoord`, `iResolution` and the cursor
 rectangles are in pixels within the pane's area, with y growing downward.
 Colors are sRGB values; the pane in `iChannel0` holds linear values.
+
+While an input method or a dead key composes text, no cursor is shown:
+`iCursorVisible` is 0 and the other cursor uniforms keep their last values.
+A shader can light the composition from uniforms that only WezTerm provides:
+`wezterm_composing` is 1 while text is composed, `wezterm_composing_rect` is
+its box (given like `iCurrentCursor`, and kept after the composition ends),
+`wezterm_composing_color` is its color, and `wezterm_time_composing` is when
+it last started, changed or ended. A change to the composition also starts
+the frames for `webgpu_shader_animation_duration_ms`.
