@@ -19,8 +19,9 @@ Small groups that fit inside the remaining horizontal budget show all of their
 tabs inline inside the group capsule. Larger groups show a sliding window
 centered on the active tab (shrinking smoothly from `±2` to `±1` to the active
 tab alone as available width tightens) bracketed by collapsed overflow stubs for
-the hidden tabs on each side (or a compact group header cap at the left edge
-when only trailing tabs are hidden).
+the hidden tabs on each side (carrying the highest-priority hidden member's
+title color, or a neutral group header cap at the left edge when only trailing
+tabs are hidden).
 
 Clicking any inactive visible tab inside the expanded capsule activates it
 directly, and stepping through tabs slides the neighbor window along with the
