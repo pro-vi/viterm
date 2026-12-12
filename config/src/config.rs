@@ -624,8 +624,9 @@ pub struct Config {
 
     /// When webgpu_shader is a GLSL shader written for Ghostty, which runs
     /// once per pane, frames for animation (see webgpu_shader_fps) are drawn
-    /// only for this many milliseconds after a pane's cursor changes or a
-    /// pane gains focus. When unset they are drawn all the time.
+    /// only for this many milliseconds after the focused pane's cursor or
+    /// composed text changes, or a pane gains focus. When unset they are drawn
+    /// all the time.
     #[dynamic(default)]
     pub webgpu_shader_animation_duration_ms: Option<u64>,
 

@@ -120,7 +120,8 @@ impl crate::TermWindow {
             if webgpu.has_postprocess() {
                 let fps = self.config.webgpu_shader_fps;
                 // A pane shader may be set to animate only for a while after
-                // a cursor or focus change, the inputs that start its effects.
+                // a change that starts its effects: the focused pane's cursor
+                // or composed text, or a pane gaining focus.
                 let animating = match self.config.webgpu_shader_animation_duration_ms {
                     Some(ms) if webgpu.pane_shader.borrow().is_some() => self
                         .shader_inputs
