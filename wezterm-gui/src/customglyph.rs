@@ -650,7 +650,7 @@ pub enum PolyStyle {
     OutlineThin,
     // A line with the thickness as underlines
     Outline,
-    // A line with twice the thickness of underlines
+    // A line OUTLINE_HEAVY_SCALE times the thickness of underlines
     OutlineHeavy,
 }
 

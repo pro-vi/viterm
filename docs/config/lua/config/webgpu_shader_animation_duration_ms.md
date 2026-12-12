@@ -10,10 +10,12 @@ When `webgpu_shader` names a `.glsl` file, the shader is
 read as one written for Ghostty's `custom-shader` option and runs once for each
 pane. Frames for its animation are drawn at
 `webgpu_shader_fps`. When this option is set, those
-frames are drawn only for this many milliseconds after a pane's cursor moves
-or changes shape or color, or a pane gains focus; outside that time the window
-is drawn only when its content changes. When it is not set, the frames are
-drawn all the time.
+frames are drawn only for this many milliseconds after the focused pane's
+cursor moves or changes shape or color or its composed text changes, or a pane
+gains focus; outside that time the window is drawn only when its content
+changes. A change in a pane without focus starts no frames, because cursor
+shaders draw their effects only in the focused pane. When it is not set, the
+frames are drawn all the time.
 
 Cursor shaders animate only after such a change, so a duration as long as the
 longest of their effects lets them run in full while an idle window costs
@@ -44,5 +46,4 @@ A shader can light the composition from uniforms that only WezTerm provides:
 `wezterm_composing` is 1 while text is composed, `wezterm_composing_rect` is
 its box (given like `iCurrentCursor`, and kept after the composition ends),
 `wezterm_composing_color` is its color, and `wezterm_time_composing` is when
-it last started, changed or ended. A change to the composition also starts
-the frames for `webgpu_shader_animation_duration_ms`.
+it last started, changed or ended.

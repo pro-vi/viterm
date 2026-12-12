@@ -82,7 +82,8 @@ pub struct LineQuadCacheValue {
     // that we can invalidate when it changes
     pub current_highlight: Option<Arc<Hyperlink>>,
     pub invalidate_on_hover_change: bool,
-    /// The cursor, if this line drew it.
+    /// The cursor, if this line drew it, kept so that a line drawn from the
+    /// cache still reports it to a pane shader.
     pub cursor: Option<DrawnCursor>,
 }
 

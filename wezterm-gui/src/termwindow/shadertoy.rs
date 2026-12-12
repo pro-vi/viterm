@@ -220,7 +220,7 @@ pub struct PaneFrame {
     /// scrolled out of view.
     pub cursor: Option<DrawnCursor>,
     /// The pane takes keyboard input: it is the active pane of a focused
-    /// window, and no modal covers it.
+    /// window.
     pub focused: bool,
     pub palette: ColorPalette,
 }
@@ -247,12 +247,12 @@ struct PaneState {
 /// back that a shader treats it as long over.
 const NEVER: f32 = 3600.;
 
-/// `iTime` is an f32 count of seconds, whose step grows with its size: after
-/// four days it is 31 ms, coarser than a frame. So the clock starts again
-/// from zero once it is this old ...
+/// How old `iTime` may get before the clock starts again from zero. It is an
+/// f32 count of seconds, whose step grows with its size: after four days it is
+/// 31 ms, coarser than a frame.
 const CLOCK_RESTART_AGE: Duration = Duration::from_secs(3600);
-/// ... at a moment when no pane has changed for this long, so that no effect
-/// timed from a change is running when it does.
+/// How long nothing must have changed before the clock restarts, so that no
+/// effect timed from a change is running when it does.
 const CLOCK_RESTART_QUIET: Duration = Duration::from_secs(60);
 
 pub struct ShadertoyInputs {
@@ -272,11 +272,21 @@ impl ShadertoyInputs {
         }
     }
 
-    /// When a pane's cursor, focus or composed text last changed, if any did.
+    /// When the focused pane's cursor or composed text last changed, or a pane
+    /// last gained focus, if any did. A change in a pane without focus is left
+    /// out: cursor shaders written for Ghostty draw their effects only in the
+    /// focused pane, so frames drawn for it would show nothing new.
     pub fn last_change(&self) -> Option<Instant> {
         self.panes
             .values()
-            .flat_map(|state| [state.changed, state.focus_gained, state.composing_changed])
+            .flat_map(|state| {
+                let own = |t: Option<Instant>| t.filter(|_| state.focused);
+                [
+                    own(state.changed),
+                    own(state.composing_changed),
+                    state.focus_gained,
+                ]
+            })
             .flatten()
             .max()
     }
@@ -367,15 +377,18 @@ impl ShadertoyInputs {
                 }
 
                 if let Some((rect, color, style)) = cursor {
-                    if rect != state.current || color != state.current_color {
+                    if rect != state.current
+                        || color != state.current_color
+                        || style != state.current_style
+                    {
                         state.previous = state.current;
                         state.previous_color = state.current_color;
                         state.previous_style = state.current_style;
                         state.current = rect;
                         state.current_color = color;
+                        state.current_style = style;
                         state.changed = Some(now);
                     }
-                    state.current_style = style;
                 }
                 if pane.focused && !state.focused {
                     state.focus_gained = Some(now);
@@ -706,6 +719,38 @@ mod test {
         let u = inputs.frame_uniforms(&[frame(1, 120., true)], later)[0];
         assert_eq!(u.focus, 1);
         assert_eq!(u.time_focus, u.time);
+    }
+
+    #[test]
+    fn a_change_in_a_pane_without_focus_starts_no_frames() {
+        let start = Instant::now();
+        let mut inputs = ShadertoyInputs::new(start);
+        inputs.frame_uniforms(&[frame(1, 120., true), frame(2, 120., false)], start);
+        let gained = inputs.last_change();
+        // The pane without focus moves its cursor: its own inputs record the
+        // move, but no frames are started for it.
+        let later = start + Duration::from_millis(200);
+        let u = inputs.frame_uniforms(&[frame(1, 120., true), frame(2, 140., false)], later);
+        assert_eq!(u[1].time_cursor_change, u[1].time);
+        assert_eq!(inputs.last_change(), gained);
+        // The same move in the focused pane starts them.
+        let after = later + Duration::from_millis(200);
+        inputs.frame_uniforms(&[frame(1, 140., true), frame(2, 140., false)], after);
+        assert_eq!(inputs.last_change(), Some(after));
+    }
+
+    #[test]
+    fn a_shape_change_alone_is_a_change() {
+        let start = Instant::now();
+        let mut inputs = ShadertoyInputs::new(start);
+        inputs.frame_uniforms(&[frame(1, 120., true)], start);
+        let mut bar = frame(1, 120., true);
+        bar.cursor.as_mut().unwrap().style = CURSORSTYLE_BAR;
+        let later = start + Duration::from_millis(200);
+        let u = inputs.frame_uniforms(&[bar], later)[0];
+        assert_eq!(u.current_cursor_style, CURSORSTYLE_BAR);
+        assert_eq!(u.previous_cursor_style, CURSORSTYLE_BLOCK);
+        assert_eq!(u.time_cursor_change, u.time);
     }
 
     #[test]
