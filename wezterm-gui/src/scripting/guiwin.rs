@@ -300,6 +300,21 @@ impl UserData for GuiWin {
                 .map_err(luaerr)?;
             Ok(mux.active_workspace().to_string())
         });
+        methods.add_method("show_picker", |_, this, opts: mlua::Value| {
+            let opts: crate::termwindow::picker::PickerOptions = from_lua_value_dynamic(opts)?;
+            this.window
+                .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+                    term_window.show_picker(opts);
+                })));
+            Ok(())
+        });
+        methods.add_method("close_picker", |_, this, _: ()| {
+            this.window
+                .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+                    term_window.close_picker();
+                })));
+            Ok(())
+        });
         methods.add_method(
             "copy_to_clipboard",
             |_, this, (text, clipboard): (String, Option<ClipboardCopyDestination>)| {
