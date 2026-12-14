@@ -284,6 +284,13 @@ A throwaway GUI proves a rendering change without touching the mux server, the
 attention state or any shell rc file: a config of its own that loads no plugin,
 defines no unix domain, and runs `sleep` rather than a shell.
 
+Keep that config in a folder of its own, apart from the harness's log and
+other output. WezTerm watches the config file's whole folder (`reload` in
+`config/src/lib.rs` adds the file's parent to the watched paths), so a log
+written beside the config reloads it at every line. On 2026-12-14, in the
+checks VM, a harness that did so had each reload take 0.1 to 1.2 s, and its
+paint timeline had to be thrown away (engine `20261212-043040-4dc63606`).
+
 Open it in the checks VM, where its window cannot take the owner's screen or
 keyboard focus. `checks-vm` (bootstrap's, on PATH) runs a command in a hidden
 macOS virtual machine that shares `~/Development` at the same path and keeps
