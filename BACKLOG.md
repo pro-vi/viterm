@@ -20,7 +20,47 @@ machine and not part of this repo.
 - side: gui
 - state: proposed
 - needs: a decision that about a second at the first window start after each shader edit or engine install is worth a change to window creation
-- why: built on `unit/glsl-pane-shader`. `load_pane_shader` compiles the GLSL pane shader and builds its pipeline during window creation, before the first frame. On 2026-12-12, on an M5 Max, Metal took about 0.2 s to compile the lantern shader's MSL and 0.8 s to build its pipeline when uncached, and about 0 once cached. Drawing the first frames without the pane shader and swapping it in when its pipeline is ready would remove that wait
+- why: built on `unit/glsl-pane-shader`. `load_pane_shader` compiles the GLSL pane shader and builds its pipeline during window creation, before the first frame. On 2026-12-12, on an M5 Max, Metal took about 0.2 s to compile the lantern shader's MSL and 0.8 s to build its pipeline when uncached, and about 0 once cached. Drawing the first frames without the pane shader and swapping it in when its pipeline is ready would remove that wait. Slow frames once the window is up were not the rule on that Mac: its GUI logs of 2026-12-11 and 12-12 hold 19 pane shader loads (starts and reloads), and one, a start 9 s after an engine install, was followed within a minute by a burst of slow repaints (708, 100 and 122 ms, 16 s in); the nine frames of 120 to 300 ms that a virtual machine showed in the first 1.5 s of effects did not repeat. The logs do not say when the first effects ran after each load
+- notes: `2026-12-12-pane-shader-follow-ups.md`
+
+### `pane-shader-modal-focus`
+
+- side: gui
+- state: proposed
+- needs: a home for a change that needs the code of two units that do not depend on each other: `PaneFrame` from `unit/glsl-pane-shader`, and `pane_unfocused_by_modal` from `unit/picker-modal` and `unit/tab-groups`. A unit has one base, and the two sides do not conflict as text, so no merge stops to take it
+- why: On `build`, a pane under a modal that takes its focus (the picker, a clicked tab group popup) is drawn dimmed with an outline cursor and still reports `iFocus = 1` to the pane shader: `PaneFrame::focused` in `render/pane.rs` is `self.focused.is_some() && pos.is_active`. A cursor shader therefore draws its effects over the modal near the cursor. The fix is one term at that line, `&& !self.pane_unfocused_by_modal()`; the pane then gains focus again when the modal closes, which `ShadertoyInputs` already times. Two other places were tried on 2026-12-14 and rejected. Testing `get_modal()` in the shader unit also clears focus under a tab group popup that does not take the pane's focus (typing still reaches the pane), and would play the focus effect each time one closes. Reading focus from the outline cursor inside the shader unit works on `build`, but on the unit's own branch the outline and `PaneFrame::focused` come from the same predicate, so the test never fires there; a review marked it for deletion. Upstream's own modals (command palette, character select) keep the pane's cursor solid and are outside this entry
+- notes: `2026-12-12-pane-shader-follow-ups.md`
+
+### `pane-shader-composing-commit`
+
+- side: gui
+- state: proposed
+- needs: the commit effect shown for a cancelled composition being judged wrong by eye; it is a question of how the effect should look
+- why: built on `unit/glsl-pane-shader`. `wezterm_time_composing` is renewed when a composition starts, changes or ends, so a shader cannot tell committed text from cancelled text, and a cursor shader that morphs the composing box into the cursor plays that for a cancel too. What reaches the window differs. In a macOS 26.6.2 virtual machine on 2026-12-14, with Simplified Pinyin and engine `20261212-043040-4dc63606`, a commit was one `insertText`, and Escape sent no call at all: the key-down code in `window/src/os/macos/window.rs` cleared its own copy of the marked text. A uniform such as `wezterm_composing_committed`, set when a composed key event ends the composition, would carry the difference
+- notes: `2026-12-12-pane-shader-follow-ups.md`
+
+### `composed-text-caret`
+
+- side: gui
+- state: proposed
+- needs: a caret inside composed text being chosen as how composing should look
+- why: Composed text is drawn as one box with no caret, and `set_marked_text_selected_range_replacement_range` in `window/src/os/macos/window.rs` uses the selected range only in a trace line. Measured in a macOS 26.6.2 virtual machine on 2026-12-14 (Simplified Pinyin, 51 `setMarkedText` calls in two runs, engine `20261212-043040-4dc63606`): the selected range is always an empty caret `{location, 0}` in UTF-16 units, at the end while typing, back one syllable for each Left and forward one letter for each Right, with one call per arrow press; the marked text holds the spaces the input method puts between syllables (`zhong guo ren`). So the caret's place is known from the selected range alone. Not captured: the attributed string's attributes, which mark the active clause, and any other input method. An estimate of 2026-12-11 put the engine change at 140 to 250 lines
+- notes: `2026-12-12-pane-shader-follow-ups.md`
+
+### `webgpu-draw-error-dropped`
+
+- side: gui
+- state: proposed
+- needs: a log line that shows `get_current_texture()` failing on a real window; whether it ever does has not been seen
+- why: `paint_impl` in `wezterm-gui/src/termwindow/render/paint.rs` calls `self.call_draw(frame).ok()`, and `do_paint_webgpu_impl` returns `Ok(true)` whatever happened, so the retry that `do_paint_webgpu` holds for `SurfaceError::Lost` and `SurfaceError::Outdated` cannot run, and a frame whose surface texture could not be had is dropped without a log line. Read in upstream's code at `cab251610` on 2026-12-14, not run. No wezterm/wezterm issue or pull request was found (searched 2026-12-14 for `call_draw SurfaceError`)
+- notes: `2026-12-12-pane-shader-follow-ups.md`
+
+### `marked-range-utf16`
+
+- side: gui
+- state: proposed
+- needs: a fault a person can see; so far the wrong range shows only in a trace
+- why: `marked_range` in `window/src/os/macos/window.rs` answers `NSRange::new(0, inner.ime_text.len())`, a count of UTF-8 bytes, where `NSTextInputClient` counts UTF-16 units. In a macOS 26.6.2 virtual machine on 2026-12-14, once Space had turned part of a pinyin composition into `在` (marked text `在hong guo ren`, 13 units and 15 bytes), the input method asked `firstRectForCharacterRange {12,3}`, past the end of the text. No wezterm/wezterm issue or pull request covers it (searched 2026-12-14 for `marked_range`, `markedRange` and `firstRectForCharacterRange`)
 - notes: `2026-12-12-pane-shader-follow-ups.md`
 
 ### `tab-bar-title-memo`
@@ -227,3 +267,11 @@ Decided against for now; each entry's `needs` line says what would bring it back
 - needs: the stall seen again without another program pushing the GPU to its memory limit, or a wgpu release that lets a Metal surface time out
 - why: On 2026-11-14 a window's main thread waited 27 minutes in `-[CAMetalLayer nextDrawable]` (`do_paint_webgpu` → `Surface::get_current_texture` → wgpu-hal metal `acquire_texture`) while a local model server held up to 96 GB of wired memory; the window could not take input or quit, and recovered by itself; the mux and every pane kept running (engine `20261102-192317-c41a7a07`). The wait is one call, not a retry loop: wgpu-hal 25.0.2, the version in `Cargo.lock`, configures the layer with `setAllowsNextDrawableTimeout:false` and ignores the timeout `acquire_texture` is given (`_timeout_ms //TODO`), and wgpu 30.0.2 does the same; `do_paint_webgpu` retries only on `Lost` or `Outdated`, once. gfx-rs/wgpu#9141 (merged 2026-03-08) returns `SurfaceError::Occluded` for a hidden window and does not cover this. Bounding the wait would mean carrying a wgpu-hal patch (allow the 1 s timeout, return a timeout when `nextDrawable` gives nil) and skipping the frame in `do_paint_webgpu`, a dependency patch carried for a stall that only machine-wide GPU memory exhaustion has caused. The mitigation that exists is a memory limit on the other program
 - notes: `2026-11-16-gui-repaint-blocked-27-minutes-nextdrawable.md`
+
+### `pane-shader-uniform-buffer`
+
+- side: gui
+- state: deferred (2026-12-14)
+- needs: a profile that shows these allocations in paint time, such as a window with many panes
+- why: built on `unit/glsl-pane-shader`. For each pane in each frame, `draw_pane_shader` makes a uniform buffer, a texture view and a bind group, and `render/pane.rs` clones the pane's palette (4 KB). One persistent buffer with dynamic offsets would remove them. Measured harmless at a handful of panes: on `build` at `5c9bd2adb`, paint time per frame was a median 1.98 ms with the shader against 2.20 ms without
+- notes: `2026-12-12-pane-shader-follow-ups.md`
