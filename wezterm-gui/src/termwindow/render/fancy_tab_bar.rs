@@ -1063,7 +1063,8 @@ pub fn local_expand_worst_width(
 /// Picks the widest stable inline-expand radius that fits inside
 /// `available_budget` across every active-tab offset in the group:
 /// `All` (when `group_len <= LOCAL_EXPAND_ALL_MAX_TABS`) -> `Radius(2)` ->
-/// `Radius(1)` -> `Radius(0)`.
+/// `Radius(1)` -> `Radius(0)`, or `None` when not even `Radius(0)` fits and
+/// the group has to stay folded.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_local_expand_radius(
     group_len: usize,
@@ -1075,7 +1076,7 @@ pub fn plan_local_expand_radius(
     chrome_w: f32,
     tab_gap: f32,
     stub_gap: f32,
-) -> LocalExpandChoice {
+) -> Option<LocalExpandChoice> {
     let fits = |choice: LocalExpandChoice| {
         local_expand_worst_width(
             group_len,
@@ -1090,7 +1091,7 @@ pub fn plan_local_expand_radius(
         ) <= available_budget
     };
     if group_len <= LOCAL_EXPAND_ALL_MAX_TABS && fits(LocalExpandChoice::All) {
-        return LocalExpandChoice::All;
+        return Some(LocalExpandChoice::All);
     }
     for radius in [2usize, 1] {
         let visible = radius * 2 + 1;
@@ -1098,10 +1099,10 @@ pub fn plan_local_expand_radius(
             continue;
         }
         if fits(LocalExpandChoice::Radius(radius)) {
-            return LocalExpandChoice::Radius(radius);
+            return Some(LocalExpandChoice::Radius(radius));
         }
     }
-    LocalExpandChoice::Radius(0)
+    fits(LocalExpandChoice::Radius(0)).then_some(LocalExpandChoice::Radius(0))
 }
 
 /// Picks the attention tint color for a collapsed stub covering `range`.
@@ -1897,7 +1898,9 @@ impl crate::TermWindow {
                     .bounds
                     .width();
 
-                let choice = plan_local_expand_radius(
+                // Not even the active tab alone fits beside the other items:
+                // the group stays folded rather than run past the edge.
+                if let Some(choice) = plan_local_expand_radius(
                     group_entries.len(),
                     available_budget,
                     worst_tab_w,
@@ -1907,27 +1910,62 @@ impl crate::TermWindow {
                     capsule_chrome_w,
                     look.tab_gap_px,
                     stub_gap,
-                );
-                let active_offset = active_tab_idx
-                    .and_then(|idx| idx.checked_sub(group.tabs.start))
-                    .filter(|&off| off < group_entries.len())
-                    .unwrap_or(0);
-                let window =
-                    local_expand_window(group_entries.len(), active_offset, choice.radius());
+                ) {
+                    let active_offset = active_tab_idx
+                        .and_then(|idx| idx.checked_sub(group.tabs.start))
+                        .filter(|&off| off < group_entries.len())
+                        .unwrap_or(0);
+                    let window =
+                        local_expand_window(group_entries.len(), active_offset, choice.radius());
 
-                let inactive_bg = colors.inactive_tab().bg_color.to_linear();
-                let has_right_stub = window.end < group_entries.len();
-                let mut capsule_children = Vec::with_capacity(window.len() + 2);
-                if window.start == 0 {
-                    if has_right_stub {
+                    let inactive_bg = colors.inactive_tab().bg_color.to_linear();
+                    let has_right_stub = window.end < group_entries.len();
+                    let mut capsule_children = Vec::with_capacity(window.len() + 2);
+                    if window.start == 0 {
+                        if has_right_stub {
+                            capsule_children.push(make_local_expand_stub(
+                                &font,
+                                &look,
+                                cap_label,
+                                group_idx,
+                                None,
+                                stub_gap,
+                                None,
+                                style.title_background_paints,
+                                bar_bg,
+                                popup_bg,
+                                popup_cell_bg,
+                                &colors,
+                            ));
+                        }
+                    } else {
+                        let left_range = group.tabs.start..(group.tabs.start + window.start);
+                        let left_label = format_stub_label(
+                            Some(&group.label),
+                            &left_range,
+                            &[],
+                            2,
+                            StubDirection::Left,
+                            show_index,
+                            zero_based,
+                        );
+                        let left_tint = pick_stub_tint_color(
+                            &group.titles,
+                            group.tabs.start,
+                            &left_range,
+                            &[],
+                            palette,
+                            bar_bg,
+                            inactive_bg,
+                        );
                         capsule_children.push(make_local_expand_stub(
                             &font,
                             &look,
-                            cap_label,
+                            left_label,
                             group_idx,
-                            None,
+                            Some(false),
                             stub_gap,
-                            None,
+                            left_tint,
                             style.title_background_paints,
                             bar_bg,
                             popup_bg,
@@ -1935,129 +1973,97 @@ impl crate::TermWindow {
                             &colors,
                         ));
                     }
-                } else {
-                    let left_range = group.tabs.start..(group.tabs.start + window.start);
-                    let left_label = format_stub_label(
-                        Some(&group.label),
-                        &left_range,
-                        &[],
-                        2,
-                        StubDirection::Left,
-                        show_index,
-                        zero_based,
-                    );
-                    let left_tint = pick_stub_tint_color(
-                        &group.titles,
-                        group.tabs.start,
-                        &left_range,
-                        &[],
-                        palette,
-                        bar_bg,
-                        inactive_bg,
-                    );
-                    capsule_children.push(make_local_expand_stub(
-                        &font,
-                        &look,
-                        left_label,
-                        group_idx,
-                        Some(false),
-                        stub_gap,
-                        left_tint,
-                        style.title_background_paints,
-                        bar_bg,
-                        popup_bg,
-                        popup_cell_bg,
-                        &colors,
-                    ));
-                }
 
-                for offset in window.clone() {
-                    let (tab_idx, active, entry) = &group_entries[offset];
-                    let is_last_visible = offset + 1 == window.end;
-                    let right_gap = if !is_last_visible {
-                        look.tab_gap_px
-                    } else if has_right_stub {
-                        stub_gap
-                    } else {
-                        0.
-                    };
-                    capsule_children.push(make_member_elem(*tab_idx, *active, entry, right_gap));
-                }
+                    for offset in window.clone() {
+                        let (tab_idx, active, entry) = &group_entries[offset];
+                        let is_last_visible = offset + 1 == window.end;
+                        let right_gap = if !is_last_visible {
+                            look.tab_gap_px
+                        } else if has_right_stub {
+                            stub_gap
+                        } else {
+                            0.
+                        };
+                        capsule_children
+                            .push(make_member_elem(*tab_idx, *active, entry, right_gap));
+                    }
 
-                if has_right_stub {
-                    let right_range = (group.tabs.start + window.end)..group.tabs.end;
-                    let right_label = format_stub_label(
-                        None,
-                        &right_range,
-                        &[],
-                        2,
-                        StubDirection::Right,
-                        show_index,
-                        zero_based,
-                    );
-                    let right_tint = pick_stub_tint_color(
-                        &group.titles,
-                        group.tabs.start,
-                        &right_range,
-                        &[],
-                        palette,
-                        bar_bg,
-                        inactive_bg,
-                    );
-                    capsule_children.push(make_local_expand_stub(
-                        &font,
-                        &look,
-                        right_label,
-                        group_idx,
-                        Some(true),
-                        0.,
-                        right_tint,
-                        style.title_background_paints,
-                        bar_bg,
-                        popup_bg,
-                        popup_cell_bg,
-                        &colors,
-                    ));
-                }
-
-                let inner_capsule = Element::new(&font, ElementContent::Children(capsule_children))
-                    .vertical_align(VerticalAlign::Top)
-                    .margin(BoxDimension::new(Dimension::Pixels(0.)))
-                    .padding(pixel_box(PixelDimension {
-                        left: inner_pad_x,
-                        right: inner_pad_x,
-                        top: 0.,
-                        bottom: 0.,
-                    }))
-                    .border(BoxDimension::new(Dimension::Pixels(0.)))
-                    .border_corners(look.popup_corners_inset(capsule_height, TAB_BORDER))
-                    .colors(ElementColors {
-                        border: BorderColor::new(popup_bg),
-                        bg: popup_bg.into(),
-                        text: bar_colors.text.clone(),
-                    });
-                let outer_capsule =
-                    Element::new(&font, ElementContent::Children(vec![inner_capsule]))
-                        .item_type(UIItemType::TabBar(TabBarItem::TabGroupStub {
+                    if has_right_stub {
+                        let right_range = (group.tabs.start + window.end)..group.tabs.end;
+                        let right_label = format_stub_label(
+                            None,
+                            &right_range,
+                            &[],
+                            2,
+                            StubDirection::Right,
+                            show_index,
+                            zero_based,
+                        );
+                        let right_tint = pick_stub_tint_color(
+                            &group.titles,
+                            group.tabs.start,
+                            &right_range,
+                            &[],
+                            palette,
+                            bar_bg,
+                            inactive_bg,
+                        );
+                        capsule_children.push(make_local_expand_stub(
+                            &font,
+                            &look,
+                            right_label,
                             group_idx,
-                            scroll_to_end: None,
-                        }))
-                        .vertical_align(look.vertical_align())
-                        .margin(look.group_margin())
-                        .padding(pixel_box(PixelDimension {
-                            left: outer_pad_x,
-                            right: outer_pad_x,
-                            top: TAB_BORDER,
-                            bottom: TAB_BORDER,
-                        }))
-                        .border(BoxDimension::new(Dimension::Pixels(0.)))
-                        .border_corners(look.popup_corners(capsule_height))
-                        .colors(ElementColors {
-                            border: BorderColor::new(popup_border),
-                            bg: popup_border.into(),
-                            text: bar_colors.text.clone(),
-                        });
-                left_eles[slot_idx] = outer_capsule;
+                            Some(true),
+                            0.,
+                            right_tint,
+                            style.title_background_paints,
+                            bar_bg,
+                            popup_bg,
+                            popup_cell_bg,
+                            &colors,
+                        ));
+                    }
+
+                    let inner_capsule =
+                        Element::new(&font, ElementContent::Children(capsule_children))
+                            .vertical_align(VerticalAlign::Top)
+                            .margin(BoxDimension::new(Dimension::Pixels(0.)))
+                            .padding(pixel_box(PixelDimension {
+                                left: inner_pad_x,
+                                right: inner_pad_x,
+                                top: 0.,
+                                bottom: 0.,
+                            }))
+                            .border(BoxDimension::new(Dimension::Pixels(0.)))
+                            .border_corners(look.popup_corners_inset(capsule_height, TAB_BORDER))
+                            .colors(ElementColors {
+                                border: BorderColor::new(popup_bg),
+                                bg: popup_bg.into(),
+                                text: bar_colors.text.clone(),
+                            });
+                    let outer_capsule =
+                        Element::new(&font, ElementContent::Children(vec![inner_capsule]))
+                            .item_type(UIItemType::TabBar(TabBarItem::TabGroupStub {
+                                group_idx,
+                                scroll_to_end: None,
+                            }))
+                            .vertical_align(look.vertical_align())
+                            .margin(look.group_margin())
+                            .padding(pixel_box(PixelDimension {
+                                left: outer_pad_x,
+                                right: outer_pad_x,
+                                top: TAB_BORDER,
+                                bottom: TAB_BORDER,
+                            }))
+                            .border(BoxDimension::new(Dimension::Pixels(0.)))
+                            .border_corners(look.popup_corners(capsule_height))
+                            .colors(ElementColors {
+                                border: BorderColor::new(popup_border),
+                                bg: popup_border.into(),
+                                text: bar_colors.text.clone(),
+                            });
+                    left_eles[slot_idx] = outer_capsule;
+                }
             }
         }
 
@@ -3272,18 +3278,32 @@ mod test {
 
     #[test]
     fn plan_local_expand_radius_scales_down_from_all_to_radius_zero() {
-        // Small folder (3 tabs) expands all without a header cap when budget allows,
-        // and drops to Radius(0) when tight.
+        // Small folder (3 tabs) expands all without a header cap when budget
+        // allows. With these widths its stubs make Radius(0) wider than All, so
+        // below All nothing fits and the group stays folded instead of drawing
+        // a capsule wider than the room left for it.
         let small_all =
             local_expand_worst_width(3, LocalExpandChoice::All, 100., 70., 120., 100., 8., 4., 4.);
         assert_eq!(small_all, 8. + 3. * 100. + 2. * 4.);
+        let small_r0 = local_expand_worst_width(
+            3,
+            LocalExpandChoice::Radius(0),
+            100.,
+            70.,
+            120.,
+            100.,
+            8.,
+            4.,
+            4.,
+        );
+        assert!(small_r0 > small_all);
         assert_eq!(
             plan_local_expand_radius(3, small_all, 100., 70., 120., 100., 8., 4., 4.),
-            LocalExpandChoice::All
+            Some(LocalExpandChoice::All)
         );
         assert_eq!(
             plan_local_expand_radius(3, small_all - 1., 100., 70., 120., 100., 8., 4., 4.),
-            LocalExpandChoice::Radius(0)
+            None
         );
 
         // Large folder (14 tabs) caps at Radius(2) even on a wide bar, then steps down to 1 and 0.
@@ -3312,19 +3332,38 @@ mod test {
         assert!(r2_w > r1_w);
         assert_eq!(
             plan_local_expand_radius(14, 5000., 100., 70., 120., 100., 8., 4., 4.),
-            LocalExpandChoice::Radius(2)
+            Some(LocalExpandChoice::Radius(2))
         );
         assert_eq!(
             plan_local_expand_radius(14, r2_w, 100., 70., 120., 100., 8., 4., 4.),
-            LocalExpandChoice::Radius(2)
+            Some(LocalExpandChoice::Radius(2))
         );
         assert_eq!(
             plan_local_expand_radius(14, r2_w - 1., 100., 70., 120., 100., 8., 4., 4.),
-            LocalExpandChoice::Radius(1)
+            Some(LocalExpandChoice::Radius(1))
         );
         assert_eq!(
             plan_local_expand_radius(14, r1_w - 1., 100., 70., 120., 100., 8., 4., 4.),
-            LocalExpandChoice::Radius(0)
+            Some(LocalExpandChoice::Radius(0))
+        );
+        let r0_w = local_expand_worst_width(
+            14,
+            LocalExpandChoice::Radius(0),
+            100.,
+            70.,
+            120.,
+            100.,
+            8.,
+            4.,
+            4.,
+        );
+        assert_eq!(
+            plan_local_expand_radius(14, r0_w, 100., 70., 120., 100., 8., 4., 4.),
+            Some(LocalExpandChoice::Radius(0))
+        );
+        assert_eq!(
+            plan_local_expand_radius(14, r0_w - 1., 100., 70., 120., 100., 8., 4., 4.),
+            None
         );
     }
 
