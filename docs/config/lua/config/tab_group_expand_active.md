@@ -21,7 +21,8 @@ centered on the active tab (shrinking smoothly from `±2` to `±1` to the active
 tab alone as available width tightens) bracketed by collapsed overflow stubs for
 the hidden tabs on each side (carrying the highest-priority hidden member's
 title color, or a neutral group header cap at the left edge when only trailing
-tabs are hidden).
+tabs are hidden). When not even the active tab alone fits in the width left
+beside the other tabs, the group stays folded.
 
 Clicking any inactive visible tab inside the expanded capsule activates it
 directly, and stepping through tabs slides the neighbor window along with the

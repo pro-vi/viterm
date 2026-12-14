@@ -1125,7 +1125,8 @@ pub fn local_expand_worst_width(
 /// Picks the widest stable inline-expand radius that fits inside
 /// `available_budget` across every active-tab offset in the group:
 /// `All` (when `group_len <= LOCAL_EXPAND_ALL_MAX_TABS`) -> `Radius(2)` ->
-/// `Radius(1)` -> `Radius(0)`.
+/// `Radius(1)` -> `Radius(0)`, or `None` when not even `Radius(0)` fits and
+/// the group has to stay folded.
 #[allow(dead_code, clippy::too_many_arguments)]
 pub fn plan_local_expand_radius(
     group_len: usize,
@@ -1137,7 +1138,7 @@ pub fn plan_local_expand_radius(
     chrome_w: f32,
     tab_gap: f32,
     stub_gap: f32,
-) -> LocalExpandChoice {
+) -> Option<LocalExpandChoice> {
     let fits = |choice: LocalExpandChoice| {
         local_expand_worst_width(
             group_len,
@@ -1152,7 +1153,7 @@ pub fn plan_local_expand_radius(
         ) <= available_budget
     };
     if group_len <= LOCAL_EXPAND_ALL_MAX_TABS && fits(LocalExpandChoice::All) {
-        return LocalExpandChoice::All;
+        return Some(LocalExpandChoice::All);
     }
     for radius in [2usize, 1] {
         let visible = radius * 2 + 1;
@@ -1160,10 +1161,10 @@ pub fn plan_local_expand_radius(
             continue;
         }
         if fits(LocalExpandChoice::Radius(radius)) {
-            return LocalExpandChoice::Radius(radius);
+            return Some(LocalExpandChoice::Radius(radius));
         }
     }
-    LocalExpandChoice::Radius(0)
+    fits(LocalExpandChoice::Radius(0)).then_some(LocalExpandChoice::Radius(0))
 }
 
 /// Picks the attention tint color for a collapsed stub covering `range`.
@@ -1534,6 +1535,58 @@ fn fit_titles(
         fits_at
     };
     Ok((title_width, rows_min, rows_full))
+}
+
+/// `fit_titles` for a bar whose item at `open` is drawn wider than its
+/// folded width when it can be: `open_width(cells)` is the narrowest it can
+/// be drawn with titles cut to `cells`, or None when it cannot open. It opens
+/// when every tab fits in `rows` with it open at some cut, and the titles are
+/// then cut for the open bar; otherwise it stays folded and they are cut for
+/// the folded bar. The fewest rows are counted as the bar is drawn at each
+/// count, open from the fewest rows that hold it open and folded below that,
+/// so opening never raises the fewest rows that hold every tab. Returns the
+/// cut, the fewest rows that hold every tab and that show every title in
+/// full, and whether the item opens.
+fn fit_titles_open(
+    mut widths_at: impl FnMut(usize) -> anyhow::Result<Vec<f32>>,
+    mut open_width: impl FnMut(usize) -> anyhow::Result<Option<f32>>,
+    open: Option<usize>,
+    caps: &[f32],
+    rows: usize,
+    floor: usize,
+    max_len: usize,
+) -> anyhow::Result<(usize, Option<usize>, Option<usize>, bool)> {
+    let (folded_width, folded_min, folded_full) =
+        fit_titles(&mut widths_at, caps, rows, floor, max_len)?;
+    let folded = (folded_width, folded_min, folded_full, false);
+    let Some(idx) = open else {
+        return Ok(folded);
+    };
+    if open_width(floor)?.is_none() {
+        return Ok(folded);
+    }
+    let widths_open_at = |cells: usize| -> anyhow::Result<Vec<f32>> {
+        let mut widths = widths_at(cells)?;
+        if let Some(width) = open_width(cells)? {
+            widths[idx] = width;
+        }
+        Ok(widths)
+    };
+    let (open_cut, open_min, open_full) = fit_titles(widths_open_at, caps, rows, floor, max_len)?;
+    let rows_min = match (folded_min, open_min) {
+        (Some(folded), Some(open)) => Some(folded.min(open)),
+        (folded, open) => folded.or(open),
+    };
+    let rows_full = match (folded_full, open_min) {
+        (Some(folded), Some(open)) if folded < open => Some(folded),
+        (folded, None) => folded,
+        _ => open_full,
+    };
+    if open_min.map_or(false, |open| open <= rows) {
+        Ok((open_cut, rows_min, rows_full, true))
+    } else {
+        Ok((folded_width, rows_min, rows_full, false))
+    }
 }
 
 /// How far a dimmed tab's title stays from the tab bar's background while
@@ -2137,13 +2190,16 @@ impl crate::TermWindow {
                 None
             };
 
+        // The active group's capsule, opened at the widest choice whose
+        // worst-case width passes `fits`, and the width to reserve for it.
+        // None, which leaves the group folded, when no choice passes or the
+        // capsule as built comes out wider than `fits` allows. `fits` sees
+        // every choice's width before anything is built, so a `fits` that
+        // passes none only measures them.
         let build_expanded_capsule = |group_idx: usize,
                                       member_title_cells: Option<usize>,
                                       member_max_px: f32,
-                                      pick_choice: &mut dyn FnMut(
-            &[(LocalExpandChoice, f32)],
-        )
-            -> LocalExpandChoice|
+                                      fits: &dyn Fn(f32) -> bool|
          -> anyhow::Result<Option<(Element, f32)>> {
             let Some(group) = self.tab_bar.folded().get(group_idx) else {
                 return Ok(None);
@@ -2321,12 +2377,9 @@ impl crate::TermWindow {
             }
             push_cand(LocalExpandChoice::Radius(0));
 
-            let choice = pick_choice(&candidates);
-            let chosen_worst_w = candidates
-                .iter()
-                .find(|(c, _)| *c == choice)
-                .map(|(_, w)| *w)
-                .unwrap_or_else(|| candidates.last().map(|(_, w)| *w).unwrap_or(0.));
+            let Some(&(choice, chosen_worst_w)) = candidates.iter().find(|(_, w)| fits(*w)) else {
+                return Ok(None);
+            };
 
             let active_offset = active_tab_idx
                 .and_then(|idx| idx.checked_sub(group.tabs.start))
@@ -2488,7 +2541,11 @@ impl crate::TermWindow {
                     text: bar_colors.text.clone(),
                 });
             let actual_w = measure(outer_capsule.clone())?;
-            Ok(Some((outer_capsule, chosen_worst_w.max(actual_w))))
+            let stable_w = chosen_worst_w.max(actual_w);
+            if !fits(stable_w) {
+                return Ok(None);
+            }
+            Ok(Some((outer_capsule, stable_w)))
         };
         let status_width = |status: &Vec<Element>| -> anyhow::Result<f32> {
             if status.is_empty() {
@@ -2621,7 +2678,13 @@ impl crate::TermWindow {
                     .iter()
                     .map(|(item, _, _)| item.title.len())
                     .collect();
-                let max_len = title_len.iter().copied().max().unwrap_or(0);
+                // An open group shows its own tabs' titles, which can be
+                // longer than any title the folded bar shows.
+                let open_len = active_expand
+                    .and_then(|(_, group_idx)| self.tab_bar.folded().get(group_idx))
+                    .and_then(|group| group.titles.iter().map(|title| title.len()).max())
+                    .unwrap_or(0);
+                let max_len = title_len.iter().copied().max().unwrap_or(0).max(open_len);
                 let floor = self.config.tab_min_width.min(max_len);
                 let mut measured: HashMap<(usize, usize), f32> = HashMap::new();
                 let mut widths_at = |cells: usize| -> anyhow::Result<Vec<f32>> {
@@ -2646,33 +2709,47 @@ impl crate::TermWindow {
                     }
                     Ok(widths)
                 };
-                let (title_width, rows_min, rows_full) =
-                    fit_titles(&mut widths_at, &caps, rows, floor, max_len)?;
+                // An active group that opens in place is fitted at its
+                // narrowest capsule, so titles are cut, and rows counted, for
+                // the bar that is drawn rather than the folded one. When it
+                // opens, it opens as wide as the room left at that cut.
+                let narrowest_capsule = |cells: usize| -> anyhow::Result<Option<f32>> {
+                    let Some((_, group_idx)) = active_expand else {
+                        return Ok(None);
+                    };
+                    let least = std::cell::Cell::new(None::<f32>);
+                    build_expanded_capsule(group_idx, Some(cells), f32::MAX, &|width| {
+                        least.set(Some(least.get().map_or(width, |l| l.min(width))));
+                        false
+                    })?;
+                    Ok(least.get())
+                };
+                let (title_width, rows_min, rows_full, opens) = fit_titles_open(
+                    &mut widths_at,
+                    narrowest_capsule,
+                    active_expand.map(|(expand_idx, _)| expand_idx),
+                    &caps,
+                    rows,
+                    floor,
+                    max_len,
+                )?;
                 let mut widths = widths_at(title_width)?;
                 let mut expanded_slot: Option<(usize, Element)> = None;
-                if let Some((expand_idx, group_idx)) = active_expand {
-                    let base_widths = widths.clone();
-                    let mut picker = |candidates: &[(LocalExpandChoice, f32)]| {
-                        for &(choice, worst_w) in candidates {
-                            let mut cand = base_widths.clone();
-                            cand[expand_idx] = worst_w;
-                            if fill_rows(&cand, &caps, rows).1 {
-                                return choice;
-                            }
-                        }
-                        LocalExpandChoice::Radius(0)
+                if let Some((expand_idx, group_idx)) = active_expand.filter(|_| opens) {
+                    let folded_widths = widths.clone();
+                    let fits = |width: f32| {
+                        let mut cand = folded_widths.clone();
+                        cand[expand_idx] = width;
+                        fill_rows(&cand, &caps, rows).1
                     };
                     let member_title_cells = if title_width < max_len {
                         Some(title_width)
                     } else {
                         None
                     };
-                    if let Some((capsule, stable_w)) = build_expanded_capsule(
-                        group_idx,
-                        member_title_cells,
-                        f32::MAX,
-                        &mut picker,
-                    )? {
+                    if let Some((capsule, stable_w)) =
+                        build_expanded_capsule(group_idx, member_title_cells, f32::MAX, &fits)?
+                    {
                         widths[expand_idx] = stable_w;
                         expanded_slot = Some((expand_idx, capsule));
                     }
@@ -2734,19 +2811,14 @@ impl crate::TermWindow {
                     .collect::<anyhow::Result<Vec<f32>>>()?;
                 if let Some((expand_idx, group_idx)) = active_expand {
                     let slot = lead_len + expand_idx;
-                    let base_widths = widths.clone();
-                    let mut picker = |candidates: &[(LocalExpandChoice, f32)]| {
-                        for &(choice, worst_w) in candidates {
-                            let mut cand = base_widths.clone();
-                            cand[slot] = worst_w;
-                            if fill_rows(&cand, &caps, rows).1 {
-                                return choice;
-                            }
-                        }
-                        LocalExpandChoice::Radius(0)
+                    let folded_widths = widths.clone();
+                    let fits = |width: f32| {
+                        let mut cand = folded_widths.clone();
+                        cand[slot] = width;
+                        fill_rows(&cand, &caps, rows).1
                     };
                     if let Some((capsule, stable_w)) =
-                        build_expanded_capsule(group_idx, None, max_tab_width, &mut picker)?
+                        build_expanded_capsule(group_idx, None, max_tab_width, &fits)?
                     {
                         eles[slot] = capsule;
                         widths[slot] = stable_w;
@@ -2837,16 +2909,9 @@ impl crate::TermWindow {
                     }
                 }
                 let available_budget = (layout_context.bounds.width() - other_w).max(0.);
-                let mut picker = |candidates: &[(LocalExpandChoice, f32)]| {
-                    for &(choice, worst_w) in candidates {
-                        if worst_w <= available_budget {
-                            return choice;
-                        }
-                    }
-                    LocalExpandChoice::Radius(0)
-                };
+                let fits = |width: f32| width <= available_budget;
                 if let Some((capsule, _)) =
-                    build_expanded_capsule(group_idx, None, max_tab_width, &mut picker)?
+                    build_expanded_capsule(group_idx, None, max_tab_width, &fits)?
                 {
                     left_eles[slot] = capsule;
                 }
@@ -3610,6 +3675,73 @@ mod test {
         assert_eq!(fit, (5, Some(1), Some(1)));
     }
 
+    #[test]
+    fn fit_titles_open_keeps_the_drawn_bar_inside_its_rows() {
+        // Six items, each 10 px plus a pixel per title cell, in rows 100 px
+        // wide; the second item opens to `open` times its folded width.
+        let caps = [100.; 8];
+        let widths_at = |cells: usize| Ok(vec![10. + cells as f32; 6]);
+        let open_at = |open: f32| move |cells: usize| Ok(Some(open * (10. + cells as f32)));
+        let drawn = |cells: usize, open: Option<f32>| {
+            let mut widths = vec![10. + cells as f32; 6];
+            if let Some(open) = open {
+                widths[1] = open * (10. + cells as f32);
+            }
+            widths
+        };
+
+        // Folded, every title fits in full in two rows; opened at twice its
+        // width with titles in full, it does not.
+        assert_eq!(
+            fit_titles(widths_at, &caps, 2, 10, 20).unwrap(),
+            (20, Some(2), Some(2))
+        );
+        assert!(!fill_rows(&drawn(20, Some(2.)), &caps, 2).1);
+
+        // So it opens with titles cut, and full titles take a third row.
+        let fit = fit_titles_open(widths_at, open_at(2.), Some(1), &caps, 2, 10, 20).unwrap();
+        assert!(fit.0 < 20);
+        assert_eq!((fit.1, fit.2, fit.3), (Some(2), Some(3), true));
+
+        // Five times its width it cannot open in two rows even at the floor:
+        // it stays folded with titles in full, and opens from three rows.
+        assert_eq!(
+            fit_titles_open(widths_at, open_at(5.), Some(1), &caps, 2, 10, 20).unwrap(),
+            (20, Some(2), Some(2), false)
+        );
+        assert!(
+            fit_titles_open(widths_at, open_at(5.), Some(1), &caps, 3, 10, 20)
+                .unwrap()
+                .3
+        );
+
+        // Whatever opens, the bar as drawn fits whenever the rows are at
+        // least the fewest it reports, and that is never more than folded.
+        for open in [1.5, 2., 3., 5.] {
+            for rows in 1..=6 {
+                let (cut, rows_min, _, opens) =
+                    fit_titles_open(widths_at, open_at(open), Some(1), &caps, rows, 10, 20)
+                        .unwrap();
+                assert!(rows_min <= Some(2), "{}x", open);
+                if Some(rows) >= rows_min {
+                    let widths = drawn(cut, opens.then_some(open));
+                    assert!(
+                        fill_rows(&widths, &caps, rows).1,
+                        "{}x, {} rows",
+                        open,
+                        rows
+                    );
+                }
+            }
+        }
+
+        // An item that cannot open is fitted folded.
+        assert_eq!(
+            fit_titles_open(widths_at, |_| Ok(None), Some(1), &caps, 2, 10, 20).unwrap(),
+            (20, Some(2), Some(2), false)
+        );
+    }
+
     const WIDTH: DimensionContext = DimensionContext {
         dpi: 144.,
         pixel_max: 3840.,
@@ -4353,18 +4485,32 @@ mod test {
 
     #[test]
     fn plan_local_expand_radius_scales_down_from_all_to_radius_zero() {
-        // Small folder (3 tabs) expands all without a header cap when budget allows,
-        // and drops to Radius(0) when tight.
+        // Small folder (3 tabs) expands all without a header cap when budget
+        // allows. With these widths its stubs make Radius(0) wider than All, so
+        // below All nothing fits and the group stays folded instead of drawing
+        // a capsule wider than the room left for it.
         let small_all =
             local_expand_worst_width(3, LocalExpandChoice::All, 100., 70., 120., 100., 8., 4., 4.);
         assert_eq!(small_all, 8. + 3. * 100. + 2. * 4.);
+        let small_r0 = local_expand_worst_width(
+            3,
+            LocalExpandChoice::Radius(0),
+            100.,
+            70.,
+            120.,
+            100.,
+            8.,
+            4.,
+            4.,
+        );
+        assert!(small_r0 > small_all);
         assert_eq!(
             plan_local_expand_radius(3, small_all, 100., 70., 120., 100., 8., 4., 4.),
-            LocalExpandChoice::All
+            Some(LocalExpandChoice::All)
         );
         assert_eq!(
             plan_local_expand_radius(3, small_all - 1., 100., 70., 120., 100., 8., 4., 4.),
-            LocalExpandChoice::Radius(0)
+            None
         );
 
         // Large folder (14 tabs) caps at Radius(2) even on a wide bar, then steps down to 1 and 0.
@@ -4393,19 +4539,38 @@ mod test {
         assert!(r2_w > r1_w);
         assert_eq!(
             plan_local_expand_radius(14, 5000., 100., 70., 120., 100., 8., 4., 4.),
-            LocalExpandChoice::Radius(2)
+            Some(LocalExpandChoice::Radius(2))
         );
         assert_eq!(
             plan_local_expand_radius(14, r2_w, 100., 70., 120., 100., 8., 4., 4.),
-            LocalExpandChoice::Radius(2)
+            Some(LocalExpandChoice::Radius(2))
         );
         assert_eq!(
             plan_local_expand_radius(14, r2_w - 1., 100., 70., 120., 100., 8., 4., 4.),
-            LocalExpandChoice::Radius(1)
+            Some(LocalExpandChoice::Radius(1))
         );
         assert_eq!(
             plan_local_expand_radius(14, r1_w - 1., 100., 70., 120., 100., 8., 4., 4.),
-            LocalExpandChoice::Radius(0)
+            Some(LocalExpandChoice::Radius(0))
+        );
+        let r0_w = local_expand_worst_width(
+            14,
+            LocalExpandChoice::Radius(0),
+            100.,
+            70.,
+            120.,
+            100.,
+            8.,
+            4.,
+            4.,
+        );
+        assert_eq!(
+            plan_local_expand_radius(14, r0_w, 100., 70., 120., 100., 8., 4., 4.),
+            Some(LocalExpandChoice::Radius(0))
+        );
+        assert_eq!(
+            plan_local_expand_radius(14, r0_w - 1., 100., 70., 120., 100., 8., 4., 4.),
+            None
         );
     }
 
