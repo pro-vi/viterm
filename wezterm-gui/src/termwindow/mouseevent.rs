@@ -13,7 +13,6 @@ use mux::tab::SplitDirection;
 use mux::Mux;
 use mux_lua::MuxPane;
 use std::convert::TryInto;
-use std::ops::Sub;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +23,7 @@ use wezterm_term::input::{MouseButton, MouseEventKind as TMEK};
 use wezterm_term::{ClickPosition, LastMouseClick, StableRowIndex};
 
 impl super::TermWindow {
-    fn resolve_ui_item(&self, event: &MouseEvent) -> Option<UIItem> {
+    pub(super) fn resolve_ui_item(&self, event: &MouseEvent) -> Option<UIItem> {
         let x = event.coords.x;
         let y = event.coords.y;
         self.ui_items
@@ -58,15 +57,8 @@ impl super::TermWindow {
         }
     }
 
-    pub fn mouse_event_impl(&mut self, event: MouseEvent, context: &dyn WindowOps) {
-        log::trace!("{:?}", event);
-        let pane = match self.get_active_pane_or_overlay() {
-            Some(pane) => pane,
-            None => return,
-        };
-
-        self.current_mouse_event.replace(event.clone());
-
+    /// Location relative to terminal content, before rounding for text selection.
+    pub(super) fn content_pixels(&self, event: &MouseEvent) -> (isize, isize) {
         let border = self.get_os_border();
 
         let first_line_offset = if self.show_tab_bar && !self.config.tab_bar_at_bottom {
@@ -77,20 +69,24 @@ impl super::TermWindow {
 
         let (padding_left, padding_top) = self.padding_left_top();
 
-        let y = (event
-            .coords
-            .y
-            .sub(padding_top as isize)
-            .sub(first_line_offset)
-            .max(0)
-            / self.render_metrics.cell_size.height) as i64;
+        (
+            event.coords.x - (padding_left + border.left.get() as f32) as isize,
+            event.coords.y - padding_top as isize - first_line_offset,
+        )
+    }
 
-        let x = (event
-            .coords
-            .x
-            .sub((padding_left + border.left.get() as f32) as isize)
-            .max(0) as f32)
-            / self.render_metrics.cell_size.width as f32;
+    pub fn mouse_event_impl(&mut self, event: MouseEvent, context: &dyn WindowOps) {
+        log::trace!("{:?}", event);
+        let pane = match self.get_active_pane_or_overlay() {
+            Some(pane) => pane,
+            None => return,
+        };
+
+        self.current_mouse_event.replace(event.clone());
+
+        let (px, py) = self.content_pixels(&event);
+        let y = (py.max(0) / self.render_metrics.cell_size.height) as i64;
+        let x = px.max(0) as f32 / self.render_metrics.cell_size.width as f32;
         let x = if !pane.is_mouse_grabbed() {
             // Round the x coordinate so that we're a bit more forgiving of
             // the horizontal position when selecting cells
@@ -100,19 +96,12 @@ impl super::TermWindow {
         }
         .trunc() as usize;
 
-        let mut y_pixel_offset = event
-            .coords
-            .y
-            .sub(padding_top as isize)
-            .sub(first_line_offset);
+        let mut y_pixel_offset = py;
         if y > 0 {
             y_pixel_offset = y_pixel_offset.max(0) % self.render_metrics.cell_size.height;
         }
 
-        let mut x_pixel_offset = event
-            .coords
-            .x
-            .sub((padding_left + border.left.get() as f32) as isize);
+        let mut x_pixel_offset = px;
         if x > 0 {
             x_pixel_offset = x_pixel_offset.max(0) % self.render_metrics.cell_size.width;
         }

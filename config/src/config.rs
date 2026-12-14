@@ -48,6 +48,17 @@ use wezterm_input_types::{
 };
 use wezterm_term::TerminalSize;
 
+/// Command that can display a match under the pointer while modifiers are held.
+#[derive(Debug, Clone, FromDynamic, ToDynamic)]
+pub struct HoverPreview {
+    pub mods: Modifiers,
+    pub command: Vec<String>,
+    pub rules: Vec<hyperlink::Rule>,
+    pub domains: Vec<String>,
+    #[dynamic(default)]
+    pub delay_ms: u64,
+}
+
 #[derive(Debug, Clone, FromDynamic, ToDynamic, ConfigMeta)]
 pub struct Config {
     /// The font size, measured in points
@@ -445,6 +456,9 @@ pub struct Config {
     pub disable_default_quick_select_patterns: bool,
     #[dynamic(default)]
     pub quick_select_patterns: Vec<String>,
+
+    #[dynamic(default)]
+    pub hover_preview: Option<HoverPreview>,
     #[dynamic(default = "default_alphabet")]
     pub quick_select_alphabet: String,
     #[dynamic(default)]

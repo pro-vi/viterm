@@ -1,0 +1,68 @@
+# `hover_preview`
+
+Hold a modifier over matching terminal text to start a preview program.
+Releasing the modifier dismisses the preview. Press Return while the
+preview is visible to keep it, or Escape to dismiss it.
+
+This feature is off by default. The program must understand the pipe
+protocol below. Setting an ordinary file opener here will not work.
+
+```lua
+config.hover_preview = {
+  mods = 'ALT',
+  domains = { 'local' },
+  command = { '/usr/local/bin/preview', '--stdin' },
+  rules = {
+    { regex = [[(?:~/|/|\./)[\w./-]+\.(?:png|pdf)]], format = '$0' },
+  },
+  delay_ms = 180,
+}
+```
+
+- `mods` is the modifier combination to hold. A bare pointer never
+  launches a program. The window system must report modifier changes
+  for a stationary pointer to trigger a preview.
+- `domains` lists the exact names of eligible pane domains. The program
+  always runs on the GUI machine. Include only domains whose paths make
+  sense there. A domain name cannot identify an SSH session started
+  inside the shell.
+- `command` contains the executable followed by fixed arguments. The GUI
+  launches it directly. Terminal text is never interpolated into arguments.
+- `rules` use the same syntax as [hyperlink_rules](hyperlink_rules.md).
+  Matching uses the text under the pointer in the hovered pane, including
+  soft-wrapped rows. When matches overlap, the longest highlighted span
+  wins. The span is highlighted while the helper is ready. The user's
+  selection and clipboard stay intact.
+- `delay_ms` is an optional dwell time in milliseconds, defaulting to zero.
+  A short delay lets modifier shortcuts finish before a helper starts.
+
+## Preview program
+
+Each match gets its own process. Standard input begins with a UTF-8 JSON
+object on one line followed by a newline. For example,
+
+```json
+{"text":"./result.png","cwd":"/tmp/build","anchor":{"x":270,"y":620,"left":-24,"top":-10,"width":144,"height":24}}
+```
+
+`text` is the rule's formatted match. `cwd` is the hovered pane's working
+directory, or `null` when unknown. An advertised working directory that
+cannot be converted to a local file path disables the match.
+
+The optional positioning information in `anchor` lets the helper avoid
+covering the highlighted text. `x` and `y` are the mouse position in
+desktop pixels, measured right and down from the top left. `left` and
+`top` are signed offsets from that position to the top left of the text.
+Offsets and `width` and `height` use the window's backing pixels. The
+area spans the pane width for a match on multiple rows.
+
+Treat both as untrusted input. Validate paths and display content without
+executing it. A preview should leave the terminal in the foreground.
+
+Once the preview is visible, write `ready\n` to standard output and flush it.
+Until then, Return and Escape keep their usual bindings. Return sends
+`keep\n` on standard input before closing it. The helper can now keep its
+window and take focus. An end of file without that message means dismiss,
+including when the helper is still starting. This also happens if the
+pointer leaves the match, the terminal loses focus, or another shortcut is
+used. The process must exit or close its preview in response to EOF.

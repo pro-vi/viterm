@@ -289,7 +289,11 @@ impl crate::TermWindow {
             .context("filled_rectangle")?;
         }
 
-        let (selrange, rectangular) = {
+        // The preview highlight is paint only. It never changes the selection or clipboard.
+        let (selrange, rectangular) = if let Some(range) = self.hover.highlight(pos.pane.pane_id())
+        {
+            (Some(range), false)
+        } else {
             let sel = self.selection(pos.pane.pane_id());
             (sel.range.clone(), sel.rectangular)
         };
