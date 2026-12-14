@@ -96,6 +96,31 @@ Two rules that are easy to break by accident:
   evidence on throwaway servers. Its binary omits the other units. After
   merging it, build and verify the integrated `build` branch again.
 
+### A unit that needs two units
+
+A change can need the code of two units that do not depend on each other, and
+conflict with neither as text, so that no merge stops to take it.
+`unit/pane-shader-modal-focus` is the example: one term that reads a type from
+`unit/glsl-pane-shader` and calls a method from `unit/picker-modal`. Inside
+either unit it would not compile or would be dead code, and inside a merge
+commit on `build` the next reassembly would lose it. Cut such a unit from a
+merge of the two:
+
+```bash
+git worktree add -b unit/<slug> ~/Development/_worktrees/viterm-<slug> unit/<first>
+# in that worktree:
+git merge --no-ff unit/<second>
+# … then the one change, one commit …
+```
+
+Its `base` column names both units, its row comes after both, and
+`fork/reassemble.sh check` holds it to both. When a reassembly finds it behind
+either base, note its own commit and cut it again:
+`git switch -C unit/<slug> unit/<first>`, `git merge --no-ff unit/<second>`,
+`git cherry-pick <its commit>`. It can go upstream only after both bases have
+landed, when its base becomes `upstream/main`. Take this form only for a change
+neither unit can hold; a change that needs one unit is stacked on that unit.
+
 ## Ready to send upstream
 
 Units of ours are held back and sent upstream together, at a time the owner
@@ -103,8 +128,9 @@ picks. Each one must therefore be in a state where it could go out the day that
 decision is made, and the ledger must say which units are. A unit is ready to
 send when all of these hold:
 
-1. It is one change, on current `upstream/main` or on the unit it cannot
-   compile without (*Adding a change*).
+1. It is one change, on current `upstream/main`, on the unit it cannot
+   compile without, or on a merge of the two units it cannot compile without
+   (*Adding a change*).
 2. Its commit message is written for an upstream reader.
 3. On a checkout of the unit branch, `cargo fmt --all -- --check` passes and
    `cargo test` passes for every crate it touches. Upstream's `CONTRIBUTING.md`
@@ -137,6 +163,7 @@ the fork-only files. Units are never rebased onto `build`.
 |---|---|
 | Independent units (both `upstream/main`) | merge in any order |
 | PATCHES `base` is another unit | merge the base first |
+| PATCHES `base` names two units | merge both first |
 | Same-file conflict, both based on `upstream/main` | resolve in that `--no-ff` merge; do not rebase the incoming unit onto the partner |
 | Unit tip does not contain current `upstream/main` | rebase onto its PATCHES `base` before merging |
 | Unit already merged into `build` needs a fix | a new commit on the unit, merged again; never amend or rebase it (below) |

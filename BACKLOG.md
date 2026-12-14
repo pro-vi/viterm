@@ -23,14 +23,6 @@ machine and not part of this repo.
 - why: built on `unit/glsl-pane-shader`. `load_pane_shader` compiles the GLSL pane shader and builds its pipeline during window creation, before the first frame. On 2026-12-12, on an M5 Max, Metal took about 0.2 s to compile the lantern shader's MSL and 0.8 s to build its pipeline when uncached, and about 0 once cached. Drawing the first frames without the pane shader and swapping it in when its pipeline is ready would remove that wait. Slow frames once the window is up were not the rule on that Mac: its GUI logs of 2026-12-11 and 12-12 hold 19 pane shader loads (starts and reloads), and one, a start 9 s after an engine install, was followed within a minute by a burst of slow repaints (708, 100 and 122 ms, 16 s in); the nine frames of 120 to 300 ms that a virtual machine showed in the first 1.5 s of effects did not repeat. The logs do not say when the first effects ran after each load
 - notes: `2026-12-12-pane-shader-follow-ups.md`
 
-### `pane-shader-modal-focus`
-
-- side: gui
-- state: proposed
-- needs: a home for a change that needs the code of two units that do not depend on each other: `PaneFrame` from `unit/glsl-pane-shader`, and `pane_unfocused_by_modal` from `unit/picker-modal` and `unit/tab-groups`. A unit has one base, and the two sides do not conflict as text, so no merge stops to take it
-- why: On `build`, a pane under a modal that takes its focus (the picker, a clicked tab group popup) is drawn dimmed with an outline cursor and still reports `iFocus = 1` to the pane shader: `PaneFrame::focused` in `render/pane.rs` is `self.focused.is_some() && pos.is_active`. A cursor shader therefore draws its effects over the modal near the cursor. The fix is one term at that line, `&& !self.pane_unfocused_by_modal()`; the pane then gains focus again when the modal closes, which `ShadertoyInputs` already times. Two other places were tried on 2026-12-14 and rejected. Testing `get_modal()` in the shader unit also clears focus under a tab group popup that does not take the pane's focus (typing still reaches the pane), and would play the focus effect each time one closes. Reading focus from the outline cursor inside the shader unit works on `build`, but on the unit's own branch the outline and `PaneFrame::focused` come from the same predicate, so the test never fires there; a review marked it for deletion. Upstream's own modals (command palette, character select) keep the pane's cursor solid and are outside this entry
-- notes: `2026-12-12-pane-shader-follow-ups.md`
-
 ### `pane-shader-composing-commit`
 
 - side: gui

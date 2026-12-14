@@ -10,6 +10,8 @@
 # PATCHES.md is the only list of units. A row whose status says "not merged"
 # is skipped; every other row is merged, in ledger order, with `--no-ff`.
 # A unit whose base is another unit must come after that unit in the ledger.
+# A unit cut from a merge of two units names both in its base column and
+# comes after both.
 #
 # Nothing here touches `build` except `promote`, so a rebuild can be tried,
 # thrown away (`git branch -D build-next`) and tried again.
@@ -51,17 +53,21 @@ trap 'rm -f "$notes"' EXIT
 die() { printf 'reassemble: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 
-# One line per merged unit: "<slug> <base>", in ledger order.
+# One line per merged unit: "<slug> <base>...", in ledger order. A unit has
+# one base, or two when it was cut from a merge of two units.
 ledger_units() {
   git show build:PATCHES.md | awk -F' \\| ' '
     /^## / && seen { exit }
     /^\| `[^`]+` \| `unit\// {
       seen = 1
       slug = $1; sub(/^\| /, "", slug); gsub(/`/, "", slug)
-      base = $3; match(base, /`[^`]+`/)
-      base = substr(base, RSTART + 1, RLENGTH - 2)
+      bases = ""; rest = $3
+      while (match(rest, /`[^`]+`/)) {
+        bases = bases " " substr(rest, RSTART + 1, RLENGTH - 2)
+        rest = substr(rest, RSTART + RLENGTH)
+      }
       if ($5 ~ /not merged/) next
-      print slug, base
+      print slug bases
     }'
 }
 
@@ -105,16 +111,19 @@ base_ref() {
 
 cmd_check() {
   git fetch -q upstream && git fetch -q origin
-  local stale=0 slug base ref bref behind merged=""
-  while read -r slug base; do
+  local stale=0 slug bases base ref bref behind merged=""
+  while read -r slug bases; do
     ref="$(unit_ref "$slug")"
-    case " $merged " in *" ${base#unit/} "*) ;; *)
-      [ "$base" = "upstream/main" ] || die "ledger lists $slug before its base $base" ;;
-    esac
-    bref="$(base_ref "$base")"
-    behind="$(git rev-list --count "$ref..$bref")"
-    printf '%-28s %-36s base=%-24s behind_base=%s\n' "$slug" "$ref" "$base" "$behind"
-    [ "$behind" = 0 ] || stale=1
+    [ -n "$bases" ] || die "no base for $slug in PATCHES.md"
+    for base in $bases; do
+      case " $merged " in *" ${base#unit/} "*) ;; *)
+        [ "$base" = "upstream/main" ] || die "ledger lists $slug before its base $base" ;;
+      esac
+      bref="$(base_ref "$base")"
+      behind="$(git rev-list --count "$ref..$bref")"
+      printf '%-28s %-36s base=%-24s behind_base=%s\n' "$slug" "$ref" "$base" "$behind"
+      [ "$behind" = 0 ] || stale=1
+    done
     merged="$merged $slug"
   done < <(ledger_units)
   sort -u "$notes"
@@ -123,6 +132,7 @@ cmd_check() {
     say "Some units do not contain their base. Rebase them first (CLAUDE.md, 'When upstream moves'):"
     say "  a unit on upstream/main:   git rebase upstream/main unit/<slug>"
     say "  a stack:                   git rebase --update-refs upstream/main unit/<leaf>"
+    say "  a unit on two units:       cut it again from a merge of the two (CLAUDE.md, 'A unit that needs two units')"
     return 1
   fi
 }
