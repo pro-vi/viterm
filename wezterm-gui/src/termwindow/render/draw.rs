@@ -9,7 +9,7 @@ use ::window::glium::uniforms::{
 };
 use ::window::glium::{BlendingFunction, LinearBlendingFactor, Surface};
 use config::FreeTypeLoadTarget;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 impl crate::TermWindow {
     pub fn call_draw(&mut self, frame: &mut RenderFrame) -> anyhow::Result<()> {
@@ -32,10 +32,14 @@ impl crate::TermWindow {
             return vec![];
         }
         let panes = self.shader_panes.borrow();
-        let uniforms = self
-            .shader_inputs
-            .borrow_mut()
-            .frame_uniforms(&panes, Instant::now());
+        let effect_duration = self
+            .config
+            .webgpu_shader_animation_duration_ms
+            .map(Duration::from_millis);
+        let uniforms =
+            self.shader_inputs
+                .borrow_mut()
+                .frame_uniforms(&panes, effect_duration, Instant::now());
         panes.iter().map(|pane| pane.area).zip(uniforms).collect()
     }
 
