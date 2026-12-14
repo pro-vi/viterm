@@ -76,6 +76,7 @@ pub mod charselect;
 pub mod clipboard;
 mod command_overlay;
 mod event_timing;
+mod hover;
 mod key_to_paint;
 pub mod keyevent;
 pub mod modal;
@@ -470,6 +471,7 @@ pub struct TermWindow {
     last_mouse_coords: (usize, i64),
     window_drag_position: Option<MouseEvent>,
     current_mouse_event: Option<MouseEvent>,
+    hover: hover::HoverState,
     prev_cursor: PrevCursorPos,
     last_scroll_info: RenderableDimensions,
 
@@ -610,6 +612,7 @@ impl TermWindow {
         self.load_os_parameters();
 
         if self.focused.is_none() {
+            self.hover = Default::default();
             self.last_mouse_click = None;
             self.current_mouse_buttons.clear();
             self.current_mouse_capture = None;
@@ -820,6 +823,7 @@ impl TermWindow {
             last_mouse_coords: (0, -1),
             window_drag_position: None,
             current_mouse_event: None,
+            hover: Default::default(),
             current_modifier_and_leds: Default::default(),
             event_timing: Default::default(),
             prev_cursor: PrevCursorPos::new(),
@@ -1026,6 +1030,7 @@ impl TermWindow {
         log::debug!("{event:?}");
         match event {
             WindowEvent::Destroyed => {
+                self.hover.cancel();
                 // Ensure that we cancel any overlays we had running, so
                 // that the mux can empty out, otherwise the mux keeps
                 // the TermWindow alive via the frontend even though
@@ -1071,9 +1076,11 @@ impl TermWindow {
             }
             WindowEvent::MouseEvent(event) => {
                 self.mouse_event_impl(event, window);
+                self.hover_motion();
                 Ok(true)
             }
             WindowEvent::MouseLeave => {
+                self.hover.cancel();
                 self.mouse_leave_impl(window);
                 Ok(true)
             }
@@ -1082,6 +1089,7 @@ impl TermWindow {
                 window_state,
                 live_resizing,
             } => {
+                self.hover.cancel();
                 self.resize(dimensions, window_state, window, live_resizing);
                 Ok(true)
             }
@@ -1099,10 +1107,9 @@ impl TermWindow {
                 Ok(true)
             }
             WindowEvent::AdviseModifiersLedStatus(modifiers, leds) => {
-                // This arrives on every modifier press and release. The tab
-                // bar does not read the modifier state; only
-                // `window:keyboard_modifiers()` does, so a change needs a
-                // status update, not a tab bar rebuild.
+                self.update_hover(modifiers);
+                // Modifier changes affect previews and window:keyboard_modifiers().
+                // The tab bar itself needs no rebuild.
                 if self.current_modifier_and_leds != (modifiers, leds) {
                     self.current_modifier_and_leds = (modifiers, leds);
                     self.schedule_status_update();
@@ -1111,7 +1118,11 @@ impl TermWindow {
                 Ok(true)
             }
             WindowEvent::RawKeyEvent(event) => {
-                self.raw_key_event_impl(event, window);
+                if self.config.hover_preview.is_some() && self.hover.handle_key(&event) {
+                    event.set_handled();
+                } else {
+                    self.raw_key_event_impl(event, window);
+                }
                 Ok(true)
             }
             WindowEvent::KeyEvent(event) => {
@@ -1504,6 +1515,7 @@ impl TermWindow {
                     // Handled by frontend
                 }
                 MuxNotification::PaneFocused(_) => {
+                    self.hover.cancel();
                     // Also handled by clientpane
                     self.update_title_post_status();
                 }
@@ -1663,6 +1675,7 @@ impl TermWindow {
     }
 
     fn mux_pane_output_event(&mut self, pane_id: PaneId) {
+        self.check_hover_text(pane_id);
         metrics::histogram!("mux.pane_output_event.rate").record(1.);
         if self.is_pane_visible(pane_id) {
             if let Some(ref win) = self.window {
@@ -1974,6 +1987,7 @@ impl TermWindow {
     }
 
     pub fn config_was_reloaded(&mut self) {
+        self.hover = Default::default();
         log::debug!(
             "config was reloaded, overrides: {:?}",
             self.config_overrides
