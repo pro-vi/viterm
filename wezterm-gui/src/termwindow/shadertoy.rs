@@ -12,6 +12,9 @@
 //! To keep that meaning the shader runs once for each pane here, over the
 //! pane's area of the window. `fragCoord`, `iResolution` and the cursor are in
 //! that area's coordinates, and `iChannel0` holds a copy of just that area.
+//!
+//! What is said of Ghostty here was read in Ghostty 1.4.0:
+//! `src/renderer/generic.zig` and `src/renderer/shaders/shadertoy_prefix.glsl`.
 use mux::pane::PaneId;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -247,13 +250,11 @@ struct PaneState {
 /// back that a shader treats it as long over.
 const NEVER: f32 = 3600.;
 
-/// How old `iTime` may get before the clock starts again from zero. It is an
-/// f32 count of seconds, whose step grows with its size: after four days it is
-/// 31 ms, coarser than a frame.
+/// How old `iTime` may get before the clock starts again from zero, which it
+/// does only while no frame is owed to an effect. It is an f32 count of
+/// seconds, whose step grows with its size: after four days it is 31 ms,
+/// coarser than a frame.
 const CLOCK_RESTART_AGE: Duration = Duration::from_secs(3600);
-/// How long nothing must have changed before the clock restarts, so that no
-/// effect timed from a change is running when it does.
-const CLOCK_RESTART_QUIET: Duration = Duration::from_secs(60);
 
 pub struct ShadertoyInputs {
     epoch: Instant,
@@ -276,7 +277,7 @@ impl ShadertoyInputs {
     /// last gained focus, if any did. A change in a pane without focus is left
     /// out: cursor shaders written for Ghostty draw their effects only in the
     /// focused pane, so frames drawn for it would show nothing new.
-    pub fn last_change(&self) -> Option<Instant> {
+    fn last_change(&self) -> Option<Instant> {
         self.panes
             .values()
             .flat_map(|state| {
@@ -291,15 +292,35 @@ impl ShadertoyInputs {
             .max()
     }
 
+    /// Whether a frame is still owed to an effect. An effect runs for
+    /// `duration` after a change, and a frame is owed while the last frame took
+    /// its uniforms before that time was up, because that frame shows the
+    /// effect unfinished. This is asked of the last frame and not of the clock,
+    /// because a frame can take longer to draw than the effect has left, and
+    /// would then stay on screen. With no `duration` an effect may be running
+    /// at any time, timed by `iTime` alone.
+    pub fn animating(&self, duration: Option<Duration>) -> bool {
+        let Some(duration) = duration else {
+            return true;
+        };
+        match (self.last_change(), self.last_frame) {
+            (Some(change), Some(frame)) => frame < change + duration,
+            _ => false,
+        }
+    }
+
     /// The uniforms for each of this frame's panes, in their order. Panes
     /// not drawn in this frame are forgotten, so a pane shown again (after a
     /// tab switch) starts where its cursor is instead of gliding there.
-    pub fn frame_uniforms(&mut self, panes: &[PaneFrame], now: Instant) -> Vec<ShadertoyUniform> {
-        if now.duration_since(self.epoch) > CLOCK_RESTART_AGE
-            && self
-                .last_change()
-                .map_or(true, |t| now.duration_since(t) > CLOCK_RESTART_QUIET)
-        {
+    /// `effect_duration` is how long an effect runs after a change, if that
+    /// is known: see `animating`.
+    pub fn frame_uniforms(
+        &mut self,
+        panes: &[PaneFrame],
+        effect_duration: Option<Duration>,
+        now: Instant,
+    ) -> Vec<ShadertoyUniform> {
+        if now.duration_since(self.epoch) > CLOCK_RESTART_AGE && !self.animating(effect_duration) {
             self.epoch = now;
         }
         let epoch = self.epoch;
@@ -442,6 +463,9 @@ fn srgb(c: SrgbaTuple) -> [f32; 4] {
 mod test {
     use super::*;
     use std::mem::offset_of;
+
+    /// How long an effect runs after a change, in these tests.
+    const EFFECT: Option<Duration> = Some(Duration::from_millis(1500));
 
     const SHADER: &str = "void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     fragColor = texture(iChannel0, fragCoord / iResolution.xy);
@@ -627,14 +651,14 @@ mod test {
     fn composed_text_is_not_the_cursor() {
         let start = Instant::now();
         let mut inputs = ShadertoyInputs::new(start);
-        inputs.frame_uniforms(&[frame(1, 120., true)], start);
-        let u = inputs.frame_uniforms(&[frame(1, 120., true)], start)[0];
+        inputs.frame_uniforms(&[frame(1, 120., true)], EFFECT, start);
+        let u = inputs.frame_uniforms(&[frame(1, 120., true)], EFFECT, start)[0];
         assert_eq!(u.composing, 0);
         assert_eq!(u.time_composing, u.time - NEVER);
 
         // Composing: the cursor is hidden where it was, and the box is given.
         let typed = start + Duration::from_millis(100);
-        let u = inputs.frame_uniforms(&[composing(1, 120., 30.)], typed)[0];
+        let u = inputs.frame_uniforms(&[composing(1, 120., 30.)], EFFECT, typed)[0];
         assert_eq!(u.cursor_visible, 0);
         assert_eq!(u.current_cursor, [20., 40., 10., 20.]);
         assert_eq!(u.time_cursor_change, u.time - NEVER);
@@ -649,13 +673,13 @@ mod test {
 
         // The box grows as more is typed.
         let more = typed + Duration::from_millis(100);
-        let u = inputs.frame_uniforms(&[composing(1, 120., 50.)], more)[0];
+        let u = inputs.frame_uniforms(&[composing(1, 120., 50.)], EFFECT, more)[0];
         assert_eq!(u.composing_rect[2], 50.);
         assert_eq!(u.time_composing, u.time);
 
         // Committed: the cursor moves past the text, the box is kept.
         let committed = more + Duration::from_millis(100);
-        let u = inputs.frame_uniforms(&[frame(1, 160., true)], committed)[0];
+        let u = inputs.frame_uniforms(&[frame(1, 160., true)], EFFECT, committed)[0];
         assert_eq!(u.cursor_visible, 1);
         assert_eq!(u.previous_cursor[0], 20.);
         assert_eq!(u.current_cursor[0], 60.);
@@ -668,7 +692,7 @@ mod test {
     fn a_new_pane_starts_still() {
         let start = Instant::now();
         let mut inputs = ShadertoyInputs::new(start);
-        let u = inputs.frame_uniforms(&[frame(1, 120., false)], start)[0];
+        let u = inputs.frame_uniforms(&[frame(1, 120., false)], EFFECT, start)[0];
         // Relative to the pane's area, bottom-left corner.
         assert_eq!(u.current_cursor, [20., 40., 10., 20.]);
         assert_eq!(u.previous_cursor, u.current_cursor);
@@ -682,9 +706,9 @@ mod test {
     fn a_move_keeps_where_the_cursor_was() {
         let start = Instant::now();
         let mut inputs = ShadertoyInputs::new(start);
-        inputs.frame_uniforms(&[frame(1, 120., true)], start);
+        inputs.frame_uniforms(&[frame(1, 120., true)], EFFECT, start);
         let later = start + Duration::from_millis(500);
-        let u = inputs.frame_uniforms(&[frame(1, 130., true)], later)[0];
+        let u = inputs.frame_uniforms(&[frame(1, 130., true)], EFFECT, later)[0];
         assert_eq!(u.previous_cursor[0], 20.);
         assert_eq!(u.current_cursor[0], 30.);
         assert_eq!(u.time_cursor_change, u.time);
@@ -692,7 +716,7 @@ mod test {
 
         // Drawn again in place: nothing changed.
         let still = later + Duration::from_millis(500);
-        let u = inputs.frame_uniforms(&[frame(1, 130., true)], still)[0];
+        let u = inputs.frame_uniforms(&[frame(1, 130., true)], EFFECT, still)[0];
         assert_eq!(u.previous_cursor[0], 20.);
         assert!((u.time - u.time_cursor_change - 0.5).abs() < 1e-3);
     }
@@ -701,10 +725,10 @@ mod test {
     fn a_hidden_cursor_keeps_its_place() {
         let start = Instant::now();
         let mut inputs = ShadertoyInputs::new(start);
-        inputs.frame_uniforms(&[frame(1, 120., true)], start);
+        inputs.frame_uniforms(&[frame(1, 120., true)], EFFECT, start);
         let mut hidden = frame(1, 0., true);
         hidden.cursor = None;
-        let u = inputs.frame_uniforms(&[hidden], start + Duration::from_millis(10))[0];
+        let u = inputs.frame_uniforms(&[hidden], EFFECT, start + Duration::from_millis(10))[0];
         assert_eq!(u.cursor_visible, 0);
         assert_eq!(u.current_cursor[0], 20.);
     }
@@ -713,10 +737,10 @@ mod test {
     fn gaining_focus_is_timed() {
         let start = Instant::now();
         let mut inputs = ShadertoyInputs::new(start);
-        let u = inputs.frame_uniforms(&[frame(1, 120., false)], start)[0];
+        let u = inputs.frame_uniforms(&[frame(1, 120., false)], EFFECT, start)[0];
         assert_eq!(u.time_focus, u.time - NEVER);
         let later = start + Duration::from_millis(200);
-        let u = inputs.frame_uniforms(&[frame(1, 120., true)], later)[0];
+        let u = inputs.frame_uniforms(&[frame(1, 120., true)], EFFECT, later)[0];
         assert_eq!(u.focus, 1);
         assert_eq!(u.time_focus, u.time);
     }
@@ -725,17 +749,29 @@ mod test {
     fn a_change_in_a_pane_without_focus_starts_no_frames() {
         let start = Instant::now();
         let mut inputs = ShadertoyInputs::new(start);
-        inputs.frame_uniforms(&[frame(1, 120., true), frame(2, 120., false)], start);
+        inputs.frame_uniforms(
+            &[frame(1, 120., true), frame(2, 120., false)],
+            EFFECT,
+            start,
+        );
         let gained = inputs.last_change();
         // The pane without focus moves its cursor: its own inputs record the
         // move, but no frames are started for it.
         let later = start + Duration::from_millis(200);
-        let u = inputs.frame_uniforms(&[frame(1, 120., true), frame(2, 140., false)], later);
+        let u = inputs.frame_uniforms(
+            &[frame(1, 120., true), frame(2, 140., false)],
+            EFFECT,
+            later,
+        );
         assert_eq!(u[1].time_cursor_change, u[1].time);
         assert_eq!(inputs.last_change(), gained);
         // The same move in the focused pane starts them.
         let after = later + Duration::from_millis(200);
-        inputs.frame_uniforms(&[frame(1, 140., true), frame(2, 140., false)], after);
+        inputs.frame_uniforms(
+            &[frame(1, 140., true), frame(2, 140., false)],
+            EFFECT,
+            after,
+        );
         assert_eq!(inputs.last_change(), Some(after));
     }
 
@@ -743,47 +779,85 @@ mod test {
     fn a_shape_change_alone_is_a_change() {
         let start = Instant::now();
         let mut inputs = ShadertoyInputs::new(start);
-        inputs.frame_uniforms(&[frame(1, 120., true)], start);
+        inputs.frame_uniforms(&[frame(1, 120., true)], EFFECT, start);
         let mut bar = frame(1, 120., true);
         bar.cursor.as_mut().unwrap().style = CURSORSTYLE_BAR;
         let later = start + Duration::from_millis(200);
-        let u = inputs.frame_uniforms(&[bar], later)[0];
+        let u = inputs.frame_uniforms(&[bar], EFFECT, later)[0];
         assert_eq!(u.current_cursor_style, CURSORSTYLE_BAR);
         assert_eq!(u.previous_cursor_style, CURSORSTYLE_BLOCK);
         assert_eq!(u.time_cursor_change, u.time);
     }
 
     #[test]
-    fn the_clock_restarts_only_when_quiet() {
+    fn an_effect_ends_on_a_frame_drawn_after_its_time() {
+        // Long enough ago that the clock alone would call the effect over.
+        let start = Instant::now() - Duration::from_secs(10);
+        let mut inputs = ShadertoyInputs::new(start);
+        assert!(!inputs.animating(EFFECT));
+
+        // The pane gains focus in a frame that shows the effect begun.
+        inputs.frame_uniforms(&[frame(1, 120., true)], EFFECT, start);
+        assert!(inputs.animating(EFFECT));
+
+        // A frame drawn once the time is up shows its end.
+        inputs.frame_uniforms(
+            &[frame(1, 120., true)],
+            EFFECT,
+            start + Duration::from_millis(1950),
+        );
+        assert!(!inputs.animating(EFFECT));
+    }
+
+    #[test]
+    fn the_clock_restarts_only_between_effects() {
         let start = Instant::now();
         let mut inputs = ShadertoyInputs::new(start);
-        inputs.frame_uniforms(&[frame(1, 120., true)], start);
+        inputs.frame_uniforms(&[frame(1, 120., true)], EFFECT, start);
 
         // A move shortly before the clock is an hour old ...
-        let moved = start + CLOCK_RESTART_AGE - Duration::from_secs(30);
-        inputs.frame_uniforms(&[frame(1, 130., true)], moved);
+        let moved = start + CLOCK_RESTART_AGE - Duration::from_secs(1);
+        inputs.frame_uniforms(&[frame(1, 130., true)], EFFECT, moved);
 
-        // ... keeps it going past the hour, while the move is recent.
-        let busy = start + CLOCK_RESTART_AGE + Duration::from_secs(5);
-        let u = inputs.frame_uniforms(&[frame(1, 130., true)], busy)[0];
+        // ... keeps it going past the hour: the frame before this one showed
+        // the move's effect unfinished.
+        let busy = start + CLOCK_RESTART_AGE + Duration::from_secs(1);
+        let u = inputs.frame_uniforms(&[frame(1, 130., true)], EFFECT, busy)[0];
         assert!(u.time > CLOCK_RESTART_AGE.as_secs_f32());
 
-        // After a minute of quiet it restarts, and the move stays in the past.
-        let quiet = moved + CLOCK_RESTART_QUIET + Duration::from_secs(1);
-        let u = inputs.frame_uniforms(&[frame(1, 130., true)], quiet)[0];
+        // That frame showed its end, so the next one restarts the clock, and
+        // the move stays in the past.
+        let after = busy + Duration::from_secs(1);
+        let u = inputs.frame_uniforms(&[frame(1, 130., true)], EFFECT, after)[0];
         assert_eq!(u.time, 0.);
-        assert!(u.time_cursor_change < -60.);
+        assert!(u.time_cursor_change < -2.);
+    }
+
+    #[test]
+    fn the_clock_keeps_going_when_effects_have_no_end() {
+        let start = Instant::now();
+        let mut inputs = ShadertoyInputs::new(start);
+        inputs.frame_uniforms(&[frame(1, 120., true)], None, start);
+
+        // An hour old, and long after the last change.
+        let later = start + CLOCK_RESTART_AGE + Duration::from_secs(1);
+        let u = inputs.frame_uniforms(&[frame(1, 120., true)], None, later)[0];
+        assert!(u.time > CLOCK_RESTART_AGE.as_secs_f32());
     }
 
     #[test]
     fn panes_not_drawn_are_forgotten() {
         let start = Instant::now();
         let mut inputs = ShadertoyInputs::new(start);
-        inputs.frame_uniforms(&[frame(1, 120., true), frame(2, 120., false)], start);
+        inputs.frame_uniforms(
+            &[frame(1, 120., true), frame(2, 120., false)],
+            EFFECT,
+            start,
+        );
         let later = start + Duration::from_millis(100);
-        inputs.frame_uniforms(&[frame(2, 120., false)], later);
+        inputs.frame_uniforms(&[frame(2, 120., false)], EFFECT, later);
         // Shown again somewhere else: no glide from where it was.
-        let u = inputs.frame_uniforms(&[frame(1, 300., true)], later)[0];
+        let u = inputs.frame_uniforms(&[frame(1, 300., true)], EFFECT, later)[0];
         assert_eq!(u.previous_cursor, u.current_cursor);
     }
 }

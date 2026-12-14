@@ -122,14 +122,12 @@ impl crate::TermWindow {
                 // A pane shader may be set to animate only for a while after
                 // a change that starts its effects: the focused pane's cursor
                 // or composed text, or a pane gaining focus.
-                let animating = match self.config.webgpu_shader_animation_duration_ms {
-                    Some(ms) if webgpu.pane_shader.borrow().is_some() => self
-                        .shader_inputs
-                        .borrow()
-                        .last_change()
-                        .map_or(false, |t| t.elapsed() < Duration::from_millis(ms)),
-                    _ => true,
-                };
+                let animating = webgpu.pane_shader.borrow().is_none()
+                    || self.shader_inputs.borrow().animating(
+                        self.config
+                            .webgpu_shader_animation_duration_ms
+                            .map(Duration::from_millis),
+                    );
                 if fps > 0 && animating {
                     let frame_interval = Duration::from_millis(1000 / fps as u64);
                     let next_frame = Instant::now() + frame_interval;

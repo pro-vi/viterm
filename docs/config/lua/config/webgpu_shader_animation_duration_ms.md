@@ -30,8 +30,8 @@ config.webgpu_shader_animation_duration_ms = 1500
 
 A `.glsl` shader defines Shadertoy's entry point,
 `void mainImage(out vec4 fragColor, in vec2 fragCoord)`, and reads the pane
-from `iChannel0` and the uniforms Ghostty provides: `iResolution`, `iTime`,
-`iTimeDelta`, `iFrame`, `iCurrentCursor`, `iPreviousCursor`,
+from `iChannel0` and the uniforms Ghostty 1.4.0 provides: `iResolution`,
+`iTime`, `iTimeDelta`, `iFrame`, `iCurrentCursor`, `iPreviousCursor`,
 `iCurrentCursorColor`, `iPreviousCursorColor`, `iCurrentCursorStyle`,
 `iPreviousCursorStyle`, `iCursorVisible`, `iTimeCursorChange`, `iFocus`,
 `iTimeFocus`, `iPalette`, `iBackgroundColor`, `iForegroundColor`,
@@ -47,3 +47,10 @@ A shader can light the composition from uniforms that only WezTerm provides:
 its box (given like `iCurrentCursor`, and kept after the composition ends),
 `wezterm_composing_color` is its color, and `wezterm_time_composing` is when
 it last started, changed or ended.
+
+`iTime` counts seconds as a 32-bit float, which gets coarser as it grows. When
+this option is set, `iTime` starts again from zero once it is an hour old and
+the frames for the last change have been drawn; the times of earlier changes
+(`iTimeCursorChange`, `iTimeFocus`, `wezterm_time_composing`) then turn
+negative, so the time since each change stays right. When this option is not
+set, `iTime` counts on, because an effect timed by `iTime` alone may be running.
