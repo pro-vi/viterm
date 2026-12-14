@@ -597,7 +597,8 @@ impl crate::TermWindow {
                     .max_y()
                     .round()
                     .min(self.dimensions.pixel_height as f32);
-                let focused = self.focused.is_some() && pos.is_active;
+                let focused =
+                    self.focused.is_some() && pos.is_active && !self.pane_unfocused_by_modal();
                 self.shader_panes.borrow_mut().push(PaneFrame {
                     pane_id,
                     area: [

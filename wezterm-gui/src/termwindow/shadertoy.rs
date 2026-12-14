@@ -223,7 +223,7 @@ pub struct PaneFrame {
     /// scrolled out of view.
     pub cursor: Option<DrawnCursor>,
     /// The pane takes keyboard input: it is the active pane of a focused
-    /// window.
+    /// window, and no open modal unfocuses it (`Modal::unfocuses_pane`).
     pub focused: bool,
     pub palette: ColorPalette,
 }

@@ -40,6 +40,10 @@ from `iChannel0` and the uniforms Ghostty 1.4.0 provides: `iResolution`,
 rectangles are in pixels within the pane's area, with y growing downward.
 Colors are sRGB values; the pane in `iChannel0` holds linear values.
 
+While the picker that [window:show_picker()](../window/show_picker.md) opens
+is shown, `iFocus` is 0 in every pane. When it closes, the active pane counts
+as gaining focus, and `iTimeFocus` is that moment.
+
 While an input method or a dead key composes text, no cursor is shown:
 `iCursorVisible` is 0 and the other cursor uniforms keep their last values.
 A shader can light the composition from uniforms that only WezTerm provides:
