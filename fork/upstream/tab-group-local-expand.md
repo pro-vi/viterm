@@ -7,8 +7,8 @@ force extra tab-bar rows and reflow terminal panes.
 
 This change adds an opt-in `tab_group_expand_active` option (default `false`)
 stacked on `unit/tab-group-popup-grid` (`5d4b4c3b7`, which itself sits on
-`unit/tab-groups`; commits `de3a73949` and `4de5efe0b` are `fixup!` commits to
-autosquash into `b482a0c14` before submission):
+`unit/tab-groups`; commits `de3a73949`, `4de5efe0b` and `b87e1940a` are
+`fixup!` commits to autosquash into `b482a0c14` before submission):
 
 - **Bounded inline capsule (`config/src/config.rs`,
   `wezterm-gui/src/termwindow/render/fancy_tab_bar.rs`):** When
@@ -24,6 +24,10 @@ autosquash into `b482a0c14` before submission):
     widths (`plan_local_expand_radius`, `local_expand_worst_width`) so stepping
     across members keeps sibling items stable instead of shifting tabs as
     titles change.
+  - When not even the active tab alone between its stubs fits the width
+    left, the group stays folded (`plan_local_expand_radius` returns `None`)
+    rather than draw a capsule that pushes the tabs after it past the
+    window's edge.
 - **Clickable overflow stubs and attention tinting (`wezterm-gui/src/tabbar.rs`,
   `wezterm-gui/src/termwindow/render/fancy_tab_bar.rs`):** Hidden tabs on each
   side collapse into `TabBarItem::TabGroupStub` chips (or a neutral
@@ -72,6 +76,12 @@ debug build on macOS):
   `Bottom` initial scroll, `Radius(1)` fallback, mark deduplication, no-cap
   `All` width accounting, union anchor calculation, and mark-priority lookup in
   `pick_stub_tint_color`) each failed their corresponding unit test assertion.
+- For `b87e1940a`, on the unit branch: `cargo fmt --all -- --check` clean;
+  `cargo test -p wezterm-gui --bin wezterm-gui -- --skip bench_shaping`:
+  65 passed. `plan_local_expand_radius_scales_down_from_all_to_radius_zero`
+  expects `None` below the narrowest capsule and fails when `Radius(0)` is
+  returned unconditionally, as it was before; it had asserted `Radius(0)` at a
+  budget `Radius(0)` does not fit.
 - Throwaway WebGpu GUI captures (`--config-file` with no plugins or unix
   domains, zero logged errors across all 6 configs) on the unit-branch debug
   binary verified:
