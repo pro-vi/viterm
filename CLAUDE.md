@@ -217,7 +217,7 @@ bash ci/deploy.sh                            # packages WezTerm-macos-<tag>/WezT
 e=~/.local/opt/viterm-engine.app
 old=$("$e/Contents/MacOS/wezterm" --version | awk '{print $2}')
 cp -R WezTerm-macos-<tag>/WezTerm.app "$e.new" &&
-  codesign --force --deep --sign uttr-dev "$e.new" &&
+  codesign --force --deep --sign provi-codesign "$e.new" &&
   codesign --verify --strict --deep "$e.new" &&
   mv "$e" "$e.prev-$old" &&
   mv "$e.new" "$e" &&
@@ -249,7 +249,7 @@ ViTerm; the mux server stays on the engine it started from until
 `viterm restart`, which ends every pane's program (bootstrap 481ea951,
 2026-12-10). Never keep a copy under `target/`, which `cargo clean` deletes.
 
-The engine is signed with the fixed local identity `uttr-dev` (a self-signed
+The engine is signed with the fixed local identity `provi-codesign` (a self-signed
 code-signing certificate in the login keychain, the one uttr's
 `scripts/bundle.sh` also signs with; `security find-identity -v -p codesigning`
 lists it) before it takes the engine's name. `ci/deploy.sh` leaves the bundle
