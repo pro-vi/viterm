@@ -53,6 +53,7 @@ mod spawn;
 mod stats;
 mod tabbar;
 mod termwindow;
+mod text_targets;
 mod unicode_names;
 mod uniforms;
 mod update;

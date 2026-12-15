@@ -424,8 +424,7 @@ impl CopyRenderable {
         self.window
             .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
                 let mut selection = term_window.selection(pane_id);
-                selection.origin.take();
-                selection.range.take();
+                selection.clear();
             })));
     }
 
@@ -515,6 +514,7 @@ impl CopyRenderable {
         self.window
             .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
                 let mut selection = term_window.selection(pane_id);
+                selection.target = None;
                 selection.origin = Some(start);
                 selection.range = Some(range);
                 selection.rectangular = mode == SelectionMode::Block;

@@ -1722,8 +1722,7 @@ impl TermWindow {
                 };
 
             if clear_selection {
-                self.selection(pane.pane_id()).range.take();
-                self.selection(pane.pane_id()).origin.take();
+                self.selection(pane.pane_id()).clear();
                 self.selection(pane.pane_id()).seqno = pane.get_current_seqno();
             }
         }
