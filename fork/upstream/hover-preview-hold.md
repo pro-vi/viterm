@@ -33,11 +33,19 @@ Checked the standalone branch at `bf0a079bd` on its text targets base
 passed. Seven faults planted one at a time in the source each failed
 the tests written for them, and the source was restored afterwards.
 
-No interactive run is claimed yet. Whether a terminal window keeps
-receiving pointer motion while another window covers the pointer was
-not measured on any platform, so the `inside` and `outside` reports
-rest on an unverified premise. The rule that stops the highlight has
-no test, because it needs a pane.
+A macOS 26.6.2 guest ran a release build that contains this change,
+with WebGPU and a native test viewer as the helper. Posted pointer,
+wheel and modifier events held Option over a cited path. The preview
+stayed when the pointer left the path and while it was over the
+preview. A scroll and a press in the preview left the terminal in
+front, and releasing Option then closed the preview, so the terminal
+still had the keyboard. Return kept the window. While the pointer was
+over the preview, where it covered part of the terminal window, the
+terminal logged 71 pointer events in 4.7 s. That motion is what the
+`inside` report exists for. The run put no second match under the
+preview, so only unit tests cover the rule that then starts no other
+preview. The rule that stops the highlight has no test, because it
+needs a pane.
 
-An AI coding agent implemented and tested this change. No manual
-hardware test or test on another OS is claimed.
+An AI coding agent implemented and tested this change using generated
+input events. No manual hardware test or test on another OS is claimed.
