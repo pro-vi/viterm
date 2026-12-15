@@ -1,8 +1,9 @@
 # `hover_preview`
 
 Hold a modifier over matching terminal text to start a preview program.
-Releasing the modifier dismisses the preview. Press Return while the
-preview is visible to keep it, or Escape to dismiss it.
+A visible preview stays when the pointer moves off the match, until the
+modifier is released. Press Return while the preview is visible to keep
+it, or Escape to dismiss it.
 
 This feature is off by default. The program must understand the pipe
 protocol below. Setting an ordinary file opener here will not work.
@@ -31,7 +32,8 @@ config.hover_preview = {
 - `rules` use the same syntax as [hyperlink_rules](hyperlink_rules.md).
   Matching uses the text under the pointer in the hovered pane, including
   soft-wrapped rows. When matches overlap, the longest highlighted span
-  wins. The span is highlighted while the helper is ready. The user's
+  wins. The span is highlighted while the preview is visible and the
+  pane still displays the match. The user's
   selection and clipboard stay intact.
 - `delay_ms` is an optional dwell time in milliseconds, defaulting to zero.
   A short delay lets modifier shortcuts finish before a helper starts.
@@ -98,9 +100,30 @@ Treat both as untrusted input. Validate paths and display content without
 executing it. A preview should leave the terminal in the foreground.
 
 Once the preview is visible, write `ready\n` to standard output and flush it.
-Until then, Return and Escape keep their usual bindings. Return sends
-`keep\n` on standard input before closing it. The helper can now keep its
-window and take focus. An end of file without that message means dismiss,
-including when the helper is still starting. This also happens if the
-pointer leaves the match, the terminal loses focus, or another shortcut is
-used. The process must exit or close its preview in response to EOF.
+Until then, Return and Escape keep their usual bindings, and the helper is
+dismissed when the pointer leaves the match or the match changes. From
+then on the preview stays through both, while the modifier is held.
+
+Return sends `keep\n` on standard input before closing it. The helper can
+now keep its window and take focus. An end of file without that message
+means dismiss, including when the helper is still starting. The process
+must exit or close its preview in response.
+
+Standard input closes without `keep\n` when the modifier is released or
+another is added, any other key is pressed, a mouse button or the wheel is
+used in the window, the window is resized or loses focus, or the
+configuration is reloaded. A change of the active pane does not close a
+visible preview.
+
+While a preview is visible, pointing at another match starts a helper for
+that match, and the first preview is dismissed when the second reports
+`ready`, so the two can overlap for a moment. Before a preview is visible,
+pointing at another match dismisses it at once.
+
+A preview window that the pointer can enter should write `inside\n` when
+the pointer enters it and `outside\n` when it leaves, flushing each line.
+While the pointer is inside, the terminal starts no other preview,
+because it may still receive pointer motion for the text under the
+preview. Other output lines are ignored. The terminal stops reading the
+helper's output once it has sent `keep\n` or closed standard input, so a
+later report can fail to write. Ignore that failure.
