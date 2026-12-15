@@ -958,7 +958,7 @@ impl TermWindow {
                 Ok(true)
             }
             WindowEvent::MouseLeave => {
-                self.hover.cancel();
+                self.hover.off_target();
                 self.mouse_leave_impl(window);
                 Ok(true)
             }
@@ -1316,7 +1316,7 @@ impl TermWindow {
                     // Handled by frontend
                 }
                 MuxNotification::PaneFocused(_) => {
-                    self.hover.cancel();
+                    self.hover.off_target();
                     // Also handled by clientpane
                     self.update_title_post_status();
                 }

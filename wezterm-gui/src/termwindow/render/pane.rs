@@ -296,7 +296,7 @@ impl crate::TermWindow {
                 sel.range,
                 sel.rectangular,
                 self.hover
-                    .highlight(pos.pane.pane_id())
+                    .highlight_on(&*pos.pane)
                     .or_else(|| sel.target.clone()),
             )
         };

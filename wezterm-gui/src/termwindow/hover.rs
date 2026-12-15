@@ -1,13 +1,15 @@
 //! A modifier-held preview owns a private pipe to one optional helper.
 //! Dropping the sender (including on window teardown) closes the preview.
+//! A visible preview stays until the modifier is released or the window
+//! is used another way. At most one more match waits behind it.
 //! Keep paths and surrounding terminal text out of process arguments and logs.
-use super::TermWindow;
+use super::{TermWindow, TermWindowNotif};
 use crate::text_targets::{self, TextTarget};
 use ::window::{Modifiers, MouseEventKind, PhysKeyCode, RawKeyEvent, Window, WindowOps};
 use config::HoverPreview;
-use mux::pane::{CachePolicy, PaneId};
+use mux::pane::{CachePolicy, Pane, PaneId};
 use mux::Mux;
-use smol::io::{AsyncReadExt, AsyncWriteExt};
+use smol::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use smol::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,6 +20,10 @@ use wezterm_term::StableRowIndex;
 #[derive(Default)]
 pub(super) struct HoverState {
     job: Option<Job>,
+    // Another match the pointer rests on while `job` is still visible.
+    // It takes over once its own preview is visible, or when `job` ends
+    // first.
+    next: Option<Job>,
     screen: Option<ScreenTargets>,
     // Don't reopen on incidental mouse motion during an unrelated shortcut.
     blocked: bool,
@@ -34,9 +40,36 @@ struct ScreenTargets {
 
 struct Job {
     target: Target,
+    // The cells of the match as they were when the pointer found it.
+    shown: String,
     mods: Modifiers,
+    // Set while the helper's preview is visible: from its `ready` report
+    // until it ends.
     ready: Arc<AtomicBool>,
+    // The helper reports that the pointer is over its preview.
+    inside: Arc<AtomicBool>,
     keep: smol::channel::Sender<()>,
+}
+
+impl Job {
+    /// The helper has reported `ready` and has not ended.
+    fn visible(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Slot {
+    Job,
+    Next,
+}
+
+/// What a helper writes on a line of its own.
+#[derive(Debug, PartialEq)]
+enum Report {
+    Ready,
+    Inside,
+    Outside,
 }
 
 #[derive(PartialEq)]
@@ -47,7 +80,10 @@ struct Target {
 }
 
 impl TermWindow {
-    fn hover_target(&mut self, config: &HoverPreview) -> Option<(Target, serde_json::Value)> {
+    fn hover_target(
+        &mut self,
+        config: &HoverPreview,
+    ) -> Option<(Target, Arc<dyn Pane>, serde_json::Value)> {
         let event = self.current_mouse_event.as_ref()?;
         if self.focused.is_none()
             || self.modal.borrow().is_some()
@@ -126,6 +162,7 @@ impl TermWindow {
                 hit,
                 cwd,
             },
+            pos.pane.clone(),
             anchor,
         ))
     }
@@ -144,28 +181,36 @@ impl TermWindow {
         if self.hover.blocked || config.command.is_empty() {
             return;
         }
-        let Some((target, anchor)) = self.hover_target(config) else {
-            self.hover.job = None;
+        let Some((target, pane, anchor)) = self.hover_target(config) else {
+            self.hover.off_target();
             return;
         };
-        if self.hover.job.as_ref().map(|job| &job.target) == Some(&target) {
+        let Some(slot) = self.hover.slot(&target) else {
             return;
-        }
+        };
         let Some(window) = self.window.clone() else {
             return;
         };
+        let shown = displayed(&*pane, &target.hit);
         let mut request =
             serde_json::json!({"text":target.hit.text, "cwd":target.cwd, "anchor":anchor})
                 .to_string();
         request.push('\n');
         let ready = Arc::new(AtomicBool::new(false));
+        let inside = Arc::new(AtomicBool::new(false));
         let (keep, rx) = smol::channel::bounded(1);
-        self.hover.job = Some(Job {
+        let job = Some(Job {
             target,
+            shown,
             mods,
             ready: ready.clone(),
+            inside: inside.clone(),
             keep,
         });
+        match slot {
+            Slot::Job => self.hover.job = job,
+            Slot::Next => self.hover.next = job,
+        }
         let command = config.command.clone();
         let delay = Duration::from_millis(config.delay_ms);
         smol::spawn(async move {
@@ -173,11 +218,11 @@ impl TermWindow {
             if rx.is_closed() {
                 return;
             }
-            if let Err(err) = run(&command, request, rx, &ready, &window).await {
+            if let Err(err) = run(&command, request, rx, &ready, &inside, &window).await {
                 log::debug!("hover preview: {}", err.kind());
             }
             ready.store(false, Ordering::Release);
-            window.invalidate();
+            settle_soon(&window);
         })
         .detach();
     }
@@ -191,21 +236,26 @@ impl TermWindow {
         {
             self.hover.screen = None;
         }
-        if !self
-            .hover
-            .job
-            .as_ref()
-            .is_some_and(|job| job.target.pane == pane_id)
-        {
+        self.hover.settle();
+        // A visible preview stays; `highlight_on` stops marking text the pane
+        // no longer displays. A match still waiting for its preview goes with
+        // the text under the pointer.
+        let waiting = |job: &Option<Job>| {
+            job.as_ref()
+                .is_some_and(|job| job.target.pane == pane_id && !job.visible())
+        };
+        if !waiting(&self.hover.job) && !waiting(&self.hover.next) {
             return;
         }
         let live_config = self.config.clone();
         let Some(config) = &live_config.hover_preview else {
             return;
         };
-        let current = self.hover_target(config);
-        if current.as_ref().map(|(t, _)| t) != self.hover.job.as_ref().map(|job| &job.target) {
-            self.hover.cancel();
+        match self.hover_target(config) {
+            Some((target, ..)) => {
+                self.hover.slot(&target);
+            }
+            None => self.hover.off_target(),
         }
     }
 
@@ -219,20 +269,90 @@ impl TermWindow {
                 return;
             }
         }
-        self.hover.job = None;
+        // Motion updates the preview. A button, the wheel or any other mouse
+        // event dismisses it.
+        self.hover.dismiss();
     }
 }
 
 impl HoverState {
     pub(super) fn cancel(&mut self) {
         self.screen = None;
-        self.job = None;
+        self.dismiss();
     }
 
-    pub(super) fn highlight(&self, pane: PaneId) -> Option<Arc<TextTarget>> {
+    fn dismiss(&mut self) {
+        self.job = None;
+        self.next = None;
+    }
+
+    /// Treat the pointer as on no match: drop a match that is waiting for
+    /// its preview and keep a visible preview.
+    pub(super) fn off_target(&mut self) {
+        if self.settle() {
+            self.next = None;
+        } else {
+            self.job = None;
+        }
+    }
+
+    /// Drop the previews that no longer fit the match under the pointer,
+    /// then say where a helper for `target` belongs, or `None` when it
+    /// needs none.
+    fn slot(&mut self, target: &Target) -> Option<Slot> {
+        if !self.settle() {
+            self.job = self.job.take().filter(|job| job.target == *target);
+            return self.job.is_none().then_some(Slot::Job);
+        }
+        let wanted = self
+            .job
+            .as_ref()
+            .is_some_and(|job| job.target != *target && !job.inside.load(Ordering::Acquire));
+        self.next = self
+            .next
+            .take()
+            .filter(|next| wanted && next.target == *target);
+        (wanted && self.next.is_none()).then_some(Slot::Next)
+    }
+
+    /// Let a match waiting behind a visible preview take over once its own
+    /// preview is visible, or once the preview it waited behind is gone.
+    /// Drop it instead while the pointer is inside the visible preview.
+    /// Returns whether `job` is visible, read once, so a helper that ends
+    /// meanwhile cannot split a decision.
+    fn settle(&mut self) -> bool {
+        let visible = self.job.as_ref().is_some_and(Job::visible);
+        let Some(next) = &self.next else {
+            return visible;
+        };
+        if !visible {
+            self.job = self.next.take();
+            return self.job.as_ref().is_some_and(Job::visible);
+        }
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|job| job.inside.load(Ordering::Acquire))
+        {
+            self.next = None;
+        } else if next.visible() {
+            self.job = self.next.take();
+        }
+        true
+    }
+
+    fn highlight(&self, pane: PaneId) -> Option<Arc<TextTarget>> {
         let job = self.job.as_ref()?;
-        (job.target.pane == pane && job.ready.load(Ordering::Acquire))
-            .then(|| job.target.hit.clone())
+        (job.target.pane == pane && job.visible()).then(|| job.target.hit.clone())
+    }
+
+    /// The match to mark in `pane`, while the pane still displays it.
+    pub(super) fn highlight_on(&self, pane: &dyn Pane) -> Option<Arc<TextTarget>> {
+        self.highlight(pane.pane_id()).filter(|hit| {
+            self.job
+                .as_ref()
+                .is_some_and(|job| job.shown == displayed(pane, hit))
+        })
     }
 
     pub(super) fn handle_key(&mut self, key: &RawKeyEvent) -> bool {
@@ -245,12 +365,13 @@ impl HoverState {
         if !key.key_is_down || key.key.is_modifier() {
             return false;
         }
+        self.settle();
+        self.next = None;
         let Some(job) = self.job.take() else {
             return false;
         };
         self.blocked = true;
-        if key.modifiers.remove_positional_mods() != job.mods || !job.ready.load(Ordering::Acquire)
-        {
+        if key.modifiers.remove_positional_mods() != job.mods || !job.visible() {
             return false;
         }
         match key.phys_code.or_else(|| key.key.to_phys()) {
@@ -267,11 +388,64 @@ impl HoverState {
     }
 }
 
+/// The text in the cells of a match, to tell when a pane stops displaying it.
+fn displayed(pane: &dyn Pane, target: &TextTarget) -> String {
+    let mut text = String::new();
+    for (row, columns) in &target.cells {
+        let (_, lines) = pane.get_lines(*row..*row + 1);
+        if let Some(line) = lines.first() {
+            text.push_str(&line.columns_as_str(columns.clone()));
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// After a helper reports or ends, run `settle` on the GUI thread and
+/// repaint.
+fn settle_soon(window: &Window) {
+    window.notify(TermWindowNotif::Apply(Box::new(|term_window| {
+        term_window.hover.settle();
+        if let Some(window) = &term_window.window {
+            window.invalidate();
+        }
+    })));
+}
+
+/// The next report in a helper's output, or `None` at its end. Any other
+/// line is skipped, sixteen bytes at a time, so a stray program cannot make
+/// this hold more.
+async fn next_report(output: &mut (impl AsyncBufRead + Unpin)) -> std::io::Result<Option<Report>> {
+    let mut piece = Vec::new();
+    let mut line_start = true;
+    loop {
+        piece.clear();
+        if (&mut *output)
+            .take(16)
+            .read_until(b'\n', &mut piece)
+            .await?
+            == 0
+        {
+            return Ok(None);
+        }
+        if line_start {
+            match piece.as_slice() {
+                b"ready\n" => return Ok(Some(Report::Ready)),
+                b"inside\n" => return Ok(Some(Report::Inside)),
+                b"outside\n" => return Ok(Some(Report::Outside)),
+                _ => {}
+            }
+        }
+        line_start = piece.ends_with(b"\n");
+    }
+}
+
 async fn run(
     command: &[String],
     request: String,
     keep: smol::channel::Receiver<()>,
     ready: &AtomicBool,
+    inside: &AtomicBool,
     window: &Window,
 ) -> std::io::Result<()> {
     let mut child = Command::new(&command[0])
@@ -281,21 +455,30 @@ async fn run(
         .stderr(Stdio::null())
         .spawn()?;
     let mut input = child.stdin.take().unwrap();
-    let mut output = child.stdout.take().unwrap();
-    // Release must close stdin even while the helper is still starting.
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    // Release must close stdin even while the helper is still starting or
+    // writing, so it is asked first.
     let pin = smol::future::or(
+        async { Ok::<_, std::io::Error>(keep.recv().await.is_ok()) },
         async {
             input.write_all(request.as_bytes()).await?;
-            let mut reply = [0; 6];
-            output.read_exact(&mut reply).await?;
-            if &reply == b"ready\n" {
-                ready.store(true, Ordering::Release);
-                window.invalidate();
-                child.status().await?;
-            }
+            let reports = async {
+                while let Some(report) = next_report(&mut output).await? {
+                    match report {
+                        Report::Ready => ready.store(true, Ordering::Release),
+                        Report::Inside => inside.store(true, Ordering::Release),
+                        Report::Outside => inside.store(false, Ordering::Release),
+                    }
+                    settle_soon(window);
+                }
+                // Another process can still hold the helper's output open.
+                // The helper's own exit ends the preview.
+                std::future::pending::<std::io::Result<()>>().await
+            };
+            let exit = async { child.status().await.map(|_| ()) };
+            smol::future::or(exit, reports).await?;
             Ok(false)
         },
-        async { Ok::<_, std::io::Error>(keep.recv().await.is_ok()) },
     )
     .await?;
     if pin {
@@ -360,21 +543,28 @@ mod tests {
         assert_eq!(range.end, SelectionCoordinate::x_y(14, 18));
     }
 
-    fn job(visible: bool) -> (HoverState, smol::channel::Receiver<()>) {
+    fn job_for(text: &str, visible: bool) -> (Job, smol::channel::Receiver<()>) {
         let (keep, rx) = smol::channel::bounded(1);
         let job = Job {
             target: Target {
                 pane: 4,
                 hit: Arc::new(TextTarget {
-                    text: "preview".into(),
+                    text: text.into(),
                     cells: vec![(0, 0..7)],
                 }),
                 cwd: None,
             },
+            shown: text.into(),
             mods: Modifiers::ALT,
             ready: Arc::new(AtomicBool::new(visible)),
+            inside: Arc::new(AtomicBool::new(false)),
             keep,
         };
+        (job, rx)
+    }
+
+    fn job(visible: bool) -> (HoverState, smol::channel::Receiver<()>) {
+        let (job, rx) = job_for("preview", visible);
         (
             HoverState {
                 job: Some(job),
@@ -441,5 +631,133 @@ mod tests {
         state.cancel();
         assert!(!state.handle_key(&key('\r')));
         assert!(rx.is_closed() && rx.is_empty());
+    }
+    #[test]
+    fn a_visible_preview_stays_when_the_pointer_leaves_its_match() {
+        let (mut state, rx) = job(true);
+        state.off_target();
+        assert!(state.highlight(4).is_some() && !rx.is_closed());
+
+        // Until its preview is visible, a match goes with the pointer.
+        let (mut waiting, rx) = job(false);
+        waiting.off_target();
+        assert!(rx.is_closed());
+    }
+
+    #[test]
+    fn another_match_takes_over_once_its_own_preview_is_visible() {
+        let (mut state, first) = job(true);
+        let (second, rx) = job_for("second", false);
+        let target = second.target.hit.clone();
+        assert_eq!(state.slot(&second.target), Some(Slot::Next));
+        state.next = Some(second);
+        // Resting on it starts no second helper, and the first preview stays.
+        let same = Target {
+            pane: 4,
+            hit: target.clone(),
+            cwd: None,
+        };
+        assert_eq!(state.slot(&same), None);
+        assert!(!first.is_closed() && state.highlight(4).unwrap().text == "preview");
+
+        state
+            .next
+            .as_ref()
+            .unwrap()
+            .ready
+            .store(true, Ordering::Release);
+        state.settle();
+        assert!(first.is_closed() && !rx.is_closed());
+        assert!(state.next.is_none() && state.highlight(4) == Some(target));
+    }
+
+    #[test]
+    fn leaving_a_waiting_match_ends_only_its_helper() {
+        let (mut state, first) = job(true);
+        let (second, rx) = job_for("second", false);
+        state.next = Some(second);
+        state.off_target();
+        assert!(rx.is_closed() && !first.is_closed());
+        assert!(state.highlight(4).is_some());
+    }
+
+    #[test]
+    fn a_pointer_inside_the_preview_starts_no_other() {
+        let (mut state, first) = job(true);
+        state
+            .job
+            .as_ref()
+            .unwrap()
+            .inside
+            .store(true, Ordering::Release);
+        let (second, rx) = job_for("second", true);
+        assert_eq!(state.slot(&second.target), None);
+        // A match that began waiting before the helper's report gives way too.
+        state.next = Some(second);
+        state.settle();
+        assert!(rx.is_closed() && !first.is_closed());
+        assert_eq!(state.highlight(4).unwrap().text, "preview");
+    }
+
+    #[test]
+    fn return_keeps_the_visible_preview_and_ends_a_waiting_match() {
+        let (mut state, first) = job(true);
+        let (second, rx) = job_for("second", false);
+        state.next = Some(second);
+        assert!(state.handle_key(&key('\r')));
+        assert_eq!(first.try_recv(), Ok(()));
+        assert!(rx.is_closed() && state.next.is_none());
+    }
+
+    #[test]
+    fn a_waiting_match_replaces_a_preview_that_ended_by_itself() {
+        let (mut state, first) = job(true);
+        let (second, rx) = job_for("second", false);
+        state.next = Some(second);
+        state
+            .job
+            .as_ref()
+            .unwrap()
+            .ready
+            .store(false, Ordering::Release);
+        state.settle();
+        assert!(first.is_closed() && !rx.is_closed());
+        assert_eq!(state.job.as_ref().unwrap().target.hit.text, "second");
+    }
+
+    fn reports(output: &[u8]) -> Vec<Report> {
+        smol::block_on(async {
+            let mut output = BufReader::new(output);
+            let mut seen = vec![];
+            while let Some(report) = next_report(&mut output).await.unwrap() {
+                seen.push(report);
+            }
+            seen
+        })
+    }
+
+    #[test]
+    fn only_a_report_on_a_line_of_its_own_counts() {
+        assert_eq!(
+            reports(b"ready\ninside\noutside\n"),
+            [Report::Ready, Report::Inside, Report::Outside]
+        );
+        // Sixteen bytes of something else, then a word that ends the line.
+        assert_eq!(reports(b"0123456789abcdefready\n"), []);
+        assert_eq!(
+            reports(b"0123456789abcdef0123456789abcdefinside\nready\n"),
+            [Report::Ready]
+        );
+        assert_eq!(reports(b"ready"), []);
+        assert_eq!(reports(b" ready\nREADY\nready \n\n"), []);
+    }
+
+    #[test]
+    fn other_output_is_skipped_whatever_its_bytes() {
+        // A three-byte character split across two pieces, then bytes that
+        // are no text at all.
+        let mut output = "opening /tmp/a/\u{56fe}\n".as_bytes().to_vec();
+        output.extend_from_slice(b"\xff\xfe\x00\nready\n");
+        assert_eq!(reports(&output), [Report::Ready]);
     }
 }
