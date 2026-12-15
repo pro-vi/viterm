@@ -36,6 +36,44 @@ config.hover_preview = {
 - `delay_ms` is an optional dwell time in milliseconds, defaulting to zero.
   A short delay lets modifier shortcuts finish before a helper starts.
 
+## Visible text targets
+
+The preview and [QuickSelectArgs](../keyassignment/QuickSelectArgs.md)
+can share a list of rules. They resolve a value and the specific cells
+that display it. You can point at any of those cells. A terminal soft
+wrap is already part of the same logical line.
+
+An explicit OSC 8 hyperlink supplies its destination when the rule
+matches the entire URI. A link label can differ from the destination.
+Apply the same checks to both kinds of input. Treat a URI supplied by a
+terminal program as untrusted.
+
+When a program prints its own line breaks, it can be ambiguous which
+rows belong together. The optional synchronous `text-target-spans`
+event receives the visible logical lines as one string separated by
+newline characters, and the pane width in cells. Return a list of
+groups of slices. Each slice is a table of three numbers, the logical
+row, first byte and last byte. All three are one-based, and the last
+byte is inclusive. Slices must be on consecutive rows and start and end
+on whole cells. Only whitespace may be omitted at a join.
+
+For example, a program might print `  report-` on the first row and
+`  final.pdf` on the second. This minimal handler recognizes that pair.
+
+```lua
+wezterm.on('text-target-spans', function(text, cols)
+  if text:match('^  report%-\n  final%.pdf') then
+    return { { { 1, 3, 9 }, { 2, 3, 11 } } }
+  end
+  return {}
+end)
+```
+
+Rules run on the joined text before individual rows, so a matching
+`report-final.pdf` takes priority over `final.pdf` alone. The indentation
+is outside the target. The callback runs on the GUI thread. Avoid
+blocking calls, logging the terminal contents or changing the pane.
+
 ## Preview program
 
 Each match gets its own process. Standard input begins with a UTF-8 JSON

@@ -291,12 +291,15 @@ impl crate::TermWindow {
         }
 
         // The preview highlight is paint only. It never changes the selection or clipboard.
-        let (selrange, rectangular) = if let Some(range) = self.hover.highlight(pos.pane.pane_id())
-        {
-            (Some(range), false)
-        } else {
+        let (selrange, rectangular, target) = {
             let sel = self.selection(pos.pane.pane_id());
-            (sel.range.clone(), sel.rectangular)
+            (
+                sel.range,
+                sel.rectangular,
+                self.hover
+                    .highlight(pos.pane.pane_id())
+                    .or_else(|| sel.target.clone()),
+            )
         };
 
         let start = Instant::now();
@@ -319,6 +322,7 @@ impl crate::TermWindow {
             struct LineRender<'a, 'b> {
                 term_window: &'a mut crate::TermWindow,
                 selrange: Option<SelectionRange>,
+                target: Option<std::sync::Arc<crate::text_targets::TextTarget>>,
                 rectangular: bool,
                 dims: RenderableDimensions,
                 top_pixel_y: f32,
@@ -350,6 +354,7 @@ impl crate::TermWindow {
             let mut render = LineRender {
                 term_window: self,
                 selrange,
+                target,
                 rectangular,
                 dims,
                 top_pixel_y,
@@ -382,9 +387,12 @@ impl crate::TermWindow {
                     line: &&mut Line,
                 ) -> anyhow::Result<()> {
                     let stable_row = stable_top + line_idx as StableRowIndex;
-                    let selrange = self
-                        .selrange
-                        .map_or(0..0, |sel| sel.cols_for_row(stable_row, self.rectangular));
+                    let selrange = match &self.target {
+                        Some(target) => target.columns(stable_row),
+                        None => self
+                            .selrange
+                            .map_or(0..0, |sel| sel.cols_for_row(stable_row, self.rectangular)),
+                    };
                     // Constrain to the pane width!
                     let selrange = selrange.start..selrange.end.min(self.dims.cols);
 

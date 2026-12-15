@@ -2,25 +2,34 @@
 //! Dropping the sender (including on window teardown) closes the preview.
 //! Keep paths and surrounding terminal text out of process arguments and logs.
 use super::TermWindow;
-use crate::selection::{SelectionCoordinate, SelectionRange};
+use crate::text_targets::{self, TextTarget};
 use ::window::{Modifiers, MouseEventKind, PhysKeyCode, RawKeyEvent, Window, WindowOps};
 use config::HoverPreview;
-use mux::pane::{CachePolicy, LogicalLine, PaneId};
+use mux::pane::{CachePolicy, PaneId};
 use mux::Mux;
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 use smol::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use termwiz::hyperlink::Rule;
+use termwiz::surface::SequenceNo;
 use wezterm_term::StableRowIndex;
 
 #[derive(Default)]
 pub(super) struct HoverState {
     job: Option<Job>,
+    screen: Option<ScreenTargets>,
     // Don't reopen on incidental mouse motion during an unrelated shortcut.
     blocked: bool,
     consumed: Option<u32>,
+}
+
+struct ScreenTargets {
+    pane: PaneId,
+    rows: std::ops::Range<StableRowIndex>,
+    width: usize,
+    seqno: SequenceNo,
+    targets: Vec<Arc<TextTarget>>,
 }
 
 struct Job {
@@ -33,60 +42,12 @@ struct Job {
 #[derive(PartialEq)]
 struct Target {
     pane: PaneId,
-    range: SelectionRange,
-    text: String,
+    hit: Arc<TextTarget>,
     cwd: Option<String>,
 }
 
-// Regex captures use byte offsets, mouse events use cells, and the renderer
-// wants physical rows. In particular, either cell of a wide glyph must work.
-fn match_at(
-    line: &LogicalLine,
-    col: usize,
-    row: StableRowIndex,
-    rules: &[Rule],
-) -> Option<(SelectionRange, String)> {
-    if !line.contains_y(row) || col >= line.physical_lines[(row - line.first_row) as usize].len() {
-        return None;
-    }
-    let x = line.xy_to_logical_x(col, row);
-    let byte: usize = line
-        .logical
-        .visible_cells()
-        .take_while(|c| c.cell_index() + c.width() <= x)
-        .map(|c| c.str().len())
-        .sum();
-    let hit = Rule::match_hyperlinks(&line.logical.as_str(), rules)
-        .into_iter()
-        .find(|m| m.range.contains(&byte))?;
-    let coord = |offset, end| {
-        let mut start = 0;
-        for cell in line.logical.visible_cells() {
-            start += cell.str().len();
-            if offset < start {
-                let x = cell.cell_index()
-                    + if end {
-                        cell.width().saturating_sub(1)
-                    } else {
-                        0
-                    };
-                let (row, col) = line.logical_x_to_physical_coord(x);
-                return Some(SelectionCoordinate::x_y(col, row));
-            }
-        }
-        None
-    };
-    Some((
-        SelectionRange {
-            start: coord(hit.range.start, false)?,
-            end: coord(hit.range.end - 1, true)?,
-        },
-        hit.link.uri().to_owned(),
-    ))
-}
-
 impl TermWindow {
-    fn hover_target(&self, config: &HoverPreview) -> Option<(Target, serde_json::Value)> {
+    fn hover_target(&mut self, config: &HoverPreview) -> Option<(Target, serde_json::Value)> {
         let event = self.current_mouse_event.as_ref()?;
         if self.focused.is_none()
             || self.modal.borrow().is_some()
@@ -105,18 +66,32 @@ impl TermWindow {
         let pos = self.get_panes_to_render().into_iter().find(|p| {
             (p.left..p.left + p.width).contains(&x) && (p.top..p.top + p.height).contains(&y)
         })?;
-        let pane = pos.pane;
+        let pane = &*pos.pane;
         let domain = Mux::get().get_domain(pane.domain_id())?;
         if !config.domains.iter().any(|d| d == domain.domain_name()) {
             return None;
         }
-        let row = self
+        let top = self
             .get_viewport(pane.pane_id())
-            .unwrap_or_else(|| pane.get_dimensions().physical_top)
-            + (y - pos.top) as StableRowIndex;
-        let lines = pane.get_logical_lines(row..row + 1);
-        let line = lines.iter().find(|l| l.contains_y(row))?;
-        let (range, text) = match_at(line, x - pos.left, row, &config.rules)?;
+            .unwrap_or_else(|| pane.get_dimensions().physical_top);
+        let row = top + (y - pos.top) as StableRowIndex;
+        let rows = top..top + pos.height as StableRowIndex;
+        let seqno = pane.get_current_seqno();
+        // A pointer can cross many cells of the same target. Resolve the
+        // visible text once per viewport, and discard it on output or release.
+        if !self.hover.screen.as_ref().is_some_and(|s| {
+            s.pane == pane.pane_id() && s.width == pos.width && s.rows == rows && s.seqno == seqno
+        }) {
+            self.hover.screen = Some(ScreenTargets {
+                pane: pane.pane_id(),
+                width: pos.width,
+                seqno,
+                targets: text_targets::visible(pane, rows.clone(), pos.width, &config.rules),
+                rows,
+            });
+        }
+        let hit = text_targets::at(&self.hover.screen.as_ref()?.targets, x - pos.left, row)?;
+        let range = hit.range();
         let cwd = match pane.get_current_working_dir(CachePolicy::AllowStale) {
             Some(url) => Some(
                 url.to_file_path()
@@ -148,8 +123,7 @@ impl TermWindow {
         Some((
             Target {
                 pane: pane.pane_id(),
-                range,
-                text,
+                hit,
                 cwd,
             },
             anchor,
@@ -157,13 +131,14 @@ impl TermWindow {
     }
 
     pub(super) fn update_hover(&mut self, mods: Modifiers) {
-        let Some(config) = &self.config.hover_preview else {
+        let live_config = self.config.clone();
+        let Some(config) = &live_config.hover_preview else {
             return;
         };
         let mods = mods.remove_positional_mods();
         if mods.is_empty() || mods != config.mods {
             self.hover.blocked = !mods.is_empty();
-            self.hover.job = None;
+            self.hover.cancel();
             return;
         }
         if self.hover.blocked || config.command.is_empty() {
@@ -180,7 +155,8 @@ impl TermWindow {
             return;
         };
         let mut request =
-            serde_json::json!({"text":target.text, "cwd":target.cwd, "anchor":anchor}).to_string();
+            serde_json::json!({"text":target.hit.text, "cwd":target.cwd, "anchor":anchor})
+                .to_string();
         request.push('\n');
         let ready = Arc::new(AtomicBool::new(false));
         let (keep, rx) = smol::channel::bounded(1);
@@ -207,16 +183,28 @@ impl TermWindow {
     }
 
     pub(super) fn check_hover_text(&mut self, pane_id: PaneId) {
-        let Some(job) = &self.hover.job else {
-            return;
-        };
-        if job.target.pane != pane_id {
+        if self
+            .hover
+            .screen
+            .as_ref()
+            .is_some_and(|s| s.pane == pane_id)
+        {
+            self.hover.screen = None;
+        }
+        if !self
+            .hover
+            .job
+            .as_ref()
+            .is_some_and(|job| job.target.pane == pane_id)
+        {
             return;
         }
-        let Some(config) = &self.config.hover_preview else {
+        let live_config = self.config.clone();
+        let Some(config) = &live_config.hover_preview else {
             return;
         };
-        if !matches!(self.hover_target(config), Some((current, _)) if current == job.target) {
+        let current = self.hover_target(config);
+        if current.as_ref().map(|(t, _)| t) != self.hover.job.as_ref().map(|job| &job.target) {
             self.hover.cancel();
         }
     }
@@ -237,12 +225,14 @@ impl TermWindow {
 
 impl HoverState {
     pub(super) fn cancel(&mut self) {
+        self.screen = None;
         self.job = None;
     }
 
-    pub(super) fn highlight(&self, pane: PaneId) -> Option<SelectionRange> {
+    pub(super) fn highlight(&self, pane: PaneId) -> Option<Arc<TextTarget>> {
         let job = self.job.as_ref()?;
-        (job.target.pane == pane && job.ready.load(Ordering::Acquire)).then_some(job.target.range)
+        (job.target.pane == pane && job.ready.load(Ordering::Acquire))
+            .then(|| job.target.hit.clone())
     }
 
     pub(super) fn handle_key(&mut self, key: &RawKeyEvent) -> bool {
@@ -317,8 +307,21 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use termwiz::{cell::CellAttributes, surface::Line};
+    use crate::selection::{SelectionCoordinate, SelectionRange};
+    use mux::pane::LogicalLine;
+    use termwiz::{cell::CellAttributes, hyperlink::Rule, surface::Line};
+
     use window::{Handled, KeyCode, KeyboardLedStatus};
+
+    fn match_at(
+        line: &LogicalLine,
+        col: usize,
+        row: StableRowIndex,
+        rules: &[Rule],
+    ) -> Option<(SelectionRange, String)> {
+        text_targets::at(&text_targets::on_line(line, rules), col, row)
+            .map(|t| (t.range(), t.text.clone()))
+    }
 
     fn line(parts: &[&str]) -> LogicalLine {
         let make = |s: &str| Line::from_text(s, &CellAttributes::default(), 0, None);
@@ -362,8 +365,10 @@ mod tests {
         let job = Job {
             target: Target {
                 pane: 4,
-                range: SelectionRange::default(),
-                text: String::new(),
+                hit: Arc::new(TextTarget {
+                    text: "preview".into(),
+                    cells: vec![(0, 0..7)],
+                }),
                 cwd: None,
             },
             mods: Modifiers::ALT,

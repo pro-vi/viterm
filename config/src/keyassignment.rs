@@ -449,6 +449,9 @@ pub struct QuickSelectArguments {
     /// Overrides the main quick_select_patterns config
     #[dynamic(default)]
     pub patterns: Vec<String>,
+    /// Additional visible targets, including linked labels and joined text.
+    #[dynamic(default)]
+    pub target_rules: Vec<termwiz::hyperlink::Rule>,
     #[dynamic(default)]
     pub action: Option<Box<KeyAssignment>>,
     /// Skip triggering `action` after paste is performed (capital selection)
