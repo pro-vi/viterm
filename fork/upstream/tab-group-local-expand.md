@@ -7,8 +7,8 @@ force extra tab-bar rows and reflow terminal panes.
 
 This change adds an opt-in `tab_group_expand_active` option (default `false`)
 stacked on `unit/tab-group-popup-grid` (`5d4b4c3b7`, which itself sits on
-`unit/tab-groups`; commits `de3a73949`, `4de5efe0b` and `b87e1940a` are
-`fixup!` commits to autosquash into `b482a0c14` before submission):
+`unit/tab-groups`; commits `de3a73949`, `4de5efe0b`, `b87e1940a` and `57cbdb7ea`
+are `fixup!` commits to autosquash into `b482a0c14` before submission):
 
 - **Bounded inline capsule (`config/src/config.rs`,
   `wezterm-gui/src/termwindow/render/fancy_tab_bar.rs`):** When
@@ -20,10 +20,11 @@ stacked on `unit/tab-group-popup-grid` (`5d4b4c3b7`, which itself sits on
   - Larger groups slide a bounded neighbor window around the active tab
     (`±2` -> `±1` -> `0`) via `local_expand_window`, borrowing slots inward at
     the start and end edges so edge positions keep the same visible span.
-  - The active radius is chosen from the group's worst-case member and stub
-    widths (`plan_local_expand_radius`, `local_expand_worst_width`) so stepping
-    across members keeps sibling items stable instead of shifting tabs as
-    titles change.
+  - The active radius is chosen from the worst-case width across each reachable
+    window of the group's measured per-member widths and matching edge stubs
+    (`plan_local_expand_radius`, `local_expand_worst_width`) so stepping across
+    members keeps the radius invariant without letting one long outlier tab
+    multiply across every visible slot.
   - When not even the active tab alone between its stubs fits the width
     left, the group stays folded (`plan_local_expand_radius` returns `None`)
     rather than draw a capsule that pushes the tabs after it past the
@@ -82,6 +83,14 @@ debug build on macOS):
   expects `None` below the narrowest capsule and fails when `Radius(0)` is
   returned unconditionally, as it was before; it had asserted `Radius(0)` at a
   budget `Radius(0)` does not fit.
+- For `57cbdb7ea`, on the unit branch: `cargo fmt --all -- --check` clean;
+  `cargo test -p wezterm-gui --bin wezterm-gui -- --skip bench_shaping --test-threads=1`:
+  66 passed (default parallel threads hit an unrelated CoreText SIGSEGV in
+  `shapecache::test::ligatures_*`). New test
+  `local_expand_worst_width_sums_each_window_and_edge_stubs` verifies per-window
+  member sums, leading-cap and right-edge stub matching, small-group `All`, and
+  negative slant gaps; planting `visible * max_member` (`1264.0 != 640.0`) and
+  always charging both stubs on edges (`744.0 != 640.0`) each fail it.
 - Throwaway WebGpu GUI captures (`--config-file` with no plugins or unix
   domains, zero logged errors across all 6 configs) on the unit-branch debug
   binary verified:
