@@ -330,7 +330,20 @@ struct MatchState {
     rows: Vec<MatchedRow>,
 }
 
+struct FontInputs {
+    config: config::ConfigHandle,
+    dpi: usize,
+    scale: f64,
+}
+
+impl FontInputs {
+    fn matches(&self, config: &config::ConfigHandle, dpi: usize, scale: f64) -> bool {
+        std::ptr::eq(&*self.config, &**config) && self.dpi == dpi && self.scale == scale
+    }
+}
+
 struct CachedFonts {
+    inputs: FontInputs,
     title: Rc<LoadedFont>,
     prompt: Rc<LoadedFont>,
     meta: Rc<LoadedFont>,
@@ -1009,6 +1022,11 @@ impl PickerModal {
             style.meta_font_size.unwrap_or(10.5),
         )?;
         self.fonts.borrow_mut().replace(CachedFonts {
+            inputs: FontInputs {
+                config: term_window.config.clone(),
+                dpi: term_window.fonts.get_dpi(),
+                scale: term_window.fonts.get_font_scale(),
+            },
             title,
             prompt,
             meta,
@@ -3118,9 +3136,21 @@ impl Modal for PickerModal {
         }))
     }
 
-    fn reconfigure(&self, _term_window: &mut TermWindow) {
+    fn reconfigure(&self, term_window: &mut TermWindow) {
         self.element.borrow_mut().take();
-        self.fonts.borrow_mut().take();
+        // A fallback font arriving invalidates the layout. Replacing its
+        // LoadedFont here would also discard that pending fallback and
+        // restart the lookup on every redraw.
+        let stale = self.fonts.borrow().as_ref().is_some_and(|fonts| {
+            !fonts.inputs.matches(
+                &term_window.config,
+                term_window.fonts.get_dpi(),
+                term_window.fonts.get_font_scale(),
+            )
+        });
+        if stale {
+            self.fonts.borrow_mut().take();
+        }
     }
 }
 
@@ -3145,6 +3175,22 @@ mod tests {
             header: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn picker_font_inputs_track_overrides_even_with_the_same_generation() {
+        let config = config::ConfigHandle::default_config();
+        let inputs = FontInputs {
+            config: config.clone(),
+            dpi: 144,
+            scale: 1.,
+        };
+        assert!(inputs.matches(&config.clone(), 144, 1.));
+        assert!(!inputs.matches(&config, 72, 1.));
+        assert!(!inputs.matches(&config, 144, 1.2));
+        let other = config::ConfigHandle::default_config();
+        assert_eq!(config.generation(), other.generation());
+        assert!(!inputs.matches(&other, 144, 1.));
     }
 
     #[test]
