@@ -27,7 +27,6 @@ fn harfbuzz() {
     let target = env::var("TARGET").unwrap();
 
     cfg.file("harfbuzz/src/harfbuzz.cc");
-    cfg.define("HB_NO_MT", None);
 
     if !target.contains("windows") {
         cfg.define("HAVE_UNISTD_H", None);
