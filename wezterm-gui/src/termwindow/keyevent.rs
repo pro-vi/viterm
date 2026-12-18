@@ -236,6 +236,56 @@ impl super::TermWindow {
             .map(|entry| (entry, None))
     }
 
+    /// Appends a line to `key_assignment_log`, when one is configured, for an
+    /// assignment that a key press has just performed. Writing after the
+    /// action leaves the action's timing as it was. The file stays open
+    /// between presses and is opened again when the configured path changes.
+    pub(super) fn log_key_assignment(
+        &mut self,
+        keycode: &KeyCode,
+        mods: Modifiers,
+        table: Option<&str>,
+        action: &KeyAssignment,
+        repeat: bool,
+    ) {
+        let Some(path) = self.config.key_assignment_log.clone() else {
+            self.key_assignment_log = None;
+            return;
+        };
+        if !matches!(&self.key_assignment_log, Some((open, _)) if *open == path) {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|err| log::error!("key_assignment_log {}: {err:#}", path.display()))
+                .ok();
+            self.key_assignment_log = Some((path, file));
+        }
+        let Some((path, slot)) = &mut self.key_assignment_log else {
+            return;
+        };
+        let Some(file) = slot else {
+            return;
+        };
+        // The table is keyed by the shift-normalized key, so log that form:
+        // it is the binding that matched, whatever case the press produced.
+        let (key, mods) = keycode.normalize_shift(mods.remove_positional_mods());
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs_f64())
+            .unwrap_or(0.0);
+        let mut line =
+            crate::inputmap::key_assignment_log_line(time, &key, mods, table, action, repeat);
+        line.push('\n');
+        if let Err(err) = std::io::Write::write_all(file, line.as_bytes()) {
+            log::error!("key_assignment_log {}: {err:#}", path.display());
+            *slot = None;
+        }
+    }
+
     fn process_key(
         &mut self,
         pane: &Arc<dyn Pane>,
@@ -246,6 +296,7 @@ impl super::TermWindow {
         leader_mod: Modifiers,
         only_key_bindings: OnlyKeyBindings,
         is_down: bool,
+        is_repeat: bool,
         key_event: Option<&KeyEvent>,
     ) -> bool {
         if is_down && !leader_active {
@@ -294,7 +345,7 @@ impl super::TermWindow {
                 if self.config.debug_key_events {
                     log::info!(
                         "{}{:?} {:?} -> perform {:?}",
-                        match table_name {
+                        match &table_name {
                             Some(name) => format!("table:{} ", name),
                             None => String::new(),
                         },
@@ -312,6 +363,13 @@ impl super::TermWindow {
                 };
 
                 if handled {
+                    self.log_key_assignment(
+                        keycode,
+                        raw_modifiers | leader_mod,
+                        table_name.as_deref(),
+                        &entry.action,
+                        is_repeat,
+                    );
                     context.invalidate();
 
                     if leader_active {
@@ -479,6 +537,7 @@ impl super::TermWindow {
                 leader_mod,
                 OnlyKeyBindings::Yes,
                 key.key_is_down,
+                key.is_repeat,
                 None,
             ) {
                 key.set_handled();
@@ -500,6 +559,7 @@ impl super::TermWindow {
             leader_mod,
             OnlyKeyBindings::Yes,
             key.key_is_down,
+            key.is_repeat,
             None,
         ) {
             key.set_handled();
@@ -521,6 +581,7 @@ impl super::TermWindow {
             leader_mod,
             OnlyKeyBindings::Yes,
             key.key_is_down,
+            key.is_repeat,
             None,
         ) {
             key.set_handled();
@@ -637,6 +698,7 @@ impl super::TermWindow {
             leader_mod,
             OnlyKeyBindings::No,
             window_key.key_is_down,
+            window_key.raw.as_ref().is_some_and(|raw| raw.is_repeat),
             Some(&window_key),
         ) {
             return;

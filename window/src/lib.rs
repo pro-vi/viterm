@@ -204,8 +204,14 @@ pub enum WindowEvent {
     // Called when text is dropped into the window
     DroppedString(String),
 
-    /// Called by menubar dispatching stuff on some systems
-    PerformKeyAssignment(config::keyassignment::KeyAssignment),
+    /// Called by menubar dispatching stuff on some systems.
+    /// The key, the modifiers and whether the press was the automatic
+    /// repeat of a held key are present when a key press activated the
+    /// menu item through its shortcut, rather than a mouse click.
+    PerformKeyAssignment(
+        config::keyassignment::KeyAssignment,
+        Option<(KeyCode, Modifiers, bool)>,
+    ),
 
     AdviseModifiersLedStatus(Modifiers, KeyboardLedStatus),
 }
