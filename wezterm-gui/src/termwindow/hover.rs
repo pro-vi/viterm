@@ -584,6 +584,7 @@ mod tests {
             #[cfg(windows)]
             scan_code: 0,
             repeat_count: 1,
+            is_repeat: false,
             key_is_down: true,
             handled: Handled::new(),
         }
