@@ -449,6 +449,9 @@ pub struct QuickSelectArguments {
     /// Overrides the main quick_select_patterns config
     #[dynamic(default)]
     pub patterns: Vec<String>,
+    /// Additional visible targets, including linked labels and joined text.
+    #[dynamic(default)]
+    pub target_rules: Vec<termwiz::hyperlink::Rule>,
     #[dynamic(default)]
     pub action: Option<Box<KeyAssignment>>,
     /// Skip triggering `action` after paste is performed (capital selection)
@@ -578,6 +581,10 @@ pub enum KeyAssignment {
     HideApplication,
     QuitApplication,
     SpawnCommandInNewTab(SpawnCommand),
+    /// Show or hide a pane that runs the given command over the whole tab
+    /// area of the window, without resizing the panes of any tab. The first
+    /// toggle starts the command; hiding it leaves the command running.
+    ToggleCommandOverlay(SpawnCommand),
     SpawnCommandInNewWindow(SpawnCommand),
     SplitHorizontal(SpawnCommand),
     SplitVertical(SpawnCommand),

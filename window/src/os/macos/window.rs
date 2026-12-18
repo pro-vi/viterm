@@ -1082,6 +1082,13 @@ impl WindowInner {
         }
     }
 
+    /// Whether this window is currently in simple (borderless) full screen mode.
+    pub(crate) fn is_simple_fullscreen(&self) -> bool {
+        WindowView::get_this(unsafe { &**self.view }).map_or(false, |window_view| {
+            window_view.inner.borrow().fullscreen.is_some()
+        })
+    }
+
     /// If we were in simple full screen mode, exit it and return true.
     /// Otherwise, return false
     fn exit_simple_fullscreen(&mut self) -> bool {

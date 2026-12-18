@@ -5,6 +5,7 @@ use hdrhistogram::Histogram;
 use metrics::{Counter, Gauge, Key, KeyName, Metadata, Recorder, SharedString, Unit};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -83,20 +84,39 @@ impl metrics::HistogramFn for Throughput {
     }
 }
 
+/// The histogram keeps 2 significant digits and no sum, so the exact count
+/// and sum of what it accepted are kept beside it.
+struct Recorded {
+    hist: Histogram<u64>,
+    count: u64,
+    sum: u128,
+}
+
 struct ScaledHistogram {
-    hist: Mutex<Histogram<u64>>,
+    hist: Mutex<Recorded>,
     scale: f64,
 }
 
 impl ScaledHistogram {
     fn new(scale: f64) -> Arc<Self> {
         Arc::new(Self {
-            hist: Mutex::new(Histogram::new(2).expect("failed to create new Histogram")),
+            hist: Mutex::new(Recorded {
+                hist: Histogram::new(2).expect("failed to create new Histogram"),
+                count: 0,
+                sum: 0,
+            }),
             scale,
         })
     }
+
+    /// How many values were recorded, and their sum, in the scaled unit.
+    fn totals(&self) -> (u64, u128) {
+        let recorded = self.hist.lock();
+        (recorded.count, recorded.sum)
+    }
+
     fn percentiles(&self) -> (u64, u64, u64) {
-        let hist = self.hist.lock();
+        let hist = &self.hist.lock().hist;
         let p50 = hist.value_at_percentile(50.);
         let p75 = hist.value_at_percentile(75.);
         let p95 = hist.value_at_percentile(95.);
@@ -104,17 +124,50 @@ impl ScaledHistogram {
     }
 
     fn latency_percentiles(&self) -> (Duration, Duration, Duration) {
-        let hist = self.hist.lock();
-        let p50 = pctile_latency(&*hist, 50.);
-        let p75 = pctile_latency(&*hist, 75.);
-        let p95 = pctile_latency(&*hist, 95.);
+        let hist = &self.hist.lock().hist;
+        let p50 = pctile_latency(hist, 50.);
+        let p75 = pctile_latency(hist, 75.);
+        let p95 = pctile_latency(hist, 95.);
         (p50, p75, p95)
+    }
+
+    /// The printed row: percentiles, count and total, each value in the
+    /// histogram's own unit (bytes for a `.size` key, else a duration).
+    fn row(&self, key: &Key) -> Vec<String> {
+        let (count, sum) = self.totals();
+        if key.name().ends_with(".size") {
+            let (p50, p75, p95) = self.percentiles();
+            vec![
+                key.to_string(),
+                p50.to_string(),
+                p75.to_string(),
+                p95.to_string(),
+                count.to_string(),
+                sum.to_string(),
+            ]
+        } else {
+            let (p50, p75, p95) = self.latency_percentiles();
+            let total = Duration::from_nanos(sum.min(u64::MAX as u128) as u64);
+            vec![
+                key.to_string(),
+                format!("{:.2?}", p50),
+                format!("{:.2?}", p75),
+                format!("{:.2?}", p95),
+                count.to_string(),
+                format!("{:.2?}", total),
+            ]
+        }
     }
 }
 
 impl metrics::HistogramFn for ScaledHistogram {
     fn record(&self, value: f64) {
-        self.hist.lock().record((value * self.scale) as u64).ok();
+        let value = (value * self.scale) as u64;
+        let mut recorded = self.hist.lock();
+        if recorded.hist.record(value).is_ok() {
+            recorded.count += 1;
+            recorded.sum += value as u128;
+        }
     }
 }
 
@@ -143,7 +196,7 @@ struct Inner {
 }
 
 impl Inner {
-    fn run(inner: Arc<Mutex<Inner>>) {
+    fn run(inner: Arc<Mutex<Inner>>, role: &'static str) {
         let mut last_print = Instant::now();
 
         let rate_cols = vec![
@@ -185,6 +238,14 @@ impl Inner {
                 name: "p95".to_string(),
                 alignment: Alignment::Left,
             },
+            Column {
+                name: "count".to_string(),
+                alignment: Alignment::Left,
+            },
+            Column {
+                name: "total".to_string(),
+                alignment: Alignment::Left,
+            },
         ];
         let count_cols = vec![
             Column {
@@ -197,6 +258,8 @@ impl Inner {
             },
         ];
 
+        let started = Instant::now();
+        let mut seq = 0u64;
         loop {
             std::thread::sleep(Duration::from_secs(1));
 
@@ -209,63 +272,64 @@ impl Inner {
                 continue;
             }
             if last_print.elapsed() >= Duration::from_secs(seconds) {
-                let mut data = vec![];
-
-                let mut inner = inner.lock();
-                for (key, tput) in &mut inner.throughput {
-                    let current = tput.current();
-                    let (p50, p75, p95) = tput.percentiles();
-                    data.push(vec![
-                        key.to_string(),
-                        format!("{:.2?}", current),
-                        format!("{:.2?}", p50),
-                        format!("{:.2?}", p75),
-                        format!("{:.2?}", p95),
-                    ]);
-                }
-                data.sort_by(|a, b| a[0].cmp(&b[0]));
-                eprintln!();
-                tabulate_output(&rate_cols, &data, &mut std::io::stderr().lock()).ok();
-
-                data.clear();
-                for (key, histogram) in &inner.histograms {
-                    if key.name().ends_with(".size") {
-                        let (p50, p75, p95) = histogram.percentiles();
-                        data.push(vec![
+                // Rows are copied under the lock and written after it is
+                // released: every metric call takes this lock, and a slow
+                // stderr must not hold them up.
+                let (mut rates, mut histograms, mut counts) = (vec![], vec![], vec![]);
+                {
+                    let mut inner = inner.lock();
+                    for (key, tput) in &mut inner.throughput {
+                        let current = tput.current();
+                        let (p50, p75, p95) = tput.percentiles();
+                        rates.push(vec![
                             key.to_string(),
-                            format!("{:.2?}", p50),
-                            format!("{:.2?}", p75),
-                            format!("{:.2?}", p95),
-                        ]);
-                    } else {
-                        let (p50, p75, p95) = histogram.latency_percentiles();
-                        data.push(vec![
-                            key.to_string(),
+                            format!("{:.2?}", current),
                             format!("{:.2?}", p50),
                             format!("{:.2?}", p75),
                             format!("{:.2?}", p95),
                         ]);
                     }
+                    for (key, histogram) in &inner.histograms {
+                        histograms.push(histogram.row(key));
+                    }
+                    for (key, count) in &inner.counters {
+                        counts.push(vec![
+                            key.to_string(),
+                            count.value.load(Ordering::Relaxed).to_string(),
+                        ]);
+                    }
                 }
-                data.sort_by(|a, b| a[0].cmp(&b[0]));
-                eprintln!();
-                tabulate_output(&cols, &data, &mut std::io::stderr().lock()).ok();
-
-                data.clear();
-                for (key, count) in &inner.counters {
-                    data.push(vec![
-                        key.to_string(),
-                        count.value.load(Ordering::Relaxed).to_string(),
-                    ]);
+                seq += 1;
+                let mut out = std::io::stderr().lock();
+                let stamp = stamp_line(role, std::process::id(), started.elapsed(), seq);
+                writeln!(out, "\n{}", stamp).ok();
+                for (columns, data) in [
+                    (&rate_cols, &mut rates),
+                    (&cols, &mut histograms),
+                    (&count_cols, &mut counts),
+                ] {
+                    data.sort_by(|a, b| a[0].cmp(&b[0]));
+                    writeln!(out).ok();
+                    tabulate_output(columns, data, &mut out).ok();
                 }
-                data.sort_by(|a, b| a[0].cmp(&b[0]));
-                eprintln!();
-                tabulate_output(&count_cols, &data, &mut std::io::stderr().lock()).ok();
 
                 last_print = Instant::now();
             }
         }
     }
+}
+
+/// The line that opens each printed set of tables: which process printed it,
+/// how long it had run, and the set's number, so a reader can tell processes
+/// apart in one log and take differences between sets.
+fn stamp_line(role: &str, pid: u32, uptime: Duration, seq: u64) -> String {
+    format!(
+        "STATS {} pid {} uptime {} seq {}",
+        role,
+        pid,
+        uptime.as_secs(),
+        seq
+    )
 }
 
 fn make_inner() -> Arc<Mutex<Inner>> {
@@ -287,10 +351,13 @@ impl Stats {
         }
     }
 
-    pub fn init() -> anyhow::Result<()> {
+    /// Installs the recorder and starts printing its tables every
+    /// `periodic_stat_logging` seconds; `role` names the process in the line
+    /// that opens each printed set.
+    pub fn init(role: &'static str) -> anyhow::Result<()> {
         let stats = Self::new();
         let inner = Arc::clone(&stats.inner);
-        std::thread::spawn(move || Inner::run(inner));
+        std::thread::spawn(move || Inner::run(inner, role));
         metrics::set_global_recorder(stats)
             .map_err(|e| anyhow::anyhow!("Failed to set metrics recorder:{}", e))
     }
@@ -399,9 +466,12 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
                     if key.name().ends_with(".size") {
                         let mut res = HashMap::new();
                         let (p50, p75, p95) = hist.percentiles();
+                        let (count, sum) = hist.totals();
                         res.insert("p50".to_string(), p50);
                         res.insert("p75".to_string(), p75);
                         res.insert("p95".to_string(), p95);
+                        res.insert("count".to_string(), count);
+                        res.insert("total".to_string(), sum.min(u64::MAX as u128) as u64);
                         Some((key.name().to_string(), res))
                     } else {
                         None
@@ -422,9 +492,13 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
                     if !key.name().ends_with(".size") {
                         let mut res = HashMap::new();
                         let (p50, p75, p95) = hist.latency_percentiles();
+                        let (count, sum) = hist.totals();
+                        let total = Duration::from_nanos(sum.min(u64::MAX as u128) as u64);
                         res.insert("p50".to_string(), format!("{p50:?}"));
                         res.insert("p75".to_string(), format!("{p75:?}"));
                         res.insert("p95".to_string(), format!("{p95:?}"));
+                        res.insert("count".to_string(), count.to_string());
+                        res.insert("total".to_string(), format!("{total:?}"));
                         Some((key.name().to_string(), res))
                     } else {
                         None
@@ -435,4 +509,47 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
         })?,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metrics::HistogramFn;
+
+    #[test]
+    fn latency_row_has_exact_count_and_total() {
+        let hist = ScaledHistogram::new(1_000_000_000.0);
+        for seconds in [0.001234567, 0.002345678, 0.003456789] {
+            hist.record(seconds);
+        }
+        assert_eq!(hist.totals(), (3, 1_234_567 + 2_345_678 + 3_456_789));
+        let row = hist.row(&Key::from_name("gui.paint.impl"));
+        assert_eq!(row[0], "Key(gui.paint.impl)");
+        assert_eq!(row[4], "3");
+        assert_eq!(row[5], "7.04ms");
+    }
+
+    #[test]
+    fn size_row_prints_integers() {
+        let hist = ScaledHistogram::new(1.0);
+        hist.record(10.0);
+        hist.record(20.0);
+        let row = hist.row(&Key::from_name("pdu.encode.size"));
+        assert_eq!(row[1..], ["10", "20", "20", "2", "30"]);
+    }
+
+    #[test]
+    fn empty_histogram_row_is_zero() {
+        let hist = ScaledHistogram::new(1_000_000_000.0);
+        let row = hist.row(&Key::from_name("gui.tabbar.rebuild"));
+        assert_eq!(row[4..], ["0", "0.00ns"]);
+    }
+
+    #[test]
+    fn stamp_line_names_the_process_and_the_set() {
+        assert_eq!(
+            stamp_line("gui", 42, Duration::from_millis(61_500), 2),
+            "STATS gui pid 42 uptime 61 seq 2"
+        );
+    }
 }

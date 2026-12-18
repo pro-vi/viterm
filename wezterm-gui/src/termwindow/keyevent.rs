@@ -473,6 +473,9 @@ impl super::TermWindow {
                             context.set_cursor(None);
                         }
                         if !keycode.is_modifier() {
+                            if is_down {
+                                self.key_to_paint.key_sent(Instant::now());
+                            }
                             context.invalidate();
                         }
 
@@ -727,10 +730,9 @@ impl super::TermWindow {
                 }
 
                 if let Some(modal) = self.get_modal() {
-                    if window_key.key_is_down {
-                        modal.key_down(key, modifiers, self).ok();
+                    if !(window_key.key_is_down && modal.key_down_unbound(key, modifiers, self)) {
+                        return;
                     }
-                    return;
                 }
 
                 let res = if let Some(encoded) = self.encode_win32_input(&pane, &window_key) {
@@ -778,6 +780,9 @@ impl super::TermWindow {
                         context.set_cursor(None);
                     }
                     if !key.is_modifier() {
+                        if window_key.key_is_down {
+                            self.key_to_paint.key_sent(Instant::now());
+                        }
                         context.invalidate();
                     }
                 }
@@ -793,6 +798,11 @@ impl super::TermWindow {
                     self.leader_done();
                     return;
                 }
+                if let Some(modal) = self.get_modal() {
+                    if modal.composed_text(&s, self) {
+                        return;
+                    }
+                }
                 self.key_table_state.did_process_key();
                 if self.config.debug_key_events {
                     log::info!("send to pane string={:?}", s);
@@ -801,6 +811,7 @@ impl super::TermWindow {
                     log::error!("failed to send composed text to pane: {err:#}");
                 }
                 self.maybe_scroll_to_bottom_for_input(&pane);
+                self.key_to_paint.key_sent(Instant::now());
                 context.invalidate();
             }
             Key::None => {}

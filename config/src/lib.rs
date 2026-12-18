@@ -792,8 +792,14 @@ impl ConfigHandle {
     }
 
     pub fn default_config() -> Self {
+        Self::from_config(Config::default_config())
+    }
+
+    /// A handle to `config` that leaves the process-wide configuration as it
+    /// is, for tests that need one particular config.
+    pub fn from_config(config: Config) -> Self {
         Self {
-            config: Arc::new(Config::default_config()),
+            config: Arc::new(config),
             generation: 0,
         }
     }

@@ -7,6 +7,7 @@ use crate::quad::{
 };
 use crate::shapecache::*;
 use crate::termwindow::render::paint::AllowImage;
+use crate::termwindow::shadertoy::DrawnCursor;
 use crate::termwindow::{BorrowedShapeCacheKey, RenderState, ShapedInfo, TermWindowNotif};
 use crate::utilsprites::RenderMetrics;
 use ::window::bitmaps::{TextureCoord, TextureRect, TextureSize};
@@ -81,6 +82,9 @@ pub struct LineQuadCacheValue {
     // that we can invalidate when it changes
     pub current_highlight: Option<Arc<Hyperlink>>,
     pub invalidate_on_hover_change: bool,
+    /// The cursor, if this line drew it, kept so that a line drawn from the
+    /// cache still reports it to a pane shader.
+    pub cursor: Option<DrawnCursor>,
 }
 
 pub struct LineToElementParams<'a> {
@@ -121,6 +125,8 @@ pub struct LineToElementShape {
 
 pub struct RenderScreenLineResult {
     pub invalidate_on_hover_change: bool,
+    /// The cursor, if this line drew it.
+    pub cursor: Option<DrawnCursor>,
 }
 
 pub struct RenderScreenLineParams<'a> {
@@ -632,7 +638,8 @@ impl crate::TermWindow {
             _ => (CursorShape::default(), CursorVisibility::Hidden),
         };
 
-        let focused_and_active = self.focused.is_some() && params.is_active_pane;
+        let window_focused = self.focused.is_some() && !self.pane_unfocused_by_modal();
+        let focused_and_active = window_focused && params.is_active_pane;
 
         let (fg_color, bg_color, cursor_bg) = match (
             params.selected,
@@ -688,7 +695,7 @@ impl crate::TermWindow {
             && params.is_active_pane
             && cursor_shape.is_blinking()
             && params.config.cursor_blink_rate != 0
-            && self.focused.is_some();
+            && window_focused;
 
         let mut fg_color_alt = fg_color;
         let bg_color_alt = bg_color;

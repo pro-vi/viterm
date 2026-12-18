@@ -9,13 +9,15 @@ use termwiz::surface::line::DoubleClickRange;
 use termwiz::surface::SequenceNo;
 use wezterm_term::{SemanticZone, StableRowIndex};
 
-#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Default, Clone, Eq, PartialEq)]
 pub struct Selection {
     /// Remembers the starting coordinate of the selection prior to
     /// dragging.
     pub origin: Option<SelectionCoordinate>,
     /// Holds the not-normalized selection range.
     pub range: Option<SelectionRange>,
+    /// A resolved selection can span indentation or display a link label.
+    pub target: Option<std::sync::Arc<crate::text_targets::TextTarget>>,
     /// When the selection was made wrt. the pane content
     pub seqno: SequenceNo,
     /// Whether the selection is rectangular
@@ -26,11 +28,13 @@ pub use config::keyassignment::SelectionMode;
 
 impl Selection {
     pub fn clear(&mut self) {
+        self.target = None;
         self.range = None;
         self.origin = None;
     }
 
     pub fn begin(&mut self, origin: SelectionCoordinate) {
+        self.target = None;
         self.range = None;
         self.origin = Some(origin);
     }

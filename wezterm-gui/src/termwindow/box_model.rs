@@ -34,6 +34,20 @@ impl Default for VerticalAlign {
     }
 }
 
+impl VerticalAlign {
+    /// Vertical offset in whole pixels for a child inside a container.
+    /// Flooring `Middle` keeps quads on integer pixel boundaries so
+    /// nearest-sampled atlas sprites (such as rounded corner polygons) do not
+    /// land on texel seams when `container_height - child_height` is odd.
+    fn offset(self, container_height: f32, child_height: f32) -> f32 {
+        match self {
+            VerticalAlign::Top => 0.,
+            VerticalAlign::Bottom => container_height - child_height,
+            VerticalAlign::Middle => ((container_height - child_height) / 2.0).floor(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayType {
     Block,
@@ -760,17 +774,11 @@ impl super::TermWindow {
                         }
                         _ => {}
                     }
-                    match child.vertical_align {
-                        VerticalAlign::Bottom => {
-                            kid.translate(euclid::vec2(0., pixel_height - kid.bounds.height()));
-                        }
-                        VerticalAlign::Middle => {
-                            kid.translate(euclid::vec2(
-                                0.,
-                                (pixel_height - kid.bounds.height()) / 2.0,
-                            ));
-                        }
-                        VerticalAlign::Top => {}
+                    let dy = child
+                        .vertical_align
+                        .offset(pixel_height, kid.bounds.height());
+                    if dy != 0. {
+                        kid.translate(euclid::vec2(0., dy));
                     }
                 }
 
@@ -1242,5 +1250,20 @@ impl super::TermWindow {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VerticalAlign;
+
+    #[test]
+    fn vertical_align_middle_snaps_to_whole_pixels() {
+        assert_eq!(VerticalAlign::Top.offset(53., 38.), 0.);
+        assert_eq!(VerticalAlign::Bottom.offset(53., 38.), 15.);
+        assert_eq!(VerticalAlign::Middle.offset(54., 38.), 8.);
+        assert_eq!(VerticalAlign::Middle.offset(53., 38.), 7.);
+        assert_eq!(VerticalAlign::Middle.offset(38., 38.), 0.);
+        assert_eq!(VerticalAlign::Middle.offset(30., 31.), -1.);
     }
 }
