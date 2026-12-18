@@ -1089,14 +1089,56 @@ impl LocalExpandChoice {
 }
 
 /// Worst-case horizontal pixel width of an inline-expanded tab group capsule
-/// for `choice` across every active-tab offset in a `group_len`-tab group.
-/// Measuring from worst-case member and stub widths keeps the chosen radius
-/// invariant as the active tab steps within the folder.
+/// for `choice` across every reachable active-tab offset, measuring each
+/// window's actual hidden left and right sub-ranges so marks are partitioned
+/// by side and never counted on both stubs at once.
 #[allow(clippy::too_many_arguments)]
-pub fn local_expand_worst_width(
-    group_len: usize,
+fn local_expand_worst_width_with_stubs(
+    member_widths: &[f32],
     choice: LocalExpandChoice,
-    worst_tab_w: f32,
+    cap_w: f32,
+    chrome_w: f32,
+    tab_gap: f32,
+    stub_gap: f32,
+    mut left_stub_w: impl FnMut(Range<usize>) -> anyhow::Result<f32>,
+    mut right_stub_w: impl FnMut(Range<usize>) -> anyhow::Result<f32>,
+) -> anyhow::Result<f32> {
+    let group_len = member_widths.len();
+    if group_len == 0 {
+        return Ok(chrome_w);
+    }
+    let visible = match choice {
+        LocalExpandChoice::All => group_len,
+        LocalExpandChoice::Radius(r) => r.saturating_mul(2).saturating_add(1).min(group_len),
+    };
+    let gaps_w = visible.saturating_sub(1) as f32 * tab_gap;
+    let mut worst = chrome_w;
+    for start in 0..=(group_len - visible) {
+        let end = start + visible;
+        let tabs_w = member_widths[start..end].iter().sum::<f32>() + gaps_w;
+        let ends_w = match (start > 0, end < group_len) {
+            (false, false) => 0.,
+            (false, true) => cap_w + stub_gap + stub_gap + right_stub_w(end..group_len)?,
+            (true, false) => left_stub_w(0..start)? + stub_gap,
+            (true, true) => {
+                left_stub_w(0..start)? + stub_gap + stub_gap + right_stub_w(end..group_len)?
+            }
+        };
+        worst = worst.max(chrome_w + ends_w + tabs_w);
+    }
+    Ok(worst)
+}
+
+/// Worst-case horizontal pixel width of an inline-expanded tab group capsule
+/// for `choice` across every reachable active-tab offset in a group whose
+/// members measure `member_widths`. Summing each reachable window's real member
+/// widths and matching only the end stubs present at that offset keeps the
+/// chosen radius invariant as the active tab steps within the folder without
+/// letting one wide outlier tab over-budget every window.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn local_expand_worst_width(
+    member_widths: &[f32],
+    choice: LocalExpandChoice,
     cap_w: f32,
     left_stub_w: f32,
     right_stub_w: f32,
@@ -1104,34 +1146,28 @@ pub fn local_expand_worst_width(
     tab_gap: f32,
     stub_gap: f32,
 ) -> f32 {
-    if group_len == 0 {
-        return chrome_w;
-    }
-    let visible = match choice {
-        LocalExpandChoice::All => group_len,
-        LocalExpandChoice::Radius(r) => r.saturating_mul(2).saturating_add(1).min(group_len),
-    };
-    let tabs_w = visible as f32 * worst_tab_w + visible.saturating_sub(1) as f32 * tab_gap;
-    let ends_w = if visible >= group_len {
-        0.
-    } else if visible + 1 == group_len {
-        (left_stub_w + stub_gap).max(cap_w + stub_gap + stub_gap + right_stub_w)
-    } else {
-        left_stub_w.max(cap_w) + stub_gap + stub_gap + right_stub_w
-    };
-    (chrome_w + ends_w + tabs_w).max(chrome_w)
+    local_expand_worst_width_with_stubs(
+        member_widths,
+        choice,
+        cap_w,
+        chrome_w,
+        tab_gap,
+        stub_gap,
+        |_| Ok(left_stub_w),
+        |_| Ok(right_stub_w),
+    )
+    .unwrap_or(chrome_w)
 }
 
 /// Picks the widest stable inline-expand radius that fits inside
 /// `available_budget` across every active-tab offset in the group:
-/// `All` (when `group_len <= LOCAL_EXPAND_ALL_MAX_TABS`) -> `Radius(2)` ->
-/// `Radius(1)` -> `Radius(0)`, or `None` when not even `Radius(0)` fits and
-/// the group has to stay folded.
+/// `All` (when `member_widths.len() <= LOCAL_EXPAND_ALL_MAX_TABS`) ->
+/// `Radius(2)` -> `Radius(1)` -> `Radius(0)`, or `None` when not even
+/// `Radius(0)` fits and the group has to stay folded.
 #[allow(dead_code, clippy::too_many_arguments)]
 pub fn plan_local_expand_radius(
-    group_len: usize,
+    member_widths: &[f32],
     available_budget: f32,
-    worst_tab_w: f32,
     cap_w: f32,
     left_stub_w: f32,
     right_stub_w: f32,
@@ -1139,11 +1175,11 @@ pub fn plan_local_expand_radius(
     tab_gap: f32,
     stub_gap: f32,
 ) -> Option<LocalExpandChoice> {
+    let group_len = member_widths.len();
     let fits = |choice: LocalExpandChoice| {
         local_expand_worst_width(
-            group_len,
+            member_widths,
             choice,
-            worst_tab_w,
             cap_w,
             left_stub_w,
             right_stub_w,
@@ -1498,6 +1534,28 @@ fn fill_rows(widths: &[f32], caps: &[f32], rows: usize) -> (Vec<Range<usize>>, b
         }
     }
     (ranges, fits)
+}
+
+/// Whether placing an expanded group of `width` pixels at `slot` fits every
+/// item into `rows` rows and keeps the capsule itself within its row's
+/// capacity (`fill_rows` always places at least one item per row, so without
+/// the row-capacity check a capsule wider than a whole row would pass when it
+/// starts a row on its own).
+fn expanded_capsule_fits(
+    folded_widths: &[f32],
+    slot: usize,
+    width: f32,
+    caps: &[f32],
+    rows: usize,
+) -> bool {
+    let mut cand = folded_widths.to_vec();
+    cand[slot] = width;
+    let (ranges, ok) = fill_rows(&cand, caps, rows);
+    ok && ranges
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.contains(&slot))
+        .map_or(false, |(row, _)| width <= caps[row])
 }
 
 /// The widest cut, in cells and never narrower than `floor`, at which every
@@ -2191,11 +2249,14 @@ impl crate::TermWindow {
             };
 
         // The active group's capsule, opened at the widest choice whose
-        // worst-case width passes `fits`, and the width to reserve for it.
-        // None, which leaves the group folded, when no choice passes or the
-        // capsule as built comes out wider than `fits` allows. `fits` sees
-        // every choice's width before anything is built, so a `fits` that
-        // passes none only measures them.
+        // worst-case width across every offset passes `fits`, paired with its
+        // actual laid-out width for row packing. None, which leaves the group
+        // folded, when no choice passes or the capsule as built comes out wider
+        // than `fits` allows. `fits` sees every choice's worst-case width
+        // before anything is built, so a `fits` that passes none only measures
+        // them.
+        let stub_width_cache: std::cell::RefCell<HashMap<String, f32>> =
+            std::cell::RefCell::new(HashMap::new());
         let build_expanded_capsule = |group_idx: usize,
                                       member_title_cells: Option<usize>,
                                       member_max_px: f32,
@@ -2263,12 +2324,33 @@ impl crate::TermWindow {
                     elem
                 };
 
-            let mut worst_tab_w = 0.0f32;
+            let mut member_widths = Vec::with_capacity(group_entries.len());
             for (tab_idx, active, entry) in &group_entries {
                 let probe = make_member_elem(*tab_idx, *active, entry, 0.);
-                worst_tab_w = worst_tab_w.max(measure(probe)?);
+                member_widths.push(measure(probe)?);
             }
 
+            let measure_stub = |label: String, scroll_to_end: Option<bool>| -> anyhow::Result<f32> {
+                if let Some(&w) = stub_width_cache.borrow().get(&label) {
+                    return Ok(w);
+                }
+                let w = measure(make_local_expand_stub(
+                    &font,
+                    &look,
+                    label.clone(),
+                    group_idx,
+                    scroll_to_end,
+                    0.,
+                    None,
+                    style.title_background_paints,
+                    bar_bg,
+                    popup_bg,
+                    popup_cell_bg,
+                    &colors,
+                ))?;
+                stub_width_cache.borrow_mut().insert(label, w);
+                Ok(w)
+            };
             let cap_label = format_stub_label(
                 Some(&group.label),
                 &(0..0),
@@ -2278,106 +2360,72 @@ impl crate::TermWindow {
                 show_index,
                 zero_based,
             );
-            let cap_w = measure(make_local_expand_stub(
-                &font,
-                &look,
-                cap_label.clone(),
-                group_idx,
-                None,
-                0.,
-                None,
-                style.title_background_paints,
-                bar_bg,
-                popup_bg,
-                popup_cell_bg,
-                &colors,
-            ))?;
-            let all_marks: Vec<(usize, &str)> = group
-                .marks
-                .iter()
-                .map(|(idx, glyph)| (*idx, glyph.as_str()))
-                .collect();
-            let last_tab = group.tabs.end.saturating_sub(1);
-            let worst_range = if group.tabs.len() >= 3 {
-                last_tab.saturating_sub(2)..group.tabs.end
-            } else if group.tabs.len() == 2 {
-                last_tab..group.tabs.end
-            } else {
-                group.tabs.clone()
+            let cap_w = measure_stub(cap_label.clone(), None)?;
+            let left_stub_w = |rel: Range<usize>| -> anyhow::Result<f32> {
+                let left_range = (group.tabs.start + rel.start)..(group.tabs.start + rel.end);
+                let left_marks: Vec<(usize, &str)> = group
+                    .marks
+                    .iter()
+                    .filter(|(idx, _)| left_range.contains(idx))
+                    .map(|(idx, g)| (*idx, g.as_str()))
+                    .collect();
+                let label = format_stub_label(
+                    Some(&group.label),
+                    &left_range,
+                    &left_marks,
+                    2,
+                    StubDirection::Left,
+                    show_index,
+                    zero_based,
+                );
+                measure_stub(label, Some(false))
             };
-            let worst_left_label = format_stub_label(
-                Some(&group.label),
-                &worst_range,
-                &all_marks,
-                2,
-                StubDirection::Left,
-                show_index,
-                zero_based,
-            );
-            let left_stub_w = measure(make_local_expand_stub(
-                &font,
-                &look,
-                worst_left_label,
-                group_idx,
-                Some(false),
-                0.,
-                None,
-                style.title_background_paints,
-                bar_bg,
-                popup_bg,
-                popup_cell_bg,
-                &colors,
-            ))?;
-            let worst_right_label = format_stub_label(
-                None,
-                &worst_range,
-                &all_marks,
-                2,
-                StubDirection::Right,
-                show_index,
-                zero_based,
-            );
-            let right_stub_w = measure(make_local_expand_stub(
-                &font,
-                &look,
-                worst_right_label,
-                group_idx,
-                Some(true),
-                0.,
-                None,
-                style.title_background_paints,
-                bar_bg,
-                popup_bg,
-                popup_cell_bg,
-                &colors,
-            ))?;
+            let right_stub_w = |rel: Range<usize>| -> anyhow::Result<f32> {
+                let right_range = (group.tabs.start + rel.start)..(group.tabs.start + rel.end);
+                let right_marks: Vec<(usize, &str)> = group
+                    .marks
+                    .iter()
+                    .filter(|(idx, _)| right_range.contains(idx))
+                    .map(|(idx, g)| (*idx, g.as_str()))
+                    .collect();
+                let label = format_stub_label(
+                    None,
+                    &right_range,
+                    &right_marks,
+                    2,
+                    StubDirection::Right,
+                    show_index,
+                    zero_based,
+                );
+                measure_stub(label, Some(true))
+            };
 
             let mut candidates: Vec<(LocalExpandChoice, f32)> = Vec::with_capacity(4);
-            let mut push_cand = |choice: LocalExpandChoice| {
-                let w = local_expand_worst_width(
-                    group_entries.len(),
+            let mut push_cand = |choice: LocalExpandChoice| -> anyhow::Result<()> {
+                let w = local_expand_worst_width_with_stubs(
+                    &member_widths,
                     choice,
-                    worst_tab_w,
                     cap_w,
-                    left_stub_w,
-                    right_stub_w,
                     capsule_chrome_w,
                     look.tab_gap_px,
                     stub_gap,
-                ) + group_margin_right;
+                    &left_stub_w,
+                    &right_stub_w,
+                )? + group_margin_right;
                 candidates.push((choice, w));
+                Ok(())
             };
             if group_entries.len() <= LOCAL_EXPAND_ALL_MAX_TABS {
-                push_cand(LocalExpandChoice::All);
+                push_cand(LocalExpandChoice::All)?;
             }
             for radius in [2usize, 1] {
                 if radius * 2 + 1 < group_entries.len() {
-                    push_cand(LocalExpandChoice::Radius(radius));
+                    push_cand(LocalExpandChoice::Radius(radius))?;
                 }
             }
-            push_cand(LocalExpandChoice::Radius(0));
+            push_cand(LocalExpandChoice::Radius(0))?;
 
-            let Some(&(choice, chosen_worst_w)) = candidates.iter().find(|(_, w)| fits(*w)) else {
+            let Some(&(choice, _)) = candidates.iter().find(|(_, w)| fits(*w)) else {
                 return Ok(None);
             };
 
@@ -2541,11 +2589,10 @@ impl crate::TermWindow {
                     text: bar_colors.text.clone(),
                 });
             let actual_w = measure(outer_capsule.clone())?;
-            let stable_w = chosen_worst_w.max(actual_w);
-            if !fits(stable_w) {
+            if !fits(actual_w) {
                 return Ok(None);
             }
-            Ok(Some((outer_capsule, stable_w)))
+            Ok(Some((outer_capsule, actual_w)))
         };
         let status_width = |status: &Vec<Element>| -> anyhow::Result<f32> {
             if status.is_empty() {
@@ -2738,19 +2785,17 @@ impl crate::TermWindow {
                 if let Some((expand_idx, group_idx)) = active_expand.filter(|_| opens) {
                     let folded_widths = widths.clone();
                     let fits = |width: f32| {
-                        let mut cand = folded_widths.clone();
-                        cand[expand_idx] = width;
-                        fill_rows(&cand, &caps, rows).1
+                        expanded_capsule_fits(&folded_widths, expand_idx, width, &caps, rows)
                     };
                     let member_title_cells = if title_width < max_len {
                         Some(title_width)
                     } else {
                         None
                     };
-                    if let Some((capsule, stable_w)) =
+                    if let Some((capsule, actual_w)) =
                         build_expanded_capsule(group_idx, member_title_cells, f32::MAX, &fits)?
                     {
-                        widths[expand_idx] = stable_w;
+                        widths[expand_idx] = actual_w;
                         expanded_slot = Some((expand_idx, capsule));
                     }
                 }
@@ -2813,15 +2858,13 @@ impl crate::TermWindow {
                     let slot = lead_len + expand_idx;
                     let folded_widths = widths.clone();
                     let fits = |width: f32| {
-                        let mut cand = folded_widths.clone();
-                        cand[slot] = width;
-                        fill_rows(&cand, &caps, rows).1
+                        expanded_capsule_fits(&folded_widths, slot, width, &caps, rows)
                     };
-                    if let Some((capsule, stable_w)) =
+                    if let Some((capsule, actual_w)) =
                         build_expanded_capsule(group_idx, None, max_tab_width, &fits)?
                     {
                         eles[slot] = capsule;
-                        widths[slot] = stable_w;
+                        widths[slot] = actual_w;
                     }
                 }
                 let (ranges, _) = fill_rows(&widths, &caps, rows);
@@ -4489,13 +4532,13 @@ mod test {
         // allows. With these widths its stubs make Radius(0) wider than All, so
         // below All nothing fits and the group stays folded instead of drawing
         // a capsule wider than the room left for it.
+        let small = [100.; 3];
         let small_all =
-            local_expand_worst_width(3, LocalExpandChoice::All, 100., 70., 120., 100., 8., 4., 4.);
+            local_expand_worst_width(&small, LocalExpandChoice::All, 70., 120., 100., 8., 4., 4.);
         assert_eq!(small_all, 8. + 3. * 100. + 2. * 4.);
         let small_r0 = local_expand_worst_width(
-            3,
+            &small,
             LocalExpandChoice::Radius(0),
-            100.,
             70.,
             120.,
             100.,
@@ -4505,19 +4548,19 @@ mod test {
         );
         assert!(small_r0 > small_all);
         assert_eq!(
-            plan_local_expand_radius(3, small_all, 100., 70., 120., 100., 8., 4., 4.),
+            plan_local_expand_radius(&small, small_all, 70., 120., 100., 8., 4., 4.),
             Some(LocalExpandChoice::All)
         );
         assert_eq!(
-            plan_local_expand_radius(3, small_all - 1., 100., 70., 120., 100., 8., 4., 4.),
+            plan_local_expand_radius(&small, small_all - 1., 70., 120., 100., 8., 4., 4.),
             None
         );
 
         // Large folder (14 tabs) caps at Radius(2) even on a wide bar, then steps down to 1 and 0.
+        let large = [100.; 14];
         let r2_w = local_expand_worst_width(
-            14,
+            &large,
             LocalExpandChoice::Radius(2),
-            100.,
             70.,
             120.,
             100.,
@@ -4526,9 +4569,8 @@ mod test {
             4.,
         );
         let r1_w = local_expand_worst_width(
-            14,
+            &large,
             LocalExpandChoice::Radius(1),
-            100.,
             70.,
             120.,
             100.,
@@ -4538,25 +4580,24 @@ mod test {
         );
         assert!(r2_w > r1_w);
         assert_eq!(
-            plan_local_expand_radius(14, 5000., 100., 70., 120., 100., 8., 4., 4.),
+            plan_local_expand_radius(&large, 5000., 70., 120., 100., 8., 4., 4.),
             Some(LocalExpandChoice::Radius(2))
         );
         assert_eq!(
-            plan_local_expand_radius(14, r2_w, 100., 70., 120., 100., 8., 4., 4.),
+            plan_local_expand_radius(&large, r2_w, 70., 120., 100., 8., 4., 4.),
             Some(LocalExpandChoice::Radius(2))
         );
         assert_eq!(
-            plan_local_expand_radius(14, r2_w - 1., 100., 70., 120., 100., 8., 4., 4.),
+            plan_local_expand_radius(&large, r2_w - 1., 70., 120., 100., 8., 4., 4.),
             Some(LocalExpandChoice::Radius(1))
         );
         assert_eq!(
-            plan_local_expand_radius(14, r1_w - 1., 100., 70., 120., 100., 8., 4., 4.),
+            plan_local_expand_radius(&large, r1_w - 1., 70., 120., 100., 8., 4., 4.),
             Some(LocalExpandChoice::Radius(0))
         );
         let r0_w = local_expand_worst_width(
-            14,
+            &large,
             LocalExpandChoice::Radius(0),
-            100.,
             70.,
             120.,
             100.,
@@ -4565,13 +4606,174 @@ mod test {
             4.,
         );
         assert_eq!(
-            plan_local_expand_radius(14, r0_w, 100., 70., 120., 100., 8., 4., 4.),
+            plan_local_expand_radius(&large, r0_w, 70., 120., 100., 8., 4., 4.),
             Some(LocalExpandChoice::Radius(0))
         );
         assert_eq!(
-            plan_local_expand_radius(14, r0_w - 1., 100., 70., 120., 100., 8., 4., 4.),
+            plan_local_expand_radius(&large, r0_w - 1., 70., 120., 100., 8., 4., 4.),
             None
         );
+    }
+
+    #[test]
+    fn local_expand_worst_width_sums_each_window_and_edge_stubs() {
+        // One trailing outlier tab must not be multiplied by the visible count,
+        // and the right-edge window that contains it carries no right stub.
+        let trailing = [80., 80., 80., 80., 80., 80., 340.];
+        let r1_trailing = local_expand_worst_width(
+            &trailing,
+            LocalExpandChoice::Radius(1),
+            70.,
+            120.,
+            100.,
+            8.,
+            4.,
+            4.,
+        );
+        // Right-edge window [80, 80, 340]: chrome 8 + left stub 120 + stub_gap 4 + tabs 500 + 2*4.
+        assert_eq!(r1_trailing, 640.);
+        assert_eq!(
+            plan_local_expand_radius(&trailing, 640., 70., 120., 100., 8., 4., 4.),
+            Some(LocalExpandChoice::Radius(1))
+        );
+        let r2_trailing = local_expand_worst_width(
+            &trailing,
+            LocalExpandChoice::Radius(2),
+            70.,
+            120.,
+            100.,
+            8.,
+            4.,
+            4.,
+        );
+        // Right-edge window [80, 80, 80, 80, 340]: 8 + 124 + 660 + 4*4 = 808.
+        assert_eq!(r2_trailing, 808.);
+        assert_eq!(
+            plan_local_expand_radius(&trailing, 808., 70., 120., 100., 8., 4., 4.),
+            Some(LocalExpandChoice::Radius(2))
+        );
+
+        // Leading-edge outlier uses the header cap, never the wider left stub.
+        let leading = [340., 80., 80., 80., 80., 80., 80.];
+        let r1_leading = local_expand_worst_width(
+            &leading,
+            LocalExpandChoice::Radius(1),
+            70.,
+            120.,
+            100.,
+            8.,
+            4.,
+            4.,
+        );
+        // Start-edge window [340, 80, 80]: 8 + (70 + 4 + 4 + 100) + 500 + 8 = 694.
+        assert_eq!(r1_leading, 694.);
+
+        // Small group All sums real members once without stubs.
+        let small = [80., 80., 340.];
+        assert_eq!(
+            local_expand_worst_width(&small, LocalExpandChoice::All, 70., 120., 100., 8., 4., 4.),
+            8. + 500. + 8.
+        );
+
+        // Negative tab_gap and stub_gap (Slant look) combine per window.
+        let slant = [100., 100., 200., 200., 200.];
+        let r1_slant = local_expand_worst_width(
+            &slant,
+            LocalExpandChoice::Radius(1),
+            70.,
+            120.,
+            100.,
+            8.,
+            -6.,
+            -2.,
+        );
+        // start=1 [100,200,200]: 8 + (120 - 4 + 100) + 500 - 12 = 712.
+        // start=2 [200,200,200]: 8 + (120 - 2) + 600 - 12 = 714.
+        assert_eq!(r1_slant, 714.);
+    }
+
+    #[test]
+    fn local_expand_worst_width_partitions_marks_by_hidden_side() {
+        // Two marks sit on offsets 1 and 2, while trailing offsets 3..7 are
+        // long. Each stub charges 40 px per mark inside its own hidden range,
+        // so the same marks can never widen both stubs at the same offset.
+        let members = [90., 210., 95., 275., 290., 310., 345.];
+        let marks = [1usize, 2];
+        let left_w = |rel: Range<usize>| -> anyhow::Result<f32> {
+            let count = marks.iter().filter(|&&m| rel.contains(&m)).count() as f32;
+            Ok(120. + 40. * count)
+        };
+        let right_w = |rel: Range<usize>| -> anyhow::Result<f32> {
+            let count = marks.iter().filter(|&&m| rel.contains(&m)).count() as f32;
+            Ok(90. + 40. * count)
+        };
+        let r1 = local_expand_worst_width_with_stubs(
+            &members,
+            LocalExpandChoice::Radius(1),
+            70.,
+            8.,
+            -10.,
+            -4.,
+            left_w,
+            right_w,
+        )
+        .unwrap();
+        // start=3 [275,290,310]: left 0..3 has 2 marks (200), right 6..7 has 0 (90)
+        //   -> 8 + (200 - 8 + 90) + 875 - 20 = 1145.
+        // start=4 [290,310,345]: left 0..4 has 2 marks (200), no right stub
+        //   -> 8 + (200 - 4) + 945 - 20 = 1129.
+        assert_eq!(r1, 1145.);
+
+        let r2 = local_expand_worst_width_with_stubs(
+            &members,
+            LocalExpandChoice::Radius(2),
+            70.,
+            8.,
+            -10.,
+            -4.,
+            left_w,
+            right_w,
+        )
+        .unwrap();
+        // start=0 [90,210,95,275,290]: cap 70 + right 5..7 (90, 0 marks) -> 8 + 152 + 960 - 40 = 1080.
+        // start=1 [210,95,275,290,310]: left 0..1 (120, 0 marks) + right 6..7 (90, 0 marks) -> 8 + 202 + 1180 - 40 = 1350.
+        // start=2 [95,275,290,310,345]: left 0..2 (160, 1 mark) + no right stub -> 8 + 156 + 1315 - 40 = 1439.
+        assert_eq!(r2, 1439.);
+    }
+
+    #[test]
+    fn fill_rows_with_actual_capsule_width_is_monotonic_and_packs_tightly() {
+        // Row 1 holds 1000 px, Row 2 starts with an expanded group whose worst
+        // offset takes 700 px (fits in 3 rows) while its current offset draws
+        // at 300 px. Packing with actual_w fills Row 2 without a phantom gap
+        // and never exceeds the 3-row budget for any actual_w <= worst_w.
+        let caps = [1000., 1000., 1000.];
+        let mut worst_widths = vec![1000., 700., 200., 200., 200., 200., 200., 200.];
+        let (worst_ranges, worst_fits) = fill_rows(&worst_widths, &caps, 3);
+        assert!(worst_fits);
+        assert_eq!(worst_ranges, vec![0..1, 1..3, 3..8]);
+
+        for actual in [100., 300., 450., 599., 600., 700.] {
+            worst_widths[1] = actual;
+            let (ranges, fits) = fill_rows(&worst_widths, &caps, 3);
+            assert!(fits, "actual_w={actual} must stay within 3 rows");
+            if actual == 300. {
+                assert_eq!(ranges, vec![0..1, 1..5, 5..8]);
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_capsule_fits_rejects_capsule_wider_than_its_row() {
+        // Row 1 holds item 0 (900 px); item 1 starts Row 2 on its own. Even
+        // though fill_rows places at least one item per row and fits item 2 on
+        // Row 3, a 1200 px capsule exceeds Row 2's 1000 px capacity and must
+        // be rejected so a narrower radius (or folded form) is chosen instead.
+        let caps = [1000., 1000., 1000.];
+        let folded = [900., 120., 400.];
+        assert!(!expanded_capsule_fits(&folded, 1, 1200., &caps, 3));
+        assert!(expanded_capsule_fits(&folded, 1, 1000., &caps, 3));
+        assert!(expanded_capsule_fits(&folded, 1, 600., &caps, 3));
     }
 
     #[test]
