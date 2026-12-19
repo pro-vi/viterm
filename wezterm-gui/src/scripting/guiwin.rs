@@ -498,7 +498,7 @@ mod tests {
     #[test]
     fn perform_action_is_labelled_by_its_assignment() {
         assert_eq!(
-            action_label(&KeyAssignment::EmitEvent("update folders".to_string())),
+            action_label(&KeyAssignment::EmitEvent("update folders".into())),
             "EmitEvent:update_folders"
         );
         assert_eq!(action_label(&KeyAssignment::ActivateTab(3)), "ActivateTab");
