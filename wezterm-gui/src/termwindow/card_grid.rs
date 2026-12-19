@@ -4151,7 +4151,7 @@ mod tests {
 
     fn sample_opts(cards: Vec<CardGridCard>) -> CardGridOptions {
         CardGridOptions {
-            action: KeyAssignment::EmitEvent("test-card-grid".to_string()),
+            action: KeyAssignment::EmitEvent("test-card-grid".into()),
             title: Some("SPACES".to_string()),
             subtitle: None,
             filter_placeholder: None,
