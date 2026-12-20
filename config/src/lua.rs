@@ -16,6 +16,8 @@ use wezterm_dynamic::{
     FromDynamic, FromDynamicOptions, ToDynamic, UnknownFieldAction, Value as DynValue,
 };
 
+mod action;
+pub use action::{ActionOwner, BindingOwners};
 pub use mlua;
 
 static LUA_REGISTRY_USER_CALLBACK_COUNT: &str = "wezterm-user-callback-count";
@@ -650,7 +652,7 @@ pub fn wrap_callback<'lua>(lua: &'lua Lua, callback: mlua::Function) -> mlua::Re
 
 fn action_callback<'lua>(lua: &'lua Lua, callback: mlua::Function) -> mlua::Result<KeyAssignment> {
     let user_event_id = wrap_callback(lua, callback)?;
-    Ok(KeyAssignment::EmitEvent(user_event_id))
+    Ok(KeyAssignment::EmitEvent(user_event_id.into()))
 }
 
 fn exec_domain<'lua>(
@@ -752,6 +754,15 @@ pub fn is_event_emission<'lua>(lua: &'lua Lua) -> mlua::Result<bool> {
     lua.named_registry_value(IS_EVENT)
 }
 
+/// Release a one-shot timer's registry entry before invoking the
+/// callback. A timer may schedule its successor from this same event.
+pub async fn emit_timer(lua: &Lua, key: mlua::RegistryKey) -> mlua::Result<()> {
+    let callback = lua.registry_value::<mlua::Function>(&key)?;
+    lua.remove_registry_value(key)?;
+    lua.set_named_registry_value(IS_EVENT, true)?;
+    callback.call_async(()).await
+}
+
 /// This implements `wezterm.emit`.
 /// The first parameter to emit is the name of a signal that may or may not
 /// have previously been registered via `wezterm.on`.
@@ -790,6 +801,24 @@ pub async fn emit_event<'lua>(
         }
         _ => Ok(true),
     }
+}
+
+/// A selected action requires an actual handler. A missing optional event
+/// has different semantics and continues to permit its default action.
+pub async fn emit_action<'lua>(
+    lua: &'lua Lua,
+    name: &str,
+    args: mlua::MultiValue<'lua>,
+) -> mlua::Result<()> {
+    let key = format!("wezterm-event-{}", name);
+    let handlers: mlua::Value = lua.named_registry_value(&key)?;
+    if !matches!(handlers,mlua::Value::Table(ref table) if table.raw_len()>0) {
+        return Err(mlua::Error::external(
+            "action callback is no longer available",
+        ));
+    }
+    emit_event(lua, (name.to_owned(), args)).await?;
+    Ok(())
 }
 
 pub fn emit_sync_callback<'lua, A>(
@@ -866,6 +895,45 @@ pub fn add_to_config_reload_watch_list<'lua>(
 mod test {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_timer_invokes_its_own_registry_even_after_reload() -> anyhow::Result<()> {
+        let first = make_lua_context(Path::new("original"))?;
+        let next = make_lua_context(Path::new("newer"))?;
+        let register = |lua: &Lua| {
+            let f = lua.create_function(|lua, (): ()| {
+                lua.globals().set("event", is_event_emission(lua)?)
+            })?;
+            lua.create_registry_value(f)
+        };
+        let old = register(&first)?;
+        let recent = register(&next)?;
+        smol::block_on(emit_timer(&first, old))?;
+        assert!(first.globals().get::<_, bool>("event")?);
+        assert!(next.globals().get::<_, Option<bool>>("event")?.is_none());
+        next.remove_registry_value(recent)?;
+        Ok(())
+    }
+
+    #[test]
+    fn action_handlers_belong_to_one_lua_state() -> anyhow::Result<()> {
+        let original = make_lua_context(Path::new("original"))?;
+        let newer = make_lua_context(Path::new("newer"))?;
+        let key = wrap_callback(
+            &original,
+            original.create_function(|lua, (): ()| lua.globals().set("ran", true))?,
+        )?;
+        assert!(smol::block_on(emit_action(&newer, &key, mlua::MultiValue::new())).is_err());
+        let other = wrap_callback(
+            &newer,
+            newer.create_function(|lua, (): ()| lua.globals().set("ran", true))?,
+        )?;
+        assert_eq!(key, other);
+        smol::block_on(emit_action(&original, &key, mlua::MultiValue::new()))?;
+        assert!(original.globals().get::<_, bool>("ran")?);
+        assert!(newer.globals().get::<_, Option<bool>>("ran")?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn can_register_and_emit_multiple_events() -> anyhow::Result<()> {

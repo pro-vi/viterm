@@ -127,6 +127,8 @@ pub struct LocalPane {
     process: Mutex<ProcessState>,
     pty: Mutex<Box<dyn MasterPty>>,
     writer: Mutex<Box<dyn Write + Send>>,
+    #[cfg(target_os = "macos")]
+    event_writer: Mutex<Box<dyn Write + Send>>,
     domain_id: DomainId,
     tmux_domain: Mutex<Option<Arc<TmuxDomainState>>>,
     proc_list: Mutex<Option<CachedProcInfo>>,
@@ -425,9 +427,27 @@ impl Pane for LocalPane {
         Ok(())
     }
 
+    fn submit_input(
+        &self,
+        data: Vec<u8>,
+        done: wezterm_term::InputCompletion,
+    ) -> std::io::Result<()> {
+        Mux::get().record_input_for_current_identity();
+        self.terminal.lock().submit_input(data, done)
+    }
+
     fn writer(&self) -> MappedMutexGuard<'_, dyn std::io::Write> {
         Mux::get().record_input_for_current_identity();
-        MutexGuard::map(self.writer.lock(), |writer| {
+        // The synchronous handle may be waiting for a full PTY. The
+        // event loop needs its own handle to the same ordered queue.
+        let writer = &self.writer;
+        #[cfg(target_os = "macos")]
+        let writer = if Mux::get().is_main_thread() {
+            &self.event_writer
+        } else {
+            writer
+        };
+        MutexGuard::map(writer.lock(), |writer| {
             let w: &mut dyn std::io::Write = writer;
             w
         })
@@ -1008,11 +1028,21 @@ impl LocalPane {
         mut terminal: Terminal,
         process: Box<dyn Child + Send>,
         pty: Box<dyn MasterPty>,
-        writer: Box<dyn Write + Send>,
         domain_id: DomainId,
         command_description: String,
     ) -> Self {
         let (process, signaller, pid) = split_child(process);
+        let writer = terminal.input_writer();
+        #[cfg(target_os = "macos")]
+        let event_writer = terminal.event_input_writer(|| {
+            let pending = crate::pane::begin_input();
+            Box::new(move |result| {
+                let _pending = pending;
+                if result.is_err() {
+                    log::warn!("Could not write input to the local terminal");
+                }
+            })
+        });
 
         terminal.set_device_control_handler(Box::new(LocalPaneDCSHandler {
             pane_id,
@@ -1031,6 +1061,8 @@ impl LocalPane {
             }),
             pty: Mutex::new(pty),
             writer: Mutex::new(writer),
+            #[cfg(target_os = "macos")]
+            event_writer: Mutex::new(event_writer),
             domain_id,
             tmux_domain: Mutex::new(None),
             proc_list: Mutex::new(None),

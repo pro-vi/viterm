@@ -1,4 +1,4 @@
-use crate::domain::{DomainId, WriterWrapper};
+use crate::domain::DomainId;
 use crate::localpane::LocalPane;
 use crate::pane::{alloc_pane_id, PaneId};
 use crate::tab::{NotifyMux, SplitDirection, SplitRequest, SplitSize, Tab, TabId};
@@ -197,8 +197,6 @@ impl TmuxDomainState {
             master_pane: ref_pane,
         };
 
-        let writer = WriterWrapper::new(pane_pty.take_writer()?);
-
         let size = TerminalSize {
             rows: pane.pane_height as usize,
             cols: pane.pane_width as usize,
@@ -216,7 +214,7 @@ impl TmuxDomainState {
             std::sync::Arc::new(config::TermConfig::new()),
             "WezTerm",
             config::wezterm_version(),
-            Box::new(writer.clone()),
+            pane_pty.take_writer()?,
         );
 
         Ok(Arc::new(LocalPane::new(
@@ -224,7 +222,6 @@ impl TmuxDomainState {
             terminal,
             Box::new(child),
             Box::new(pane_pty),
-            Box::new(writer),
             self.domain_id,
             "tmux pane".to_string(),
         )))

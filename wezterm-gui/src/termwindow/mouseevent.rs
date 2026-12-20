@@ -10,7 +10,7 @@ use ::window::{
 use config::keyassignment::{KeyAssignment, MouseEventTrigger, SpawnTabDomain};
 use config::MouseEventAltScreen;
 use mux::pane::{Pane, WithPaneLines};
-use mux::tab::SplitDirection;
+use mux::tab::{PositionedPane, SplitDirection};
 use mux::Mux;
 use mux_lua::MuxPane;
 use std::convert::TryInto;
@@ -110,14 +110,22 @@ impl super::TermWindow {
         let (px, py) = self.content_pixels(&event);
         let y = (py.max(0) / self.render_metrics.cell_size.height) as i64;
         let x = px.max(0) as f32 / self.render_metrics.cell_size.width as f32;
-        let x = if !pane.is_mouse_grabbed() {
-            // Round the x coordinate so that we're a bit more forgiving of
-            // the horizontal position when selecting cells
-            x.round()
+        // A click can activate another split. Its mouse mode determines
+        // whether to round for selection or report the exact cell.
+        let follows_pointer = matches!(event.kind, WMEK::Press(_) | WMEK::VertWheel(_))
+            || (event.kind == WMEK::Move && self.config.pane_focus_follows_mouse);
+        let destination = if follows_pointer && self.current_mouse_capture.is_none() {
+            self.pane_at_cell(x as usize, y)
         } else {
-            x
-        }
-        .trunc() as usize;
+            None
+        };
+        let x = mouse_column(
+            x,
+            destination
+                .as_ref()
+                .map_or(&pane, |p| &p.pane)
+                .is_mouse_grabbed(),
+        );
 
         let mut y_pixel_offset = py;
         if y > 0 {
@@ -300,6 +308,7 @@ impl super::TermWindow {
         ) {
             self.mouse_event_terminal(
                 pane,
+                destination,
                 ClickPosition {
                     column: x,
                     row: y,
@@ -668,6 +677,7 @@ impl super::TermWindow {
             if let (true, Some(assignment)) = (default_action, action) {
                 window.window.notify(TermWindowNotif::PerformAssignment {
                     pane_id: pane.0,
+                    owner: None,
                     assignment,
                     tx: None,
                 });
@@ -908,9 +918,19 @@ impl super::TermWindow {
         }
     }
 
+    fn pane_at_cell(&self, column: usize, row: i64) -> Option<PositionedPane> {
+        self.get_panes_to_render().into_iter().find(|pos| {
+            row >= pos.top as i64
+                && row <= (pos.top + pos.height) as i64
+                && column >= pos.left
+                && column <= pos.left + pos.width
+        })
+    }
+
     fn mouse_event_terminal(
         &mut self,
         mut pane: Arc<dyn Pane>,
+        destination: Option<PositionedPane>,
         position: ClickPosition,
         event: MouseEvent,
         context: &dyn WindowOps,
@@ -930,13 +950,17 @@ impl super::TermWindow {
             Some(MouseCapture::TerminalPane(_))
         );
 
-        for pos in self.get_panes_to_render() {
-            if !is_already_captured
-                && row >= pos.top as i64
-                && row <= (pos.top + pos.height) as i64
-                && column >= pos.left
-                && column <= pos.left + pos.width
-            {
+        let destination = destination.or_else(|| {
+            if is_already_captured {
+                self.get_panes_to_render()
+                    .into_iter()
+                    .find(|pos| pane.pane_id() == pos.pane.pane_id())
+            } else {
+                self.pane_at_cell(column, row)
+            }
+        });
+        if let Some(pos) = destination {
+            if !is_already_captured {
                 if pane.pane_id() != pos.pane.pane_id() {
                     // We're over a pane that isn't active
                     match &event.kind {
@@ -969,8 +993,7 @@ impl super::TermWindow {
                 }
                 column = column.saturating_sub(pos.left);
                 row = row.saturating_sub(pos.top as i64);
-                break;
-            } else if is_already_captured && pane.pane_id() == pos.pane.pane_id() {
+            } else {
                 column = column.saturating_sub(pos.left);
                 row = row.saturating_sub(pos.top as i64).max(0);
 
@@ -982,8 +1005,6 @@ impl super::TermWindow {
                     y_pixel_offset -= self.render_metrics.cell_size.height
                         * (pos.top as isize - position.row as isize);
                 }
-
-                break;
             }
         }
 
@@ -1326,6 +1347,22 @@ fn should_rebuild_tab_bar_for_mouse_hover(
         return false;
     }
     matches!(prior, Some(UIItemType::TabBar(_))) || matches!(current, Some(UIItemType::TabBar(_)))
+}
+
+fn mouse_column(x: f32, reporting: bool) -> usize {
+    if reporting {
+        x as usize
+    } else {
+        x.round() as usize
+    }
+}
+
+#[test]
+fn selection_can_round_to_the_next_column_but_mouse_reports_stay_in_the_cell() {
+    assert_eq!(mouse_column(17.75, false), 18);
+    assert_eq!(mouse_column(17.75, true), 17);
+    assert_eq!(mouse_column(17.5, true), 17);
+    assert_eq!(mouse_column(18.0, true), 18);
 }
 
 fn mouse_press_to_tmb(press: &MousePress) -> TMB {

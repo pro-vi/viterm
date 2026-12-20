@@ -7,6 +7,62 @@ use wezterm_dynamic::{
     Value as DynValue,
 };
 
+const TAGS: &str = "wezterm-enum-tags";
+
+/// Private metadata for individual Lua values that must survive a
+/// constructor's validated copy without becoming configuration fields.
+pub fn value_tags(lua: &Lua) -> mlua::Result<mlua::Table<'_>> {
+    if let Some(table) = lua.named_registry_value::<Option<mlua::Table>>(TAGS)? {
+        return Ok(table);
+    }
+    let meta = lua.create_table()?;
+    meta.raw_set("__mode", "k")?;
+    let table = lua.create_table()?;
+    table.set_metatable(Some(meta));
+    lua.set_named_registry_value(TAGS, table.clone())?;
+    Ok(table)
+}
+
+fn copy_tags<'lua>(
+    tags: &mlua::Table<'lua>,
+    from: Value<'lua>,
+    to: Value<'lua>,
+) -> mlua::Result<()> {
+    let (Value::Table(from), Value::Table(to)) = (from, to) else {
+        return Ok(());
+    };
+    let tag: Value = tags.raw_get(from.clone())?;
+    if !matches!(tag, Value::Nil) {
+        tags.raw_set(to.clone(), tag)?;
+    }
+    for pair in to.pairs::<Value, Value>() {
+        let (key, child) = pair?;
+        if matches!(child, Value::Table(_)) {
+            copy_tags(tags, from.raw_get(key)?, child)?;
+        }
+    }
+    Ok(())
+}
+
+fn construct<'lua>(
+    lua: &'lua Lua,
+    source: Value<'lua>,
+    variant: Option<&str>,
+    value: DynValue,
+) -> mlua::Result<Value<'lua>> {
+    let result = dynamic_to_lua_value(lua, value)?;
+    if let Value::Table(target) = &result {
+        if let Some(tags) = lua.named_registry_value::<Option<mlua::Table>>(TAGS)? {
+            let nested = match variant {
+                Some(name) => target.raw_get(name)?,
+                None => result.clone(),
+            };
+            copy_tags(&tags, source, nested)?;
+        }
+    }
+    Ok(result)
+}
+
 struct EnumVariant<T> {
     phantom: PhantomData<T>,
     variant: String,
@@ -30,8 +86,12 @@ where
         }
     }
 
-    fn call_impl<'lua>(variant: &str, lua: &'lua Lua, table: Value) -> mlua::Result<Value<'lua>> {
-        let value = lua_value_to_dynamic(table)?;
+    fn call_impl<'lua>(
+        variant: &str,
+        lua: &'lua Lua,
+        table: Value<'lua>,
+    ) -> mlua::Result<Value<'lua>> {
+        let value = lua_value_to_dynamic(table.clone())?;
 
         let mut obj = BTreeMap::new();
         obj.insert(DynValue::String(variant.to_string()), value);
@@ -45,7 +105,7 @@ where
             },
         )
         .map_err(|e| mlua::Error::external(e.to_string()))?;
-        dynamic_to_lua_value(lua, value)
+        construct(lua, table, Some(variant), value)
     }
 }
 
@@ -118,7 +178,7 @@ where
 {
     fn add_methods<'lua, M: UserDataMethods<'lua, Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::Call, |lua, _myself, table: Value| {
-            let value = lua_value_to_dynamic(table)?;
+            let value = lua_value_to_dynamic(table.clone())?;
             let _action = T::from_dynamic(
                 &value,
                 FromDynamicOptions {
@@ -127,7 +187,7 @@ where
                 },
             )
             .map_err(|e| mlua::Error::external(e.to_string()))?;
-            dynamic_to_lua_value(lua, value)
+            construct(lua, table, None, value)
         });
 
         methods.add_meta_method(MetaMethod::Index, |lua, _myself, field: String| {

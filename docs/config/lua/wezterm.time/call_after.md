@@ -5,6 +5,10 @@
 Arranges to call your callback function after the specified number of seconds
 have elapsed.
 
+A dialog opened before a configuration reload can schedule a timer when
+its callback runs after the reload. The timer uses that callback’s Lua
+state. Reloading the configuration again before the timer fires cancels it.
+
 Here's a contrived example that demonstrates a configuration that
 varies based on the time. In this case, the idea is that the background
 color is derived from the current number of minutes past the hour.

@@ -15,9 +15,10 @@ use wezterm_term::{KeyCode, KeyModifiers, MouseEvent};
 
 pub struct PaneSelector {
     element: RefCell<Option<Vec<ComputedElement>>>,
-    labels: RefCell<Vec<String>>,
+    labels: Vec<String>,
+    targets: Vec<mux::pane::PaneId>,
+    tab: std::sync::Weak<mux::tab::Tab>,
     selection: RefCell<String>,
-    alphabet: String,
     mode: PaneSelectMode,
     was_zoomed: bool,
     show_pane_ids: bool,
@@ -32,18 +33,24 @@ impl PaneSelector {
         };
 
         // Ensure that we are un-zoomed and remember the original state
-        let was_zoomed = {
-            let mux = Mux::get();
-            mux.get_active_tab_for_window(term_window.mux_window_id)
-                .map(|tab| tab.set_zoomed(false))
-                .unwrap_or(false)
-        };
-
+        let tab = Mux::get().get_active_tab_for_window(term_window.mux_window_id);
+        let was_zoomed = tab.as_ref().is_some_and(|tab| tab.set_zoomed(false));
+        let targets: Vec<_> = term_window
+            .get_panes_to_render()
+            .iter()
+            .map(|pos| pos.pane.pane_id())
+            .collect();
+        let labels =
+            crate::overlay::quickselect::compute_labels_for_alphabet(&alphabet, targets.len());
         Self {
             element: RefCell::new(None),
-            labels: RefCell::new(vec![]),
+            tab: tab
+                .as_ref()
+                .map(std::sync::Arc::downgrade)
+                .unwrap_or_default(),
+            targets,
+            labels,
             selection: RefCell::new(String::new()),
-            alphabet,
             mode: args.mode,
             was_zoomed,
             show_pane_ids: args.show_pane_ids,
@@ -52,9 +59,10 @@ impl PaneSelector {
 
     fn compute(
         term_window: &mut TermWindow,
-        alphabet: &str,
+        targets: &[mux::pane::PaneId],
+        labels: &[String],
         show_pane_ids: bool,
-    ) -> anyhow::Result<(Vec<ComputedElement>, Vec<String>)> {
+    ) -> anyhow::Result<Vec<ComputedElement>> {
         let font = term_window
             .fonts
             .pane_select_font()
@@ -71,15 +79,20 @@ impl PaneSelector {
         let top_pixel_y = top_bar_height + padding_top + border.top.get() as f32;
 
         let panes = term_window.get_panes_to_render();
-        let labels =
-            crate::overlay::quickselect::compute_labels_for_alphabet(alphabet, panes.len());
 
         let mut elements = vec![];
         for pos in panes {
+            let Some(label) = targets
+                .iter()
+                .position(|id| *id == pos.pane.pane_id())
+                .and_then(|idx| labels.get(idx))
+            else {
+                continue;
+            };
             let caption = if show_pane_ids {
-                format!("{}: {}", labels[pos.index], pos.pane.pane_id())
+                format!("{}: {}", label, pos.pane.pane_id())
             } else {
-                labels[pos.index].clone()
+                label.clone()
             };
             let element = Element::new(&font, ElementContent::Text(caption))
                 .colors(ElementColors {
@@ -154,7 +167,7 @@ impl PaneSelector {
             elements.push(computed);
         }
 
-        Ok((elements, labels))
+        Ok(elements)
     }
 
     fn perform_selection(
@@ -172,6 +185,17 @@ impl PaneSelector {
 
         if term_window.tab_state(tab_id).overlay.is_none() {
             let panes = tab.iter_panes();
+            let Some(pane_index) = self
+                .targets
+                .get(pane_index)
+                .filter(|_| std::sync::Weak::ptr_eq(&self.tab, &std::sync::Arc::downgrade(&tab)))
+                .and_then(|id| panes.iter().find(|pos| pos.pane.pane_id() == *id))
+                .map(|p| p.index)
+            else {
+                self.selection.borrow_mut().clear();
+                log::error!("The selected pane is no longer available");
+                return Ok(());
+            };
 
             match self.mode {
                 PaneSelectMode::Activate => {
@@ -216,12 +240,18 @@ impl PaneSelector {
             }
         }
 
-        if self.was_zoomed {
-            tab.set_zoomed(true);
-        }
-
         term_window.cancel_modal();
         Ok(())
+    }
+}
+
+impl Drop for PaneSelector {
+    fn drop(&mut self) {
+        if self.was_zoomed {
+            if let Some(tab) = self.tab.upgrade() {
+                tab.set_zoomed(true);
+            }
+        }
     }
 }
 
@@ -254,8 +284,8 @@ impl Modal for PaneSelector {
                 selection.push(c);
 
                 // and if we have a complete match, activate that pane
-                if let Some(pane_index) = self.labels.borrow().iter().position(|s| s == &*selection)
-                {
+                if let Some(pane_index) = self.labels.iter().position(|s| s == &*selection) {
+                    drop(selection);
                     self.perform_selection(pane_index, term_window)?;
                     return Ok(true);
                 }
@@ -280,9 +310,9 @@ impl Modal for PaneSelector {
         term_window: &mut TermWindow,
     ) -> anyhow::Result<Ref<'_, [ComputedElement]>> {
         if self.element.borrow().is_none() {
-            let (element, labels) = Self::compute(term_window, &self.alphabet, self.show_pane_ids)?;
+            let element =
+                Self::compute(term_window, &self.targets, &self.labels, self.show_pane_ids)?;
             self.element.borrow_mut().replace(element);
-            *self.labels.borrow_mut() = labels;
         }
         Ok(Ref::map(self.element.borrow(), |v| {
             v.as_ref().unwrap().as_slice()

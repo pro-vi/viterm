@@ -7,6 +7,13 @@ The config file is re-evaluated and any CLI overrides are
 applied, followed by the keys and values from the `overrides`
 parameter.
 
+Callbacks in key and mouse bindings keep their original Lua state when
+selected through a menu or passed back from `get_config_overrides()` or
+`effective_config()` in the same script. This applies to each event action
+inside a compound binding. Keep the returned action table intact to reuse
+its callback. Reconstructing it from the event name alone loses that
+association.
+
 This can be used to override configuration on a per-window basis;
 this is only useful for options that apply to the GUI window, such
 as rendering the GUI.

@@ -3,6 +3,7 @@ use super::luaerr;
 use crate::termwindow::TermWindowNotif;
 use crate::TermWindow;
 use config::keyassignment::{ClipboardCopyDestination, KeyAssignment};
+use config::lua::{ActionOwner, BindingOwners};
 use luahelper::*;
 use mlua::{FromLuaMulti, IntoLuaMulti, Lua, UserData, UserDataMethods, UserDataRef};
 use mux::pane::PaneId;
@@ -21,7 +22,9 @@ use window::{Connection, ConnectionOps, DeadKeyStatus, WindowOps, WindowState};
 #[derive(Clone)]
 pub struct GuiWin {
     pub mux_window_id: MuxWindowId,
+    pub(crate) modal_revision: Option<u64>,
     pub window: ::window::Window,
+    pub(crate) triggering_event: Option<wezterm_dynamic::Value>,
 }
 
 impl GuiWin {
@@ -31,7 +34,81 @@ impl GuiWin {
         Self {
             window,
             mux_window_id,
+            modal_revision: None,
+            triggering_event: None,
         }
+    }
+
+    pub(crate) fn for_action(term_window: &TermWindow) -> Self {
+        // Several wheel events may be dispatched before the first callback
+        // gets to run. Capture the actual delta before that async boundary.
+        Self {
+            triggering_event: term_window.current_event.clone(),
+            ..Self::new(term_window)
+        }
+    }
+
+    pub(crate) fn for_modal(term: &TermWindow) -> Self {
+        let mut win = Self::new(term);
+        win.modal_revision = Some(term.modal_revision.get());
+        win
+    }
+
+    fn open_panel(
+        &self,
+        lua: &mlua::Lua,
+        open: impl FnOnce(&mut TermWindow, crate::termwindow::interaction::InteractionToken)
+            + Send
+            + Sync
+            + 'static,
+    ) -> mlua::Result<()> {
+        use crate::termwindow::interaction::InteractionToken;
+        use std::sync::Arc;
+        let owner = ActionOwner::for_caller(lua)?;
+        let window_id = self.mux_window_id;
+        let revision = self.modal_revision;
+        let source = mux::Mux::try_get()
+            .and_then(|mux| mux.get_active_tab_for_window(window_id))
+            .and_then(|tab| tab.get_active_pane())
+            .ok_or_else(|| mlua::Error::external("no source pane for this panel"))?;
+        let source = Arc::downgrade(&source);
+        let pending = wezterm_client::pane::begin_input();
+        self.window
+            .notify(TermWindowNotif::Apply(Box::new(move |term| {
+                let _pending = pending;
+                if term.mux_window_id != window_id
+                    || revision.is_some_and(|id| id != term.modal_revision.get())
+                {
+                    return;
+                }
+                if !mux::Mux::get()
+                    .get_active_tab_for_window(window_id)
+                    .and_then(|tab| tab.get_active_pane())
+                    .is_some_and(|pane| std::sync::Weak::ptr_eq(&source, &Arc::downgrade(&pane)))
+                {
+                    log::error!("The panel's source pane changed before opening");
+                    return;
+                }
+                if let Some(pane) = term.get_active_pane_or_overlay() {
+                    let mut token = InteractionToken::new(term, &pane);
+                    token.owner = owner;
+                    open(term, token);
+                }
+            })));
+        Ok(())
+    }
+
+    fn close_panel(&self, close: fn(&TermWindow)) {
+        let revision = self.modal_revision;
+        let id = self.mux_window_id;
+        self.window
+            .notify(TermWindowNotif::Apply(Box::new(move |term| {
+                if term.mux_window_id == id
+                    && revision.is_none_or(|r| r == term.modal_revision.get())
+                {
+                    close(term);
+                }
+            })));
     }
 
     fn client_domain_arc(&self, mux: &Mux) -> Option<std::sync::Arc<dyn mux::domain::Domain>> {
@@ -402,6 +479,9 @@ impl UserData for GuiWin {
             },
         );
         methods.add_async_method("current_event", |lua, this, _: ()| async move {
+            if let Some(value) = &this.triggering_event {
+                return luahelper::dynamic_to_lua_value(lua, value.clone());
+            }
             let (tx, rx) = smol::channel::bounded(1);
             this.window
                 .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
@@ -412,12 +492,16 @@ impl UserData for GuiWin {
         });
         methods.add_async_method(
             "perform_action",
-            |_, this, (assignment, pane): (KeyAssignment, UserDataRef<MuxPane>)| async move {
+            |lua, this, (value, pane): (mlua::Value, UserDataRef<MuxPane>)| async move {
+                let _pending = wezterm_client::pane::begin_input();
+                let owner = ActionOwner::for_caller(lua)?;
+                let assignment = BindingOwners::assignment(lua, value, &owner)?;
                 metrics::counter!("gui.lua.perform_action", "action" => action_label(&assignment))
                     .increment(1);
                 let (tx, rx) = smol::channel::bounded(1);
                 this.window.notify(TermWindowNotif::PerformAssignment {
                     pane_id: pane.0,
+                    owner: Some(owner),
                     assignment,
                     tx: Some(tx),
                 });
@@ -425,32 +509,35 @@ impl UserData for GuiWin {
                 result.map_err(mlua::Error::external)
             },
         );
-        methods.add_async_method("effective_config", |_, this, _: ()| async move {
+        methods.add_async_method("effective_config", |lua, this, _: ()| async move {
             let (tx, rx) = smol::channel::bounded(1);
             this.window.notify(TermWindowNotif::GetEffectiveConfig(tx));
-            let config = rx
+            let (config, owner) = rx
                 .recv()
                 .await
                 .map_err(|e| anyhow::anyhow!("{:#}", e))
                 .map_err(luaerr)?;
 
-            Ok((*config).clone())
+            BindingOwners::effective(lua, &config, &owner)
         });
         methods.add_async_method("get_config_overrides", |lua, this, _: ()| async move {
             let (tx, rx) = smol::channel::bounded(1);
             this.window.notify(TermWindowNotif::GetConfigOverrides(tx));
-            let overrides = rx
+            let (overrides, owners) = rx
                 .recv()
                 .await
                 .map_err(|e| anyhow::anyhow!("{:#}", e))
                 .map_err(luaerr)?;
 
-            dynamic_to_lua_value(lua, overrides)
+            let value = dynamic_to_lua_value(lua, overrides)?;
+            owners.remember(lua, &value)?;
+            Ok(value)
         });
-        methods.add_method("set_config_overrides", |_, this, value: mlua::Value| {
+        methods.add_method("set_config_overrides", |lua, this, value: mlua::Value| {
+            let owners = BindingOwners::capture(lua, &value)?;
             let value = lua_value_to_dynamic(value)?;
             this.window
-                .notify(TermWindowNotif::SetConfigOverrides(value));
+                .notify(TermWindowNotif::SetConfigOverrides(value, owners));
             Ok(())
         });
         methods.add_async_method("is_focused", |_, this, _: ()| async move {
@@ -628,34 +715,30 @@ impl UserData for GuiWin {
                 .map_err(luaerr)?;
             Ok(mux.active_workspace().to_string())
         });
-        methods.add_method("show_picker", |_, this, opts: mlua::Value| {
-            let opts: crate::termwindow::picker::PickerOptions = from_lua_value_dynamic(opts)?;
-            this.window
-                .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
-                    term_window.show_picker(opts);
-                })));
-            Ok(())
+        // Decode callbacks with KeyAssignment's own Lua conversion so
+        // returned actions can retain their original registry.
+        methods.add_method("show_picker", |lua, this, value: mlua::Value| {
+            let mut opts: crate::termwindow::picker::PickerOptions =
+                from_lua_value_dynamic(value.clone())?;
+            if let mlua::Value::Table(table) = value {
+                opts.action = table.raw_get("action")?;
+            }
+            this.open_panel(lua, move |term, token| term.show_picker(opts, token))
         });
         methods.add_method("close_picker", |_, this, _: ()| {
-            this.window
-                .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
-                    term_window.close_picker();
-                })));
+            this.close_panel(TermWindow::close_picker);
             Ok(())
         });
-        methods.add_method("show_card_grid", |_, this, opts: mlua::Value| {
-            let opts: crate::termwindow::card_grid::CardGridOptions = from_lua_value_dynamic(opts)?;
-            this.window
-                .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
-                    term_window.show_card_grid(opts);
-                })));
-            Ok(())
+        methods.add_method("show_card_grid", |lua, this, value: mlua::Value| {
+            let mut opts: crate::termwindow::card_grid::CardGridOptions =
+                from_lua_value_dynamic(value.clone())?;
+            if let mlua::Value::Table(table) = value {
+                opts.action = table.raw_get("action")?;
+            }
+            this.open_panel(lua, move |term, token| term.show_card_grid(opts, token))
         });
         methods.add_method("close_card_grid", |_, this, _: ()| {
-            this.window
-                .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
-                    term_window.close_card_grid();
-                })));
+            this.close_panel(TermWindow::close_card_grid);
             Ok(())
         });
         methods.add_method(
