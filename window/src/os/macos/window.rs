@@ -549,6 +549,7 @@ impl Window {
                 key_is_down: None,
                 dead_pending: None,
                 fullscreen: None,
+                changing_simple_fullscreen: false,
                 config: config.clone(),
                 ime_state: ImeDisposition::None,
                 ime_last_event: None,
@@ -1139,10 +1140,15 @@ impl WindowInner {
     }
 
     fn toggle_simple_fullscreen(&mut self) {
-        let current_app = unsafe { NSApplication::sharedApplication(nil) };
-
         if let Some(window_view) = WindowView::get_this(unsafe { &**self.view }) {
-            let fullscreen = window_view.inner.borrow_mut().fullscreen.take();
+            // Changing the title bar can synchronously report the scale of a
+            // different display. A resize for that intermediate frame would
+            // queue a second size change after we restore the saved frame.
+            let fullscreen = {
+                let mut inner = window_view.inner.borrow_mut();
+                inner.changing_simple_fullscreen = true;
+                inner.fullscreen.take()
+            };
             match fullscreen {
                 Some(saved_rect) => unsafe {
                     // Restoring a background window must not bring it forward.
@@ -1160,9 +1166,9 @@ impl WindowInner {
                         self.window.makeKeyAndOrderFront_(nil);
                     }
                     self.window.setOpaque_(NO);
-                    current_app.setPresentationOptions_(
-                        NSApplicationPresentationOptions::NSApplicationPresentationDefault,
-                    );
+                    if key == YES {
+                        window_view.update_application_presentation(true);
+                    }
                 },
                 None => unsafe {
                     // Go full screen
@@ -1192,10 +1198,11 @@ impl WindowInner {
                         self.window.makeKeyAndOrderFront_(nil);
                     }
                     self.window.setOpaque_(YES);
-                    current_app.setPresentationOptions_(
-                        NSApplicationPresentationOptions:: NSApplicationPresentationAutoHideMenuBar
-                            | NSApplicationPresentationOptions::NSApplicationPresentationAutoHideDock
-                    );
+                    // Changing application-wide presentation options for a
+                    // background window can reposition the key window.
+                    if key == YES {
+                        window_view.update_application_presentation(true);
+                    }
                     // AppKit can restore the old lower left corner when the
                     // window becomes key or its presentation options change.
                     let origin = NSWindow::frame(*self.window).origin;
@@ -1203,6 +1210,10 @@ impl WindowInner {
                         NSWindow::setFrameOrigin_(*self.window, screen_rect.origin);
                     }
                 },
+            }
+            window_view.inner.borrow_mut().changing_simple_fullscreen = false;
+            unsafe {
+                WindowView::did_resize(&mut **self.view, sel!(windowDidResize:), nil);
             }
         }
     }
@@ -1691,6 +1702,7 @@ struct Inner {
     /// When using simple fullscreen mode, this tracks
     /// the window dimensions that need to be restored
     fullscreen: Option<NSRect>,
+    changing_simple_fullscreen: bool,
 
     config: ConfigHandle,
 
@@ -3078,6 +3090,9 @@ impl WindowView {
 
             if let Some(gl_context_pair) = inner.gl_context_pair.as_ref() {
                 gl_context_pair.backend.update();
+            }
+            if inner.changing_simple_fullscreen {
+                return;
             }
         }
 
