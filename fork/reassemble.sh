@@ -15,13 +15,14 @@
 # and follows all of them. Replay checks only the suffix after a retained
 # checkpoint. Use check and start for a new base or any changed unit.
 #
-# Nothing here touches `build` except `promote`, so a rebuild can be tried,
-# thrown away (`git branch -D build-next`) and tried again.
+# Run in one worktree. A stopped conflict saves its exact merge parents
+# there. Only a completed run can be promoted, with unchanged input refs.
+# Inspect any failed trial before switching back to build and removing it.
 #
-# REASSEMBLE_BASE=<commit> builds on that commit instead of upstream/main, and
-# `check` compares every unit against it: for changing one unit after upstream
-# has moved, without taking the new upstream. Every unit based on upstream/main
-# must already contain that commit.
+# REASSEMBLE_BASE selects the upstream commit for check and start. For
+# replay it overrides the inferred merge base, never the replay checkpoint.
+# REASSEMBLE_TARGET names the candidate branch. A continuation uses the
+# saved name even when the variable is no longer set.
 #
 # A conflict is resolved for you only when nothing about it is new: every
 # conflicted file has, on both sides, exactly the bytes it had in the old
@@ -38,22 +39,43 @@
 # Fork-only files (FORK_FILES below) are restored from the old build in one
 # commit at the end. They exist only on `build`; no unit carries them.
 #
-# Bash 3.2 compatible: this runs under /bin/bash on macOS.
+# Bash 3.2 on macOS. Python 3 checks incoming paths and keeps a Git ref
+# transaction open during promotion. Tested with Git 2.50.1.
 set -euo pipefail
 
-FORK_FILES="AGENTS.md CLAUDE.md PATCHES.md BACKLOG.md fork"
+FORK_FILES=(AGENTS.md CLAUDE.md PATCHES.md BACKLOG.md fork)
 TARGET="${REASSEMBLE_TARGET:-build-next}"
 UPSTREAM="${REASSEMBLE_BASE:-upstream/main}"
 
+script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 top="$(git rev-parse --show-toplevel)"
 cd "$top"
-state="$(cd "$(git rev-parse --git-dir)" && pwd)/reassemble"
-# Notes from unit_ref, which runs in command substitutions; printed once.
-notes="$(mktemp)"
-trap 'rm -f "$notes"' EXIT
+git_dir="$(git rev-parse --absolute-git-dir)"
+state="$git_dir/reassemble"
+ready="$git_dir/reassemble-ready"
+tmp="$(mktemp -d "$git_dir/reassemble.XXXXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+notes="$tmp/notes"
+touch "$notes" "$tmp/refs"
 
 die() { printf 'reassemble: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
+
+require_clean() {
+  # Switching commits changes the gitlink in the index, but an initialized
+  # submodule keeps its own checkout. Always check staged gitlink changes.
+  git diff --cached --quiet --ignore-submodules=none || die "index has changes"
+  git diff --quiet --ignore-submodules="${1:-none}" || die "working tree has changes"
+  [ ! -e "$git_dir/MERGE_HEAD" ] || die "merge not committed yet"
+  [ ! -d "$git_dir/rebase-apply" ] && [ ! -d "$git_dir/rebase-merge" ] \
+    && [ ! -e "$git_dir/CHERRY_PICK_HEAD" ] && [ ! -e "$git_dir/REVERT_HEAD" ] \
+    || die "finish the other Git operation first"
+}
+
+on_branch() {
+  [ "$(git symbolic-ref -q HEAD)" = "refs/heads/$1" ] || die "check out $1 first"
+  [ "$(git rev-parse --verify HEAD)" = "$2" ] || die "$1 moved"
+}
 
 # One line per merged unit, with every base in ledger order.
 ledger_units() {
@@ -70,36 +92,54 @@ ledger_units() {
         rest = substr(rest, RSTART + RLENGTH)
       }
       if ($5 ~ /not merged/) next
+      if (slug !~ /^[[:alnum:]_.-]+$/ || slug in active || $2 != "`unit/" slug "`" || bases == "") {
+        print "reassemble: invalid or duplicate row for " slug > "/dev/stderr"
+        bad = 1
+      }
+      n = split(bases, required, " ")
+      for (i = 1; i <= n; i++) {
+        if (required[i] == "upstream/main") continue
+        base = required[i]
+        if (!sub(/^unit\//, "", base) || !(base in active)) {
+          print "reassemble: ledger lists " slug " before its base " required[i] > "/dev/stderr"
+          bad = 1
+        }
+      }
+      active[slug] = 1
       print slug bases
-    }'
+    }
+    END { if (bad) exit 1 }'
 }
 
-# The commit a unit points at. A local branch and origin's copy must agree
-# when both exist, so a stale local branch cannot be merged by accident.
+# Choose a commit once. Save both refs, including an absent counterpart,
+# so a paused merge cannot silently change the inputs to promotion.
 unit_ref() {
   local slug="$1" local_sha="" remote_sha=""
-  local_sha="$(git rev-parse -q --verify "refs/heads/unit/$slug" || true)"
-  remote_sha="$(git rev-parse -q --verify "refs/remotes/origin/unit/$slug" || true)"
+  local_sha="$(git rev-parse -q --verify "refs/heads/unit/$slug")" || [ "$?" = 1 ] || return 1
+  remote_sha="$(git rev-parse -q --verify "refs/remotes/origin/unit/$slug")" || [ "$?" = 1 ] || return 1
+  printf 'verify refs/heads/unit/%s%s\n' "$slug" "${local_sha:+ $local_sha}" >> "$tmp/refs" || return 1
+  printf 'verify refs/remotes/origin/unit/%s%s\n' "$slug" "${remote_sha:+ $remote_sha}" >> "$tmp/refs" || return 1
   if [ -n "$local_sha" ] && [ -n "$remote_sha" ] && [ "$local_sha" != "$remote_sha" ]; then
     if git merge-base --is-ancestor "$remote_sha" "$local_sha"; then
-      printf '%s\n' "unit/$slug"; return
+      printf '%s\n' "$local_sha"; return
     fi
     # A rebase onto a newer upstream rewrites every commit. The local branch
     # is that rewrite when each commit subject on origin's copy reappears on
     # it; anything else is work on origin this checkout has not seen.
-    local missing
-    missing="$(comm -23 \
-      <(git log --format=%s "$(git merge-base "$local_sha" "$remote_sha")..$remote_sha" | sort -u) \
-      <(git log --format=%s "$UPSTREAM..$local_sha" | sort -u))"
+    local missing common
+    common="$(git merge-base "$local_sha" "$remote_sha")" || return 1
+    git log --format=%s "$common..$remote_sha" | sort -u > "$tmp/remote" || return 1
+    git log --format=%s "$UPSTREAM..$local_sha" | sort -u > "$tmp/local" || return 1
+    missing="$(comm -23 "$tmp/remote" "$tmp/local")" || return 1
     if [ -z "$missing" ]; then
       printf 'note: unit/%s rewrites origin/unit/%s; publish it with --force-with-lease\n' \
         "$slug" "$slug" >> "$notes"
-      printf '%s\n' "unit/$slug"; return
+      printf '%s\n' "$local_sha"; return
     fi
     die "unit/$slug and origin/unit/$slug have diverged, and origin has commits the local branch lacks: $missing"
   fi
-  if [ -n "$local_sha" ]; then printf '%s\n' "unit/$slug"
-  elif [ -n "$remote_sha" ]; then printf '%s\n' "origin/unit/$slug"
+  if [ -n "$local_sha" ]; then printf '%s\n' "$local_sha"
+  elif [ -n "$remote_sha" ]; then printf '%s\n' "$remote_sha"
   else die "no branch for unit $slug (neither unit/$slug nor origin/unit/$slug)"
   fi
 }
@@ -112,206 +152,465 @@ base_ref() {
   esac
 }
 
-cmd_check() {
-  git fetch -q upstream && git fetch -q origin
-  local stale=0 slug bases base ref bref behind merged=""
-  while read -r slug bases; do
-    ref="$(unit_ref "$slug")"
-    [ -n "$bases" ] || die "no base for $slug in PATCHES.md"
-    for base in $bases; do
-      case " $merged " in *" ${base#unit/} "*) ;; *)
-        [ "$base" = "upstream/main" ] || die "ledger lists $slug before its base $base" ;;
-      esac
-      bref="$(base_ref "$base")"
-      behind="$(git rev-list --count "$ref..$bref")"
-      printf '%-28s %-36s base=%-24s behind_base=%s\n' "$slug" "$ref" "$base" "$behind"
-      [ "$behind" = 0 ] || stale=1
-    done
-    merged="$merged $slug"
-  done < <(ledger_units)
-  sort -u "$notes"
-  if [ "$stale" = 1 ]; then
-    say ""
-    say "Some units do not contain their base. Rebase them first (CLAUDE.md, 'When upstream moves'):"
-    say "  a unit on upstream/main:   git rebase upstream/main unit/<slug>"
-    say "  a stack:                   git rebase --update-refs upstream/main unit/<leaf>"
-    say "  a unit on several units:   merge its current bases and reapply its own commit (CLAUDE.md, 'A unit that needs several units')"
-    return 1
+# Freeze the input commits before the first checkout. Replay validates
+# only the appended units against their bases. Both modes check row order.
+plan_units() {
+  local slug bases base tip bref row first second extra behind stale=0
+  local count=0 added prior subject
+  if [ "$mode" = replay ]; then
+    git rev-list --first-parent "$revision" | grep -Fx "$start" >/dev/null \
+      || die "the replay point must be on the first-parent history of build"
+    ledger_units "$start" > "$tmp/prefix"
+    [ -s "$tmp/prefix" ] || die "the earlier ledger has no units"
+    count="$(wc -l < "$tmp/prefix")"
+    head -n "$((count))" "$tmp/ledger" | cmp -s - "$tmp/prefix" \
+      || die "replay needs an unchanged ledger prefix"
+    git rev-list --first-parent --reverse --parents --merges "$start..$revision" > "$tmp/history"
   fi
+  tail -n "+$((count + 1))" "$tmp/ledger" > "$tmp/suffix"
+  [ -s "$tmp/suffix" ] || die "no units to assemble"
+  if [ "$mode" = replay ]; then
+    added="$(wc -l < "$tmp/suffix")"
+    [ "$(wc -l < "$tmp/history")" -ge "$added" ] \
+      || die "expected one merge per added unit before any fixups"
+    : > "$tmp/fixups"
+  else
+    : > "$tmp/history"
+  fi
+  while read -r slug bases; do
+    tip="$(unit_ref "$slug")"
+    row=-
+    if [ "$mode" = replay ]; then
+      read -r row first second extra <&3 || die "missing merge for $slug"
+      [ -n "$second" ] && [ -z "$extra" ] || die "expected two merge parents for unit/$slug"
+      # A merged unit receives fixes as linear fixup commits. Walk back
+      # from its pinned tip to the patch that was first merged.
+      while [ "$second" != "$tip" ]; do
+        IFS=: read -r prior subject <<< "$(git show -s --format='%P:%s' "$tip")"
+        case "$prior" in ''|*" "*) die "expected a single parent for a fixup of unit/$slug" ;; esac
+        case "$subject" in
+          'fixup! '*) printf '%s %s %s\n' "$slug" "$tip" "$prior" >> "$tmp/fixups" ;;
+          *) die "the recorded merge differs from unit/$slug" ;;
+        esac
+        tip="$prior"
+      done
+    fi
+    for base in $bases; do
+      bref="$(base_ref "$base")"
+      if [ "$mode" = replay ]; then
+        git merge-base --is-ancestor "$bref" "$first" || die "missing $base before unit/$slug"
+        git merge-base --is-ancestor "$bref" "$tip" || die "unit/$slug is behind $base"
+      else
+        behind="$(git rev-list --count "$tip..$bref")"
+        printf '%-28s %-36s base=%-24s behind_base=%s\n' "$slug" "unit/$slug" "$base" "$behind"
+        [ "$behind" = 0 ] || stale=1
+      fi
+    done
+    printf '%s %s %s\n' "$slug" "$tip" "$row" >> "$tmp/units"
+  done < "$tmp/suffix" 3< "$tmp/history"
+  if [ "$mode" = replay ]; then
+    # Every remaining merge must take exactly the next recorded fixup
+    # for its unit. No other or missing merge is permitted.
+    awk -v added="$added" '
+      FILENAME == ARGV[1] {
+        unit[$2]=$1; expected[$1]=$2; successor[$3]=$2; pending++; next
+      }
+      FNR <= added { next }
+      NF != 3 || !($3 in unit) || $3 != expected[unit[$3]] { exit 1 }
+      { print unit[$3], $3, $1; expected[unit[$3]]=successor[$3]; pending-- }
+      END { if (pending) exit 1 }
+    ' "$tmp/fixups" "$tmp/history" >> "$tmp/units" || die "unexpected or missing fixup merge"
+  fi
+  sort -u "$notes"
+  [ "$stale" = 0 ] || die "stale units; see CLAUDE.md, When upstream moves"
+  sort -u "$tmp/refs" > "$tmp/inputs"
+}
+
+verify_inputs() {
+  { printf 'verify refs/heads/build %s\n' "$revision"; cat "$tmp/inputs"; } > "$tmp/verify"
+  git update-ref --stdin < "$tmp/verify" || die "build or an input branch changed"
+}
+
+prepare() {
+  local requested ref object
+  if [ "$mode" != replay ]; then
+    git fetch -q upstream
+    git fetch -q origin
+  fi
+  revision="$(git rev-parse --verify refs/heads/build)"
+  ledger_units "$revision" > "$tmp/ledger"
+  requested="$UPSTREAM"
+  object="$(git rev-parse --verify --quiet --end-of-options "$requested")" \
+    || die "cannot resolve $requested; fetch upstream or set REASSEMBLE_BASE to its commit"
+  UPSTREAM="$(git rev-parse --verify "$object^{commit}")"
+  ref="$(git rev-parse --symbolic-full-name --verify --end-of-options "$requested")"
+  if [ -n "$ref" ]; then
+    printf 'verify %s %s\n' "$ref" "$object" >> "$tmp/refs"
+  fi
+  if [ "$mode" = replay ]; then
+    start="$(git rev-parse --verify --end-of-options "$1^{commit}")"
+    if [ -z "${REASSEMBLE_BASE:-}" ]; then
+      UPSTREAM="$(git merge-base "$revision" "$UPSTREAM")"
+    fi
+    git merge-base --is-ancestor "$UPSTREAM" "$start" || die "base is not in the replay checkpoint"
+  else
+    start="$UPSTREAM"
+  fi
+  plan_units
+}
+
+# A later merge can mention this unit in its body. Prefer the actual second
+# parent and use only the subject as a hint when the unit was rebased.
+previous_merge() {
+  git log --first-parent --merges --format='%H %P %s' "$revision" |
+    awk -v tip="$2" -v name="unit/$1" '
+      $3 == tip && !exact {exact=$1}
+      tolower($4) == "merge" && !hint {
+        label = $5 == "branch" ? $6 : $5
+        gsub(/\047|:$/, "", label)
+        if (label == name) hint=$1
+      }
+      END {print exact ? exact : hint}'
+}
+
+reuse_resolution() {
+  local old="$1" f recorded stage meta side
+  [ -n "$old" ] || return 1
+  # A file/directory conflict can relocate a file to a synthetic path.
+  # Absence at that path on both sides is not evidence for a deletion.
+  git ls-files -u -z > "$tmp/stages" || return 1
+  while IFS= read -r -d '' stage; do
+    meta="${stage%%$'\t'*}"
+    f="${stage#*$'\t'}"
+    case "${meta##* }" in
+      2) side=HEAD ;;
+      3) side=MERGE_HEAD ;;
+      *) continue ;;
+    esac
+    recorded="$(git --literal-pathspecs ls-tree --format='%(objectmode) %(objectname)' "$side" -- "$f")" || return 1
+    [ "$recorded" = "${meta% *}" ] || return 1
+  done < "$tmp/stages"
+  : > "$tmp/restore" || return 1
+  : > "$tmp/remove" || return 1
+  : > "$tmp/gitlinks" || return 1
+  while IFS= read -r -d '' f; do
+    git --literal-pathspecs diff --quiet --ignore-submodules=none "$old^1" HEAD -- "$f" || return 1
+    git --literal-pathspecs diff --quiet --ignore-submodules=none "$old^2" MERGE_HEAD -- "$f" || return 1
+    recorded="$(git --literal-pathspecs ls-tree "$old" -- "$f")" || return 1
+    if [ -n "$recorded" ]; then
+      printf '%s\0' "$f" >> "$tmp/restore" || return 1
+    else
+      # A deleted submodule loses only its gitlink. The checkout and its
+      # ignored files must stay in place.
+      recorded="$(git --literal-pathspecs ls-files -u -- "$f")" || return 1
+      case "$recorded" in
+        160000\ *) printf '%s\0' "$f" >> "$tmp/gitlinks" || return 1 ;;
+        *) printf '%s\0' "$f" >> "$tmp/remove" || return 1 ;;
+      esac
+    fi
+  done < "$tmp/conflicts"
+  if [ -s "$tmp/restore" ]; then
+    git --literal-pathspecs restore --source="$old" --no-recurse-submodules --staged --worktree \
+      --pathspec-from-file="$tmp/restore" --pathspec-file-nul || return 1
+  fi
+  if [ -s "$tmp/remove" ]; then
+    git --literal-pathspecs rm -q --pathspec-from-file="$tmp/remove" --pathspec-file-nul || return 1
+  fi
+  if [ -s "$tmp/gitlinks" ]; then
+    git update-index --force-remove -z --stdin < "$tmp/gitlinks" || return 1
+  fi
+  recorded="$(git ls-files -u)" || return 1
+  [ -z "$recorded" ]
+}
+
+# Only an actual conflict is resumable. Never infer completion from an
+# empty conflict list, since an aborted merge leaves that too.
+save_position() {
+  printf '%s %s %s %s %s %s %s\n' "$mode" "$TARGET" "$revision" "$UPSTREAM" \
+    "$parent" "$tip" "$position" > "$tmp/paused"
+  mv "$tmp/paused" "$state/paused"
+}
+
+pause_merge() {
+  git status --short --untracked-files=no
+  if [ ! -d "$state" ]; then
+    mkdir "$tmp/pause"
+    cp "$tmp/reassemble.sh" "$tmp/inputs" "$tmp/units" "$tmp/pause/"
+    mv "$tmp/pause" "$state"
+  fi
+  save_position
+  say "Review staged changes, resolve and commit unit/$slug on $TARGET, then run:"
+  printf '  %q continue\n' "$state/reassemble.sh"
+  exit 2
+}
+
+verify_merge() {
+  local head
+  head="$(git rev-parse --verify HEAD)"
+  on_branch "$TARGET" "$head"
+  [ "$(git show -s --format=%P "$head")" = "$parent $tip" ] \
+    || die "expected the merge of $tip into $parent on $TARGET"
+  if [ -d "$state" ]; then save_position; fi
+  parent="$head"
 }
 
 merge_next() {
-  local slug ref old
-  while [ -s "$state/todo" ]; do
-    read -r slug old < "$state/todo"
-    if [ -n "$old" ]; then
-      ref="$(git rev-parse "$old^2")"
-    else
-      ref="$(unit_ref "$slug")"
-    fi
-    say "merge  $slug  ($ref)"
-    if ! git merge --no-ff -q -m "Merge unit/$slug into build" "$ref"; then
-      if [ -z "$old" ]; then
-        old="$(git log --format=%H --merges --first-parent "$(cat "$state/old")" \
-               --grep="unit/$slug" | head -n 1)"
+  local slug previous
+  tail -n "+$((position + 1))" "$tmp/units" > "$tmp/remaining"
+  while read -r slug tip previous <&4; do
+    position=$((position + 1))
+    on_branch "$TARGET" "$parent"
+    require_clean all
+    say "merge  $slug  ($tip)"
+    guard_update merge "$parent" "$tip"
+    if ! git -c submodule.recurse=false merge --no-overwrite-ignore --no-ff -q -m "Merge unit/$slug into build" "$tip"; then
+      [ "$(git rev-parse -q --verify MERGE_HEAD)" = "$tip" ] \
+        || die "merge of unit/$slug failed before a conflict could be resolved"
+      git diff --name-only --ignore-submodules=none -z --diff-filter=U > "$tmp/conflicts"
+      [ -s "$tmp/conflicts" ] || die "commit of unit/$slug failed"
+      if [ "$previous" = - ]; then previous="$(previous_merge "$slug" "$tip")"; fi
+      if ! reuse_resolution "$previous"; then
+        say "Conflict merging unit/$slug."
+        [ -z "$previous" ] || say "Previous merge: $previous"
+        pause_merge
       fi
-      if [ -n "$old" ] && reuse_resolution "$old"; then
-        git commit -q -F - <<MSG
-Merge unit/$slug into build
-
-Every conflicted file had, on both sides, the same content as in the
-previous build's merge of this unit ($old), so that resolution is reused
-unchanged. Files: $(tr '\n' ' ' < "$state/reused")
-MSG
-        say "       reused the resolution from $old"
-      else
-        say ""
-        say "Conflict merging unit/$slug. Files:"
-        git diff --name-only --diff-filter=U | sed 's/^/  /'
-        [ -z "$old" ] || say "The old build merged it in $old; 'git show $old:<file>' is a hint only."
-        say "Resolve, 'git commit' (name the conflicting unit in the message), then:"
-        say "  $state/reassemble.sh continue"
-        exit 2
-      fi
+      git commit -q -m "Merge unit/$slug into build" \
+        -m "Reuse $previous because both parents match for every conflicted file." \
+        -m "Files: $(tr '\0' ' ' < "$tmp/conflicts")"
+      say "       reused the resolution from $previous"
     fi
-    sed -i '' 1d "$state/todo"
-  done
+    verify_merge
+  done 4< "$tmp/remaining"
   restore_fork_files
 }
 
-# Take the old merge's result for each conflicted file, but only when both
-# sides of that file are byte-identical to the old merge's two parents.
-# Resolves nothing and returns 1 if any file fails that test.
-reuse_resolution() {
-  local old="$1" f
-  local files; files="$(git diff --name-only --diff-filter=U)"
-  [ -n "$files" ] || return 1
-  while IFS= read -r f; do
-    [ "$(git rev-parse -q --verify "HEAD:$f")" = "$(git rev-parse -q --verify "$old^1:$f")" ] || return 1
-    [ "$(git rev-parse -q --verify "MERGE_HEAD:$f")" = "$(git rev-parse -q --verify "$old^2:$f")" ] || return 1
-  done <<< "$files"
-  while IFS= read -r f; do
-    git checkout "$old" -- "$f"
-  done <<< "$files"
-  printf '%s\n' "$files" > "$state/reused"
-}
+# Build the exact fork subset in a private index. The final fast-forward
+# checks for local collisions instead of overwriting the user's checkout.
+fork_tree() (
+  export GIT_INDEX_FILE="$tmp/index"
+  git read-tree "$parent"
+  git ls-files -z -- "${FORK_FILES[@]}" | git update-index --force-remove -z --stdin
+  git ls-tree -rz "$revision" -- "${FORK_FILES[@]}" | git update-index -z --index-info
+  git write-tree
+)
 
 restore_fork_files() {
-  local old; old="$(cat "$state/old")"
-  # shellcheck disable=SC2086 # FORK_FILES is a word list on purpose
-  git checkout "$old" -- $FORK_FILES
-  if ! git diff --quiet --cached; then
-    git commit -q -m "build: restore the fork-only files"
+  local tree candidate
+  on_branch "$TARGET" "$parent"
+  require_clean all
+  verify_inputs
+  fork_tree > "$tmp/tree"
+  read -r tree < "$tmp/tree"
+  if [ "$mode" = replay ] && [ "$tree" != "$(git rev-parse "$revision^{tree}")" ]; then
+    die "replayed tree differs from $revision; $TARGET is not promotable"
   fi
-  if [ -f "$state/replay" ]; then
-    rm -rf "$state"
-    [ "$(git rev-parse "$old^{tree}")" = "$(git rev-parse "HEAD^{tree}")" ] \
-      || die "replayed tree differs from $old"
-    say "identical: $TARGET reproduces the recorded tree of $old"
-    return
+  candidate="$parent"
+  if [ "$tree" != "$(git rev-parse "$parent^{tree}")" ]; then
+    candidate="$(git commit-tree "$tree" -p "$parent" -m "build: restore the fork-only files")"
+    on_branch "$TARGET" "$parent"
+    guard_update checkout "$parent" "$candidate"
+    git -c submodule.recurse=false merge --no-overwrite-ignore --ff-only -q "$candidate"
   fi
-  rm -rf "$state"
-  say ""
-  say "$TARGET is assembled. Next: fork/reassemble.sh compare"
-}
-
-# Reproduce an already integrated suffix without rebuilding earlier releases.
-# A moved unit or base needs a full assembly. Record each exact merge so
-# conflict resolution cannot select a later message mentioning the same unit.
-replay_units() {
-  local anchor=$1 revision=$2 prior all todo history slug bases base ref bref old parent tip extra
-  git rev-list --first-parent "$revision" | grep -Fx "$anchor" >/dev/null \
-    || die "the replay point must be on the first-parent history of build"
-  prior="$(ledger_units "$anchor")" || die "cannot read the earlier ledger"
-  all="$(ledger_units "$revision")" || die "cannot read the current ledger"
-  [ -n "$prior" ] || die "the earlier ledger has no units"
-  case "$all" in
-    "$prior"$'\n'*) todo="${all#"$prior"$'\n'}" ;;
-    *) die "replay needs an unchanged ledger prefix followed by new units" ;;
-  esac
-  history="$(git rev-list --first-parent --reverse --parents --merges "$anchor..$revision")" \
-    || die "cannot read the merge history"
-  [ "$(wc -l <<<"$history")" -eq "$(wc -l <<<"$todo")" ] || die "expected one merge per added unit"
-  while read -r slug bases; do
-    read -r old parent tip extra <&3 || die "missing merge for $slug"
-    [ -z "$extra" ] && [ -n "$bases" ] || die "invalid merge or base for $slug"
-    ref="$(unit_ref "$slug")" || return 1
-    [ "$tip" = "$(git rev-parse "$ref")" ] || die "the recorded merge differs from unit/$slug"
-    for base in $bases; do
-      bref="$(base_ref "$base")" || return 1
-      git merge-base --is-ancestor "$bref" "$parent" || die "missing $base before unit/$slug"
-      git merge-base --is-ancestor "$bref" "$tip" || die "unit/$slug is behind $base"
-    done
-    printf '%s %s\n' "$slug" "$old"
-  done <<<"$todo" 3<<<"$history"
+  on_branch "$TARGET" "$candidate"
+  require_clean all
+  verify_inputs
+  { printf '%s %s %s %s\n' "$TARGET" "$revision" "$candidate" "$UPSTREAM"; cat "$tmp/inputs"; } > "$tmp/ready"
+  if [ -d "$state" ]; then mv "$state" "$tmp/resumed"; fi
+  mv "$tmp/ready" "$ready"
+  if [ "$mode" = replay ]; then
+    say "identical: $TARGET reproduces the recorded tree of $revision"
+  else
+    say "$TARGET is assembled. Next: fork/reassemble.sh compare"
+  fi
 }
 
 cmd_start() {
-  local start="$UPSTREAM" todo revision
-  [ -z "$(git status --porcelain --untracked-files=no)" ] || die "working tree has changes"
-  [ ! -d "$state" ] || die "a rebuild is in progress; 'continue' it or 'rm -rf $state'"
-  ! git rev-parse -q --verify "refs/heads/$TARGET" >/dev/null \
-    || die "$TARGET exists; delete it (git branch -D $TARGET) to start over"
-  if [ "$#" -eq 1 ]; then
-    start="$(git rev-parse --verify --end-of-options "$1^{commit}")"
-    revision="$(git rev-parse build)"
-    UPSTREAM="$(git merge-base "$revision" upstream/main)"
-    todo="$(replay_units "$start" "$revision")" || die "cannot replay this range"
-  else
-    cmd_check || die "stale units; see above"
-    revision="$(git rev-parse build)"
-  fi
-  mkdir -p "$state"
-  cp "$0" "$state/reassemble.sh"
-  printf '%s\n' "$revision" > "$state/old"
-  if [ "$#" -eq 1 ]; then
-    touch "$state/replay"
-    printf '%s\n' "$todo" > "$state/todo"
-  else
-    ledger_units "$revision" | awk '{print $1}' > "$state/todo"
-  fi
-  git switch -q -c "$TARGET" "$start"
+  require_clean
+  case "$TARGET" in
+    main|build|unit|unit/*|archive|archive/*|upstream|upstream/*|origin|origin/*) die "reserved target branch $TARGET" ;;
+  esac
+  [ ! -e "$state" ] || die "a merge is pending; inspect $state before restarting"
+  [ "$(git check-ref-format --branch "$TARGET")" = "$TARGET" ] || die "invalid target"
+  ! git rev-parse -q --verify "refs/heads/$TARGET" >/dev/null || die "$TARGET exists; inspect it before restarting"
+  prepare "$@"
+  verify_inputs
+  cp "$script" "$tmp/reassemble.sh"
+  # A new run cannot inherit a previous run's permission to promote.
+  rm -f "$ready"
+  guard_update checkout HEAD "$start"
+  git switch -q --no-recurse-submodules --no-overwrite-ignore -c "$TARGET" "$start"
+  parent="$start"
+  position=0
   merge_next
 }
 
 cmd_continue() {
-  [ -d "$state" ] || die "no rebuild in progress"
-  [ -z "$(git diff --name-only --diff-filter=U)" ] || die "unresolved files remain"
-  git rev-parse -q --verify MERGE_HEAD >/dev/null && die "merge not committed yet; run 'git commit'"
-  sed -i '' 1d "$state/todo"
+  [ -f "$state/paused" ] || die "no paused merge in this worktree"
+  read -r mode TARGET revision UPSTREAM parent tip position < "$state/paused"
+  [ "${REASSEMBLE_TARGET:-$TARGET}" = "$TARGET" ] || die "pending target is $TARGET"
+  require_clean all
+  cp "$state/reassemble.sh" "$state/inputs" "$state/units" "$tmp/"
+  verify_inputs
+  verify_merge
   merge_next
 }
 
 cmd_compare() {
-  git rev-parse -q --verify "refs/heads/$TARGET" >/dev/null || die "no $TARGET branch"
-  local files
-  files="$(git diff --name-only build "$TARGET")"
-  if [ -z "$files" ]; then
+  local slug tip candidate completed base build_tree candidate_tree
+  if [ -f "$ready" ]; then
+    read -r completed _ _ base < "$ready"
+    TARGET="${REASSEMBLE_TARGET:-$completed}"
+    if [ "$TARGET" = "$completed" ]; then UPSTREAM="$base"; fi
+  fi
+  candidate="$(git rev-parse -q --verify "refs/heads/$TARGET")" || die "no $TARGET branch"
+  build_tree="$(git rev-parse --verify 'refs/heads/build^{tree}')"
+  candidate_tree="$(git rev-parse --verify "$candidate^{tree}")"
+  if [ "$build_tree" = "$candidate_tree" ]; then
     say "identical: $TARGET has the same tree as build"
   else
     say "$TARGET differs from build in:"
-    git diff --stat build "$TARGET" | sed 's/^/  /'
+    git diff --stat --ignore-submodules=none refs/heads/build "$candidate" | sed 's/^/  /'
   fi
   say "units in build but not in $TARGET:"
-  local slug base
-  while read -r slug base; do
-    git merge-base --is-ancestor "$(unit_ref "$slug")" "$TARGET" || say "  MISSING $slug"
-  done < <(ledger_units)
+  ledger_units refs/heads/build > "$tmp/ledger"
+  while read -r slug _; do
+    tip="$(unit_ref "$slug")"
+    git merge-base --is-ancestor "$tip" "$candidate" || {
+      [ "$?" = 1 ] || die "cannot check ancestry of $slug"
+      say "  MISSING $slug"
+    }
+  done < "$tmp/ledger"
 }
 
 cmd_promote() {
-  [ "$(git branch --show-current)" = build ] || die "check out build first"
-  [ -z "$(git status --porcelain --untracked-files=no)" ] || die "working tree has changes"
-  git rev-parse -q --verify "refs/heads/$TARGET" >/dev/null || die "no $TARGET branch"
-  local old; old="$(git rev-parse build)"
-  git reset -q --hard "$TARGET"
-  git branch -D -q "$TARGET"
-  say "build moved from $old to $(git rev-parse --short HEAD); the old tip stays in the reflog."
-  say "Publish with: git push --force-with-lease=build:$(git rev-parse origin/build) origin build"
+  local candidate origin
+  [ ! -e "$state" ] && [ -s "$ready" ] || die "no completed assembly in this worktree"
+  read -r TARGET revision candidate _ < "$ready"
+  [ "${REASSEMBLE_TARGET:-$TARGET}" = "$TARGET" ] || die "completed target is $TARGET"
+  require_clean
+  on_branch build "$revision"
+
+  guard_update promote "$revision" "$candidate" "$ready" "$TARGET"
+  rm "$ready"
+  say "build moved from $revision to $candidate"
+  if origin="$(git rev-parse -q --verify refs/remotes/origin/build)"; then
+    say "Publish with: git push --force-with-lease=build:$origin origin build"
+  fi
 }
 
-case "${1:-}" in
-  check) cmd_check ;;
+# Git 2.50.1 can overwrite ignored paths even with merge --no-overwrite-ignore.
+# Check what Git would actually write, including paths relocated during a merge.
+guard_update() {
+  python3 -I - "$@" <<'PYTHON'
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def protect_untracked(old, new):
+    added = subprocess.check_output([
+        "git", "diff", "--ignore-submodules=none", "--name-only", "--diff-filter=AT",
+        "--no-renames", "-z", old, new, "--",
+    ])
+    for name in added.split(b"\0")[:-1]:
+        path = Path(os.fsdecode(name))
+        # ls-files does not descend into a nested repository. Do not write
+        # through its root, even when the parent project ignores it.
+        for parent in reversed(path.parents):
+            if parent == Path("."):
+                continue
+            if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+                path = parent
+                break
+            if os.path.lexists(parent / ".git"):
+                sys.exit(f"reassemble: path inside another repository: {path}")
+        if not os.path.lexists(path):
+            continue
+        if not path.is_symlink() and path.is_dir():
+            # A gitlink records a commit without updating the directory.
+            if subprocess.check_output([
+                "git", "--literal-pathspecs", "ls-tree", new, "--", path,
+            ]).startswith(b"160000 "):
+                continue
+            if os.path.lexists(path / ".git"):
+                sys.exit(f"reassemble: another repository occupies {path}")
+        if subprocess.check_output([
+            "git", "--literal-pathspecs", "ls-files", "--others", "--directory",
+            "--no-empty-directory", "-z", "--", path,
+        ]):
+            sys.exit(f"reassemble: local path would be overwritten: {path}")
+
+
+def check_owner(target):
+    head = subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], stdout=subprocess.PIPE)
+    if head.returncode or head.stdout.strip() != b"refs/heads/build":
+        sys.exit("reassemble: build is no longer checked out")
+    wanted = os.fsencode("refs/heads/" + target)
+    listing = subprocess.check_output(["git", "worktree", "list", "--porcelain", "-z"])
+    if b"branch " + wanted in listing.split(b"\0"):
+        sys.exit(f"reassemble: {target} is checked out")
+    # A rebase detaches HEAD while retaining ownership of its branch.
+    common = Path(os.fsdecode(subprocess.check_output(["git", "rev-parse", "--git-common-dir"]).strip()))
+    for directory in [common, *(common / "worktrees").glob("*")]:
+        for name in ["rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START"]:
+            try:
+                owner = (directory / name).read_bytes().strip()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            if owner in (wanted, os.fsencode(target)):
+                sys.exit(f"reassemble: {target} is in use by another worktree")
+
+
+action, old, new = sys.argv[1:4]
+if action == "merge":
+    result = subprocess.run(
+        ["git", "merge-tree", "--write-tree", "--no-messages", "HEAD", new],
+        stdout=subprocess.PIPE,
+    )
+    # Exit 1 includes a real tree with unresolved conflicts.
+    if result.returncode not in (0, 1) or not result.stdout:
+        sys.exit("reassemble: cannot determine incoming merge paths")
+    new = result.stdout.split(b"\n", 1)[0].decode("ascii")
+if action in ("merge", "checkout"):
+    protect_untracked(old, new)
+    sys.exit(0)
+
+path, target = sys.argv[4:]
+with open(path) as receipt:
+    branch, initial, candidate, _ = receipt.readline().split()
+    checks = receipt.read()
+if action != "promote" or (branch, initial, candidate) != (target, old, new):
+    sys.exit("reassemble: a different assembly has completed")
+
+# Keep the refs locked through the checkout update. Closing the input
+# without a commit aborts the transaction on any refusal.
+with subprocess.Popen(["git", "update-ref", "-m", "promote verified assembly", "--stdin"],
+                      text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as refs:
+    def send(command):
+        refs.stdin.write(command + "\n")
+        refs.stdin.flush()
+        if refs.stdout.readline() != command + ": ok\n":
+            sys.exit("reassemble: promotion refused, check the recorded refs")
+
+    send("start")
+    refs.stdin.write(checks)
+    refs.stdin.write(f"update refs/heads/build {new} {old}\n")
+    refs.stdin.write(f"delete refs/heads/{target} {new}\n")
+    send("prepare")
+    check_owner(target)
+    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"]):
+        sys.exit("reassemble: checkout changed during promotion")
+    protect_untracked(old, new)
+    if subprocess.call(["git", "read-tree", "--no-recurse-submodules", "-m", "-u", old, new]):
+        sys.exit("reassemble: cannot update checkout, build unchanged")
+    send("commit")
+PYTHON
+}
+
+mode="${1:-}"
+case "$mode" in
+  check) prepare ;;
   start) cmd_start ;;
   replay) [ "$#" -eq 2 ] || die "usage: fork/reassemble.sh replay REV"; cmd_start "$2" ;;
   continue) cmd_continue ;;

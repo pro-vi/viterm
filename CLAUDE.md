@@ -124,11 +124,12 @@ the same layout for the window features it renders. To inspect either
 change alone, run `git diff unit/<slug>^ unit/<slug>`. To inspect the
 prerequisites, run `git show -s --format=%P unit/<slug>^`.
 
-When a prerequisite moves, keep the old unit tip available. For bases
-that overlap, merge them in ledger order in a temporary checkout and
-resolve each conflict. Check the combined tree before applying the
-feature. To preserve a single merge, use `git write-tree` and
-`git commit-tree` with one `-p` per prerequisite tip in the same order.
+When a prerequisite moves, keep the old unit tip available. Merge the
+prerequisites in the order written in this unit's `base` cell. Row order
+determines when units enter `build`. The cell determines the order of
+parents within a unit. Resolve overlaps in a temporary checkout and
+check the combined tree. To preserve a single merge, use `git write-tree`
+and `git commit-tree` with one `-p` per prerequisite in that cell order.
 Start the rebuilt unit from that merge and cherry-pick the unit's own
 change. It can go upstream once all prerequisites have landed and its
 base is `upstream/main`.
@@ -406,8 +407,40 @@ To verify an unchanged group of units at the end of `build`, run
 `fork/reassemble.sh replay <commit>` from a clean checkout. Supply the
 first-parent commit just before those merges. Replay keeps that history,
 checks the ledger order, unit tips and required ancestors, and builds
-`build-next`. Success requires the exact recorded tree. Use `check` and
-`start` for a changed unit or a new upstream base.
+`build-next`. The original merges must come first. A later merge of a
+`fixup!` commit is accepted only when the unit branch records that same
+commit in sequence. Success requires the exact recorded tree. Replay infers
+the base from `git merge-base build upstream/main`. If that remote ref
+is missing, set `REASSEMBLE_BASE` to the upstream commit already in the
+checkpoint. Use `check` and `start` for a changed unit or a new upstream
+base.
+
+Keep the entire run in one worktree. If Git stops on a conflict, commit
+that merge on the candidate branch, then run the printed command. It
+checks both parents, the original build and the input refs. It remembers
+a custom `REASSEMBLE_TARGET`. Pick a new branch name outside `main`,
+`build` and the `unit`, `archive`, `origin` and `upstream` namespaces.
+A failed checkout or an aborted merge does not complete a step. After
+an interruption, inspect `git status` and the candidate before starting
+over. Preserve any work you need. To abandon a paused merge, first end
+the merge in Git. Then move the worktree's saved state aside from
+`$(git rev-parse --absolute-git-dir)/reassemble`.
+If another merge fails after you committed a resolution, clear
+the obstacle and retry the saved command on that same merge. Inspect
+the staged paths before committing any partially resolved conflict.
+
+Submodule checkouts stay in place when the recorded revisions change.
+Inspect their status after assembly. Do not force them to a different
+revision over local work.
+
+Assembly requires Python 3 and Git with `merge-tree --write-tree` (tested
+with Git 2.50.1). It checks incoming paths before a switch or merge,
+including ignored files. Only the most recent completed run in that
+worktree can be promoted. Promotion checks the recorded candidate,
+original build and input refs in a Git transaction before updating the
+checkout.
+
+Run `python3 fork/test_reassemble.py` for the disposable Git tests.
 
 Read `compare` before promoting. With `upstream/main` and the units unchanged,
 the result must be identical; any difference is a fix that lived only in an old
