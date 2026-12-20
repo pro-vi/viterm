@@ -1263,6 +1263,35 @@ impl TermWindow {
     }
 
     fn do_paint_webgpu_impl(&mut self) -> anyhow::Result<bool> {
+        #[cfg(target_os = "macos")]
+        if self
+            .pane_state
+            .borrow()
+            .values()
+            .any(|p| p.viewport.is_some())
+        {
+            let mut ready = true;
+            for pos in self.get_panes_to_render() {
+                let id = pos.pane.pane_id();
+                if self.get_viewport(id).is_none() {
+                    continue;
+                }
+                let dims = pos.pane.get_dimensions();
+                let top = self.visible_top(&pos.pane, dims);
+                if !pos
+                    .pane
+                    .prepare_scrollback(top..top.saturating_add(dims.viewport_rows as isize))
+                {
+                    // Skipping paint also skips the normal poll. A resize
+                    // may still need that poll to publish its new bounds.
+                    self.check_for_dirty_lines_and_invalidate_selection(&pos.pane);
+                    ready = false;
+                }
+            }
+            if !ready {
+                return Ok(true);
+            }
+        }
         self.paint_impl(&mut RenderFrame::WebGpu);
         Ok(true)
     }
@@ -1942,11 +1971,31 @@ impl TermWindow {
         }
     }
 
+    fn visible_top(&mut self, pane: &Arc<dyn Pane>, dims: RenderableDimensions) -> StableRowIndex {
+        let id = pane.pane_id();
+        let Some(first) = self.get_viewport(id) else {
+            return dims.physical_top;
+        };
+        if first >= dims.scrollback_top && first <= dims.physical_top {
+            return first;
+        }
+        self.set_viewport(id, Some(first), dims);
+        let mut selection = self.selection(id);
+        if selection
+            .range
+            .as_ref()
+            .is_some_and(|r| r.rows().start < dims.scrollback_top)
+        {
+            selection.clear();
+            selection.seqno = pane.get_current_seqno();
+        }
+        drop(selection);
+        self.get_viewport(id).unwrap_or(dims.physical_top)
+    }
+
     fn check_for_dirty_lines_and_invalidate_selection(&mut self, pane: &Arc<dyn Pane>) {
         let dims = pane.get_dimensions();
-        let viewport = self
-            .get_viewport(pane.pane_id())
-            .unwrap_or(dims.physical_top);
+        let viewport = self.visible_top(pane, dims);
         let visible_range = viewport..viewport + dims.viewport_rows as StableRowIndex;
         let seqno = self.selection(pane.pane_id()).seqno;
         let dirty = pane.get_changed_since(visible_range, seqno);

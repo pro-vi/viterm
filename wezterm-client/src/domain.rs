@@ -75,6 +75,8 @@ pub struct ClientInner {
     /// made here; the order is read again once every move is queued.
     tab_order_skipped: Mutex<bool>,
     pub focused_remote_pane_id: Mutex<Option<PaneId>>,
+    pub(crate) images:
+        Mutex<lru::LruCache<([u8; 32], Option<u32>), Arc<termwiz::image::ImageData>>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -504,6 +506,9 @@ impl ClientInner {
             tab_moves: Mutex::new(TabMoves::default()),
             tab_order_skipped: Mutex::new(false),
             focused_remote_pane_id: Mutex::new(None),
+            images: Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(128).unwrap(),
+            )),
         }
     }
 }

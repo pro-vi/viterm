@@ -1,6 +1,6 @@
 use crate::domain::ClientInner;
 use crate::pane::mousestate::MouseState;
-use crate::pane::renderable::{hydrate_lines, RenderableInner, RenderableState};
+use crate::pane::renderable::{immediate_rows, RenderableInner, RenderableState};
 use anyhow::bail;
 use async_trait::async_trait;
 use codec::*;
@@ -382,9 +382,11 @@ impl ClientPane {
             Pdu::GetPaneRenderChangesResponse(mut delta) => {
                 *self.mouse_grabbed.lock() = delta.mouse_grabbed;
 
-                let bonus_lines = std::mem::take(&mut delta.bonus_lines);
-                let client = { Arc::clone(&self.renderable.lock().inner.borrow().client) };
-                let bonus_lines = hydrate_lines(client, delta.pane_id, bonus_lines).await;
+                // Apply this sequence before a later message can overtake it.
+                // Rows that need image RPCs use the ordinary stamped fetch,
+                // so they are already pending when we yield to the next one.
+                let (bonus_lines, retry) = immediate_rows(std::mem::take(&mut delta.bonus_lines));
+                delta.dirty_lines.extend(retry.iter().cloned());
 
                 self.renderable
                     .lock()
@@ -570,12 +572,21 @@ impl Pane for ClientPane {
         mux::pane::impl_with_lines_via_get_lines(self, lines, with_lines);
     }
 
+    // Both pushed and fetched rows get their hyperlinks when cached.
+    // The default rescans temporary copies and reads outside the viewport,
+    // which can evict visible rows before a second pass can display them.
+    fn apply_hyperlinks(&self, _: Range<StableRowIndex>, _: &[termwiz::hyperlink::Rule]) {}
+
     fn for_each_logical_line_in_stable_range_mut(
         &self,
         lines: Range<StableRowIndex>,
         for_line: &mut dyn ForEachPaneLogicalLine,
     ) {
         mux::pane::impl_for_each_logical_line_via_get_logical_lines(self, lines, for_line);
+    }
+
+    fn prepare_scrollback(&self, lines: Range<StableRowIndex>) -> bool {
+        self.renderable.lock().prepare_scrollback(lines)
     }
 
     fn get_lines(&self, lines: Range<StableRowIndex>) -> (StableRowIndex, Vec<Line>) {
