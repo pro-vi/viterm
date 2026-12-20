@@ -317,11 +317,31 @@ pub struct PickerResult {
 impl_lua_conversion_dynamic!(PickerResult);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 pub struct MatchedRow {
     pub item_idx: usize,
     pub label_indices: Vec<u32>,
     pub sub_idx: Option<usize>,
     pub sub_indices: Vec<u32>,
+}
+
+/// A display index can be reused by the next filter result. Match the
+/// original item and child, even if their optional ids are identical.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
+pub struct PickerHit {
+    display_idx: usize,
+    item_idx: usize,
+    sub_idx: Option<usize>,
+}
+impl PickerHit {
+    fn matches(self, rows: &[MatchedRow], top: usize, count: usize) -> bool {
+        self.display_idx >= top
+            && self.display_idx - top < count
+            && rows
+                .get(self.display_idx)
+                .is_some_and(|row| row.item_idx == self.item_idx && row.sub_idx == self.sub_idx)
+    }
 }
 
 struct MatchState {
@@ -934,6 +954,128 @@ fn corners_for_shape(
     }
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct PickerView {
+    style_and_items: super::scene::Setting,
+    query: String,
+    rows: Vec<MatchedRow>,
+    selected: usize,
+    top: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl PickerModal {
+    pub(super) fn presentation(&self) -> PickerView {
+        self.ensure_matches();
+        let mut opts = self.opts.clone();
+        opts.action = KeyAssignment::Nop;
+        opts.keys.clear();
+        opts.initial_selected_id = None;
+        opts.initial_query = None;
+        for item in &mut opts.items {
+            item.id = None;
+            item.search_text = None;
+            item.scope_text = None;
+            for sub_item in &mut item.sub_items {
+                sub_item.id = None;
+            }
+        }
+        let matches = self.matches.borrow();
+        let matches = matches.as_ref().expect("matches prepared above");
+        PickerView {
+            style_and_items: opts.to_dynamic().into(),
+            query: matches.query.clone(),
+            rows: matches.rows.clone(),
+            selected: *self.selected_row.borrow(),
+            top: *self.top_row.borrow(),
+        }
+    }
+
+    pub(super) fn measurements(&self) -> (usize, usize) {
+        (*self.max_rows_on_screen.borrow(), *self.top_row.borrow())
+    }
+
+    pub(super) fn set_measurements(&self, visible: usize, top: usize) {
+        *self.max_rows_on_screen.borrow_mut() = visible;
+        *self.top_row.borrow_mut() = top;
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl PickerView {
+    pub(super) fn check_measurements(&self, visible: usize, top: usize) -> bool {
+        visible > 0
+            && top <= self.selected
+            && self.selected - top < visible
+            && self.selected < self.rows.len().max(1)
+    }
+
+    pub(super) fn install(&self, term: &TermWindow, same_panel: bool) -> anyhow::Result<()> {
+        let current = term.get_modal();
+        if let Some(live) = current
+            .as_ref()
+            .filter(|_| same_panel)
+            .and_then(|m| m.downcast_ref::<PickerModal>())
+        {
+            let changed = *live.query.borrow() != self.query
+                || *live.selected_row.borrow() != self.selected
+                || *live.top_row.borrow() != self.top
+                || live
+                    .matches
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|m| m.rows != self.rows);
+            if changed {
+                live.element.borrow_mut().take();
+                *live.query.borrow_mut() = self.query.clone();
+                *live.selected_row.borrow_mut() = self.selected;
+                *live.top_row.borrow_mut() = self.top;
+                live.matches.borrow_mut().replace(MatchState {
+                    query: self.query.clone(),
+                    rows: self.rows.clone(),
+                });
+            }
+            return Ok(());
+        }
+        let opts: PickerOptions = super::scene::resolve_display(&self.style_and_items)?;
+        anyhow::ensure!(
+            matches!(opts.action, KeyAssignment::Nop) && opts.keys.is_empty(),
+            "unexpected picker actions"
+        );
+        anyhow::ensure!(
+            self.selected < self.rows.len().max(1)
+                && self.top <= self.selected
+                && self.rows.len() <= opts.items.len(),
+            "invalid picker scroll position"
+        );
+        for row in &self.rows {
+            anyhow::ensure!(
+                opts.items
+                    .get(row.item_idx)
+                    .is_some_and(|item| row.sub_idx.is_none_or(|n| n < item.sub_items.len())),
+                "invalid picker choice"
+            );
+        }
+        let max_rows = opts.style.max_rows.unwrap_or(8).max(1);
+        term.set_modal(Rc::new(PickerModal {
+            origin: None,
+            opts,
+            query: RefCell::new(self.query.clone()),
+            matches: RefCell::new(Some(MatchState {
+                query: self.query.clone(),
+                rows: self.rows.clone(),
+            })),
+            selected_row: RefCell::new(self.selected),
+            top_row: RefCell::new(self.top),
+            max_rows_on_screen: RefCell::new(max_rows),
+            element: RefCell::new(None),
+            fonts: RefCell::new(None),
+        }));
+        Ok(())
+    }
+}
+
 impl PickerModal {
     pub fn new(opts: PickerOptions) -> anyhow::Result<Self> {
         match &opts.action {
@@ -1062,20 +1204,18 @@ impl PickerModal {
         term_window.invalidate_modal();
     }
 
-    pub fn activate_display_row(&self, display_idx: usize, term_window: &mut TermWindow) {
+    pub fn activate_display_row(&self, hit: PickerHit, term_window: &mut TermWindow) {
         self.ensure_matches();
-        let is_header = {
+        {
             let matches = self.matches.borrow();
             let rows = &matches.as_ref().unwrap().rows;
-            match rows.get(display_idx) {
-                Some(r) => self.opts.items[r.item_idx].header,
-                None => return,
+            let top = *self.top_row.borrow();
+            let count = *self.max_rows_on_screen.borrow();
+            if !hit.matches(rows, top, count) || self.opts.items[hit.item_idx].header {
+                return;
             }
-        };
-        if is_header {
-            return;
         }
-        *self.selected_row.borrow_mut() = display_idx;
+        *self.selected_row.borrow_mut() = hit.display_idx;
         self.clamp_scroll();
         self.fire_action("enter", false, term_window);
     }
@@ -2192,7 +2332,11 @@ impl PickerModal {
                     r_left_border,
                     if r_div.is_some() { border_w } else { 0.0 },
                     r_div,
-                    Some(UIItemType::PickerRow(display_idx)),
+                    Some(UIItemType::PickerRow(PickerHit {
+                        display_idx,
+                        item_idx: matched.item_idx,
+                        sub_idx: matched.sub_idx,
+                    })),
                 )?;
 
                 let content_x0 = row_x + row_pad_x;
@@ -3100,6 +3244,77 @@ mod tests {
             header: true,
             ..Default::default()
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_picker_click_cannot_select_another_item_or_subitem_at_the_same_position() {
+        let hit = PickerHit {
+            display_idx: 0,
+            item_idx: 1,
+            sub_idx: Some(2),
+        };
+        let mut rows = [MatchedRow {
+            item_idx: 1,
+            sub_idx: Some(2),
+            label_indices: vec![],
+            sub_indices: vec![],
+        }];
+        assert!(hit.matches(&rows, 0, 1));
+        assert!(!hit.matches(&rows, 1, 1));
+        rows[0].sub_idx = Some(3);
+        assert!(!hit.matches(&rows, 0, 1));
+        rows[0].sub_idx = Some(2);
+        rows[0].item_idx = 0;
+        assert!(!hit.matches(&rows, 0, 1));
+        assert!(!hit.matches(&[], 0, 1));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn visual_rows_keep_the_exact_matching_child_without_actions() {
+        let mut project = item("project", "tools", None);
+        project.sub_items = vec![
+            PickerSubItem {
+                id: Some("first".into()),
+                text: "reading".into(),
+                ..Default::default()
+            },
+            PickerSubItem {
+                id: Some("second".into()),
+                text: "reading".into(),
+                ..Default::default()
+            },
+        ];
+        let live = PickerModal::new(PickerOptions {
+            action: KeyAssignment::EmitEvent("original".into()),
+            items: vec![project],
+            placeholder: None,
+            prompt_right: None,
+            breadcrumb: None,
+            breadcrumb_color: None,
+            initial_query: Some("read".into()),
+            initial_selected_id: Some("project".into()),
+            empty_text: None,
+            keys: vec![],
+            footer_left: vec![],
+            footer_right: vec![],
+            style: PickerStyle::default(),
+        })
+        .unwrap();
+        let view = live.presentation();
+        assert_eq!(view.rows[0].sub_idx, Some(0));
+        assert_eq!(view.query, "read");
+        assert!(view.check_measurements(1, 0));
+        assert!(!view.check_measurements(0, 0));
+        let received: PickerOptions =
+            super::super::scene::resolve_display(&view.style_and_items).unwrap();
+        assert_eq!(received.action, KeyAssignment::Nop);
+        assert!(received.keys.is_empty());
+        assert_eq!(received.items[0].id, None);
+        assert_eq!(received.items[0].sub_items[0].id, None);
+        assert_eq!(live.opts.items[0].sub_items[0].id.as_deref(), Some("first"));
+        assert!(matches!(live.opts.action, KeyAssignment::EmitEvent(_)));
     }
 
     #[test]

@@ -31,6 +31,20 @@ struct MatchResults {
     matches: Vec<usize>,
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct PaletteView {
+    selection: String,
+    rows: Vec<CommandRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct CommandRow {
+    icon: char,
+    label: String,
+    keys: Option<String>,
+    selected: bool,
+}
+
 pub struct CommandPalette {
     origin: Option<super::InteractionToken>,
     element: RefCell<Option<Vec<ComputedElement>>>,
@@ -263,52 +277,43 @@ impl CommandPalette {
         }
     }
 
-    fn compute(
-        term_window: &mut TermWindow,
-        selection: &str,
-        commands: &[ExpandedCommand],
-        matches: &MatchResults,
-        max_rows_on_screen: usize,
-        selected_row: usize,
-        top_row: usize,
-    ) -> anyhow::Result<Vec<ComputedElement>> {
-        let font = term_window
-            .fonts
-            .command_palette_font()
-            .expect("to resolve command palette font");
+    pub(super) fn presentation(&self, term_window: &TermWindow) -> anyhow::Result<PaletteView> {
+        let selection = self.selection.borrow();
+        let selection = selection.as_str();
+
+        let mut results = self.matches.borrow_mut();
+
+        let font = term_window.fonts.command_palette_font()?;
         let metrics = RenderMetrics::with_font_metrics(&font.metrics())
             .scale_line_height(term_window.config.command_palette_line_height);
 
-        let top_bar_height = if term_window.show_tab_bar && !term_window.config.tab_bar_at_bottom {
-            term_window.tab_bar_pixel_height().unwrap()
-        } else {
-            0.
+        let mut max_rows_on_screen = ((term_window.dimensions.pixel_height * 8 / 10)
+            / metrics.cell_size.height as usize)
+            .saturating_sub(2);
+        if let Some(size) = term_window.config.command_palette_rows {
+            max_rows_on_screen = max_rows_on_screen.min(size);
+        }
+        *self.max_rows_on_screen.borrow_mut() = max_rows_on_screen;
+
+        let rebuild_matches = results
+            .as_ref()
+            .map(|m| m.selection != selection)
+            .unwrap_or(true);
+        if rebuild_matches {
+            results.replace(MatchResults {
+                selection: selection.to_string(),
+                matches: compute_matches(selection, &self.commands),
+            });
         };
-        let (padding_left, padding_top) = term_window.padding_left_top();
-        let border = term_window.get_os_border();
-        let top_pixel_y = top_bar_height + padding_top + border.top.get() as f32;
+        let matches = results.as_ref().unwrap();
 
-        let mut elements =
-            vec![
-                Element::new(&font, ElementContent::Text(format!("> {selection}_")))
-                    .colors(ElementColors {
-                        border: BorderColor::default(),
-                        bg: LinearRgba::TRANSPARENT.into(),
-                        text: term_window
-                            .config
-                            .command_palette_fg_color
-                            .to_linear()
-                            .into(),
-                    })
-                    .display(DisplayType::Block),
-            ];
-
+        let mut rows = Vec::new();
         for (display_idx, command) in matches
             .matches
             .iter()
-            .map(|&idx| &commands[idx])
+            .map(|&idx| &self.commands[idx])
             .enumerate()
-            .skip(top_row)
+            .skip(*self.top_row.borrow())
             .take(max_rows_on_screen)
         {
             let group = if command.menubar.is_empty() {
@@ -325,29 +330,6 @@ impl CommandPalette {
                 None => &' ',
             };
 
-            let solid_bg_color: InheritableColor = term_window
-                .config
-                .command_palette_bg_color
-                .to_linear()
-                .into();
-            let solid_fg_color: InheritableColor = term_window
-                .config
-                .command_palette_fg_color
-                .to_linear()
-                .into();
-
-            let (bg, text) = if display_idx == selected_row {
-                (solid_fg_color.clone(), solid_bg_color.clone())
-            } else {
-                (LinearRgba::TRANSPARENT.into(), solid_fg_color.clone())
-            };
-
-            let (label_bg, label_text) = if display_idx == selected_row {
-                (solid_fg_color.clone(), solid_bg_color.clone())
-            } else {
-                (solid_bg_color.clone(), solid_fg_color.clone())
-            };
-
             // DRY if the brief and doc are the same
             let label = if command.doc.is_empty()
                 || command.brief.to_ascii_lowercase() == command.doc.to_ascii_lowercase()
@@ -357,13 +339,7 @@ impl CommandPalette {
                 format!("{group}{}. {}", command.brief, command.doc)
             };
 
-            let mut row = vec![
-                Element::new(&font, ElementContent::Text(icon.to_string()))
-                    .min_width(Some(Dimension::Cells(2.))),
-                Element::new(&font, ElementContent::Text(label)),
-            ];
-
-            if !command.keys.is_empty() {
+            let keys = if !command.keys.is_empty() {
                 let mut keys = command.keys.clone();
 
                 keys.sort_by(|(a_mods, a_key), (b_mods, b_key)| {
@@ -421,8 +397,86 @@ impl CommandPalette {
                 keys.dedup();
                 keys.truncate(term_window.config.palette_max_key_assigments_for_action);
 
-                let key_label = keys.join(", ");
+                Some(keys.join(", "))
+            } else {
+                None
+            };
+            rows.push(CommandRow {
+                icon: *icon,
+                label,
+                keys,
+                selected: display_idx == *self.selected_row.borrow(),
+            });
+        }
+        Ok(PaletteView {
+            selection: selection.to_string(),
+            rows,
+        })
+    }
 
+    pub(super) fn compute(
+        term_window: &mut TermWindow,
+        model: &PaletteView,
+    ) -> anyhow::Result<Vec<ComputedElement>> {
+        let font = term_window.fonts.command_palette_font()?;
+        let metrics = RenderMetrics::with_font_metrics(&font.metrics())
+            .scale_line_height(term_window.config.command_palette_line_height);
+
+        let top_bar_height = if term_window.show_tab_bar && !term_window.config.tab_bar_at_bottom {
+            term_window.tab_bar_pixel_height().unwrap()
+        } else {
+            0.
+        };
+        let (padding_left, padding_top) = term_window.padding_left_top();
+        let border = term_window.get_os_border();
+        let top_pixel_y = top_bar_height + padding_top + border.top.get() as f32;
+
+        let mut elements = vec![Element::new(
+            &font,
+            ElementContent::Text(format!("> {}_", model.selection)),
+        )
+        .colors(ElementColors {
+            border: BorderColor::default(),
+            bg: LinearRgba::TRANSPARENT.into(),
+            text: term_window
+                .config
+                .command_palette_fg_color
+                .to_linear()
+                .into(),
+        })
+        .display(DisplayType::Block)];
+
+        for command in &model.rows {
+            let solid_bg_color: InheritableColor = term_window
+                .config
+                .command_palette_bg_color
+                .to_linear()
+                .into();
+            let solid_fg_color: InheritableColor = term_window
+                .config
+                .command_palette_fg_color
+                .to_linear()
+                .into();
+
+            let (bg, text) = if command.selected {
+                (solid_fg_color.clone(), solid_bg_color.clone())
+            } else {
+                (LinearRgba::TRANSPARENT.into(), solid_fg_color.clone())
+            };
+
+            let (label_bg, label_text) = if command.selected {
+                (solid_fg_color.clone(), solid_bg_color.clone())
+            } else {
+                (solid_bg_color.clone(), solid_fg_color.clone())
+            };
+
+            let mut row = vec![
+                Element::new(&font, ElementContent::Text(command.icon.to_string()))
+                    .min_width(Some(Dimension::Cells(2.))),
+                Element::new(&font, ElementContent::Text(command.label.clone())),
+            ];
+
+            if let Some(key_label) = command.keys.clone() {
                 row.push(
                     Element::new(&font, ElementContent::Text(key_label))
                         .float(Float::Right)
@@ -677,49 +731,10 @@ impl Modal for CommandPalette {
         &self,
         term_window: &mut TermWindow,
     ) -> anyhow::Result<Ref<'_, [ComputedElement]>> {
-        let selection = self.selection.borrow();
-        let selection = selection.as_str();
-
-        let mut results = self.matches.borrow_mut();
-
-        let font = term_window
-            .fonts
-            .command_palette_font()
-            .expect("to resolve char selection font");
-        let metrics = RenderMetrics::with_font_metrics(&font.metrics())
-            .scale_line_height(term_window.config.command_palette_line_height);
-
-        let mut max_rows_on_screen = ((term_window.dimensions.pixel_height * 8 / 10)
-            / metrics.cell_size.height as usize)
-            - 2;
-        if let Some(size) = term_window.config.command_palette_rows {
-            max_rows_on_screen = max_rows_on_screen.min(size);
-        }
-        *self.max_rows_on_screen.borrow_mut() = max_rows_on_screen;
-
-        let rebuild_matches = results
-            .as_ref()
-            .map(|m| m.selection != selection)
-            .unwrap_or(true);
-        if rebuild_matches {
-            results.replace(MatchResults {
-                selection: selection.to_string(),
-                matches: compute_matches(selection, &self.commands),
-            });
-        };
-        let matches = results.as_ref().unwrap();
-
         if self.element.borrow().is_none() {
-            let element = Self::compute(
-                term_window,
-                selection,
-                &self.commands,
-                matches,
-                max_rows_on_screen,
-                *self.selected_row.borrow(),
-                *self.top_row.borrow(),
-            )?;
-            self.element.borrow_mut().replace(element);
+            let model = self.presentation(term_window)?;
+            let elements = Self::compute(term_window, &model)?;
+            self.element.borrow_mut().replace(elements);
         }
         Ok(Ref::map(self.element.borrow(), |v| {
             v.as_ref().unwrap().as_slice()

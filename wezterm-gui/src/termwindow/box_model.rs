@@ -427,6 +427,37 @@ pub struct ComputedElement {
     pub content: ComputedElementContent,
 }
 
+impl ComputedElementContent {
+    pub(crate) fn uses_atlas(&self, atlas: &Rc<dyn window::bitmaps::Texture2d>) -> bool {
+        match self {
+            ComputedElementContent::Poly { .. } => true,
+            ComputedElementContent::Children(kids) => {
+                kids.iter().all(|item| item.content.uses_atlas(atlas))
+            }
+            ComputedElementContent::Text(cells) => cells.iter().all(|cell| {
+                let sprite = match cell {
+                    ElementCell::Sprite(sprite) => Some(sprite),
+                    ElementCell::Glyph(glyph) => glyph.texture.as_ref(),
+                };
+                sprite.is_none_or(|sprite| Rc::ptr_eq(&sprite.texture, atlas))
+            }),
+        }
+    }
+}
+
+#[test]
+fn sprites_do_not_survive_atlas_replacement() {
+    use ::window::bitmaps::{ImageTexture, Texture2d};
+    let first: Rc<dyn Texture2d> = Rc::new(ImageTexture::new(16, 16));
+    let replacement: Rc<dyn Texture2d> = Rc::new(ImageTexture::new(16, 16));
+    let cell = ComputedElementContent::Text(vec![ElementCell::Sprite(Sprite {
+        texture: Rc::clone(&first),
+        coords: euclid::rect(0, 0, 4, 4),
+    })]);
+    assert!(cell.uses_atlas(&first));
+    assert!(!cell.uses_atlas(&replacement));
+}
+
 impl ComputedElement {
     pub fn translate(&mut self, delta: euclid::Vector2D<f32, PixelUnit>) {
         self.bounds = self.bounds.translate(delta);
@@ -621,17 +652,27 @@ impl super::TermWindow {
 
         match &element.content {
             ElementContent::Text(s) => {
-                let window = self.window.as_ref().unwrap().clone();
+                let window = self.window.clone();
                 let direction = wezterm_bidi::Direction::LeftToRight;
-                let infos = element.font.shape(
-                    &s,
-                    move || window.notify(TermWindowNotif::InvalidateShapeCache),
-                    BlockKey::filter_out_synthetic,
-                    element.presentation,
-                    direction,
-                    None,
-                    None,
-                )?;
+                let infos = if window.is_none() {
+                    element
+                        .font
+                        .blocking_shape(s, element.presentation, direction, None, None)?
+                } else {
+                    element.font.shape(
+                        &s,
+                        move || {
+                            if let Some(window) = &window {
+                                window.notify(TermWindowNotif::InvalidateShapeCache);
+                            }
+                        },
+                        BlockKey::filter_out_synthetic,
+                        element.presentation,
+                        direction,
+                        None,
+                        None,
+                    )?
+                };
                 let mut computed_cells = vec![];
                 let mut glyph_cache = context.gl_state.glyph_cache.borrow_mut();
                 let mut pixel_width = 0.0;

@@ -230,20 +230,22 @@ pub struct PaneFrame {
 
 /// Per-pane state that outlives a frame: what the previous cursor was and
 /// when things changed.
-struct PaneState {
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
+struct PaneState<T = Instant> {
     current: [f32; 4],
     previous: [f32; 4],
     current_color: [f32; 4],
     previous_color: [f32; 4],
     current_style: i32,
     previous_style: i32,
-    changed: Option<Instant>,
+    changed: Option<T>,
     focused: bool,
-    focus_gained: Option<Instant>,
+    focus_gained: Option<T>,
     composing: bool,
     composing_rect: [f32; 4],
     composing_color: [f32; 4],
-    composing_changed: Option<Instant>,
+    composing_changed: Option<T>,
 }
 
 /// How long before now a change that never happened is placed: far enough
@@ -256,11 +258,83 @@ const NEVER: f32 = 3600.;
 /// coarser than a frame.
 const CLOCK_RESTART_AGE: Duration = Duration::from_secs(3600);
 
-pub struct ShadertoyInputs {
-    epoch: Instant,
-    last_frame: Option<Instant>,
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
+pub struct ShadertoyInputs<T = Instant> {
+    epoch: T,
+    last_frame: Option<T>,
     frame: i32,
-    panes: HashMap<PaneId, PaneState>,
+    panes: HashMap<PaneId, PaneState<T>>,
+}
+
+#[cfg(target_os = "macos")]
+impl<T: Copy> ShadertoyInputs<T> {
+    fn map_time<U>(
+        &self,
+        convert: impl Fn(T) -> anyhow::Result<U> + Copy,
+    ) -> anyhow::Result<ShadertoyInputs<U>> {
+        let mut panes = HashMap::with_capacity(self.panes.len());
+        for (&id, p) in &self.panes {
+            panes.insert(
+                id,
+                PaneState {
+                    current: p.current,
+                    previous: p.previous,
+                    current_color: p.current_color,
+                    previous_color: p.previous_color,
+                    current_style: p.current_style,
+                    previous_style: p.previous_style,
+                    changed: p.changed.map(convert).transpose()?,
+                    focused: p.focused,
+                    focus_gained: p.focus_gained.map(convert).transpose()?,
+                    composing: p.composing,
+                    composing_rect: p.composing_rect,
+                    composing_color: p.composing_color,
+                    composing_changed: p.composing_changed.map(convert).transpose()?,
+                },
+            );
+        }
+        Ok(ShadertoyInputs {
+            epoch: convert(self.epoch)?,
+            last_frame: self.last_frame.map(convert).transpose()?,
+            frame: self.frame,
+            panes,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl ShadertoyInputs<Duration> {
+    pub(super) fn restore(&self, start: Instant) -> anyhow::Result<ShadertoyInputs> {
+        self.map_time(|d| {
+            start
+                .checked_add(d)
+                .ok_or_else(|| anyhow::anyhow!("invalid shader time"))
+        })
+    }
+    pub(super) fn covers(&self, ids: impl ExactSizeIterator<Item = PaneId>) -> bool {
+        self.last_frame.is_some()
+            && ids.len() == self.panes.len()
+            && ids.into_iter().all(|id| self.panes.contains_key(&id))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl ShadertoyInputs {
+    pub(super) fn snapshot(&self, start: Instant) -> anyhow::Result<ShadertoyInputs<Duration>> {
+        self.map_time(|time| {
+            time.checked_duration_since(start)
+                .ok_or_else(|| anyhow::anyhow!("shader predates the window"))
+        })
+    }
+
+    pub(super) fn accept(&mut self, frame: Self) {
+        // A retiring renderer may have advanced the same effect while the
+        // replacement compiled. Never move its clock back on acceptance.
+        if frame.last_frame >= self.last_frame {
+            *self = frame;
+        }
+    }
 }
 
 impl ShadertoyInputs {
@@ -645,6 +719,43 @@ mod test {
             ..f.cursor.unwrap()
         });
         f
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rebuilding_a_pipeline_does_not_restart_motion_or_composition() {
+        let start = Instant::now();
+        let mut original = ShadertoyInputs::new(start);
+        original.frame_uniforms(
+            &[frame(1, 100., true), frame(2, 120., false)],
+            EFFECT,
+            start,
+        );
+        let old = original.clone();
+        original.frame_uniforms(
+            &[frame(1, 160., true), composing(2, 200., 25.)],
+            EFFECT,
+            start + Duration::from_millis(95),
+        );
+        let snapshot = original.snapshot(start).unwrap();
+        assert!(snapshot.covers([1, 2].iter().copied()));
+        assert!(!snapshot.covers([1, 3].iter().copied()));
+        let mut body = vec![];
+        crate::engine_protocol::write_body(&mut body, &snapshot).unwrap();
+        let state: ShadertoyInputs<Duration> =
+            crate::engine_protocol::read_body(&mut &body[..]).unwrap();
+        let next = start + Duration::from_secs(17);
+        let mut resumed = state.restore(next).unwrap();
+        let panes = [frame(1, 160., true), composing(2, 200., 25.)];
+        let delta = Duration::from_millis(117);
+        let a = original.frame_uniforms(&panes, EFFECT, start + delta);
+        let b = resumed.frame_uniforms(&panes, EFFECT, next + delta);
+        for (lhs, rhs) in a.iter().zip(&b) {
+            assert_eq!(bytemuck::bytes_of(lhs), bytemuck::bytes_of(rhs));
+        }
+        let current = original.clone();
+        original.accept(old);
+        assert_eq!(original, current);
     }
 
     #[test]

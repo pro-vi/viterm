@@ -78,6 +78,13 @@ impl GuiFrontEnd {
                     .detach();
                 }
                 MuxNotification::PaneFocused(pane_id) => {
+                    // During synchronous delivery the window has just applied
+                    // this focus. Replaying it in a later task would undo a
+                    // subsequent tab switch in the same batch.
+                    #[cfg(target_os = "macos")]
+                    if crate::window_host::dispatching_input() {
+                        return true;
+                    }
                     promise::spawn::spawn_into_main_thread(async move {
                         let mux = Mux::get();
                         if let Err(err) = mux.focus_pane_and_containing_tab(pane_id) {

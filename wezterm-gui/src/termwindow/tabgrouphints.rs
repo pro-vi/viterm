@@ -58,9 +58,28 @@ impl Modal for TabGroupHints {
             term_window.close_tab_group_hints();
             return Ok(false);
         }
-        let count = term_window.tab_bar.folded().len();
-        let hints = hints(&term_window.config.quick_select_alphabet, count);
-        match key_on_hints(&key, mods, &hints) {
+        let choice = {
+            let keys = term_window.group_keys();
+            let labels = hints(&keys.alphabet, keys.groups.len());
+            match key_on_hints(&key, mods, &labels) {
+                HintKey::Pick(i) => {
+                    let ids = &keys.groups[i].1;
+                    term_window
+                        .tab_bar
+                        .folded()
+                        .iter()
+                        .position(|g| g.ids == *ids)
+                        .map(HintKey::Pick)
+                }
+                other => Some(other),
+            }
+        };
+        let Some(choice) = choice else {
+            log::warn!("The displayed group is no longer in this window");
+            term_window.close_tab_group_hints();
+            return Ok(true);
+        };
+        match choice {
             HintKey::Pick(group_idx) => {
                 term_window.toggle_tab_group_popup(group_idx);
                 Ok(true)

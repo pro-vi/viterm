@@ -198,6 +198,7 @@ impl SplitDirectionAndSize {
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 pub struct PositionedSplit {
     /// The topological node index that can be used to reference this split
     pub index: usize,

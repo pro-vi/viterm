@@ -7,12 +7,26 @@ use wezterm_term::color::ColorAttribute;
 use window::color::LinearRgba;
 
 impl crate::TermWindow {
+    pub(crate) fn install_tab_bar_fit(&mut self, fit: Option<super::fancy_tab_bar::TabBarFit>) {
+        let notify = super::fancy_tab_bar::tab_bar_fit_layout_changed(
+            self.tab_bar_fit.as_ref(),
+            fit.as_ref(),
+        );
+        self.tab_bar_fit = fit;
+        // In an offscreen renderer a fit is only a measurement. The window
+        // notifies Lua after accepting the frame, never during preparation.
+        if notify && self.window.is_some() {
+            self.schedule_status_update();
+        }
+    }
+
     pub fn paint_tab_bar(&mut self, layers: &mut TripleLayerQuadAllocator) -> anyhow::Result<()> {
         // While any tab shows the indeterminate progress spinner, ask to be
         // repainted when its next frame is due. The paint scheduler wakes us
         // when this is the soonest pending animation and rebuilds the tab bar
         // to advance the frame.
         self.update_next_frame_time(self.tab_bar.next_progress_frame_due());
+        self.displayed_tab_ids = self.tab_bar.tab_ids.clone();
 
         if self.config.use_fancy_tab_bar {
             // A bar drawn with tab group hints is drawn again without them once
@@ -26,22 +40,17 @@ impl crate::TermWindow {
                 let palette = self.palette().clone();
                 let (tab_bar, fit, popup) = self.build_fancy_tab_bar(&palette)?;
                 self.fancy_tab_bar.replace(tab_bar);
-                let notify_fit = super::fancy_tab_bar::tab_bar_fit_layout_changed(
-                    self.tab_bar_fit.as_ref(),
-                    fit.as_ref(),
-                );
-                self.tab_bar_fit = fit;
+                self.install_tab_bar_fit(fit);
                 self.fancy_tab_bar_hinted = hinting;
                 self.set_tab_group_popup_layout(popup);
-                if notify_fit {
-                    self.schedule_status_update();
-                }
             }
 
             self.ui_items.append(&mut self.paint_fancy_tab_bar()?);
+            self.remember_group_hints();
             return Ok(());
         }
 
+        self.remember_group_hints();
         let border = self.get_os_border();
 
         let palette = self.palette().clone();

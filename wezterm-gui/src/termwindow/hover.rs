@@ -80,6 +80,24 @@ struct Target {
 }
 
 impl TermWindow {
+    // Both renderers use the same precedence. A visible preview can replace
+    // the highlight without changing the selected text or clipboard.
+    pub(super) fn paint_selection(
+        &self,
+        pane: &dyn Pane,
+    ) -> (
+        Option<crate::selection::SelectionRange>,
+        bool,
+        Option<Arc<TextTarget>>,
+    ) {
+        let sel = self.selection(pane.pane_id());
+        (
+            sel.range,
+            sel.rectangular,
+            self.hover.highlight_on(pane).or_else(|| sel.target.clone()),
+        )
+    }
+
     fn hover_target(
         &mut self,
         config: &HoverPreview,

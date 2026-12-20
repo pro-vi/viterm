@@ -16,6 +16,21 @@ pub struct TextTarget {
 }
 
 impl TextTarget {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn visible_cells(
+        &self,
+        rows: Range<StableRowIndex>,
+        cols: usize,
+    ) -> Vec<(StableRowIndex, Range<usize>)> {
+        self.cells
+            .iter()
+            .filter_map(|(row, span)| {
+                let clipped = span.start..span.end.min(cols);
+                (rows.contains(row) && !clipped.is_empty()).then_some((*row, clipped))
+            })
+            .collect()
+    }
+
     pub fn columns(&self, row: StableRowIndex) -> Range<usize> {
         self.cells
             .iter()

@@ -2127,6 +2127,7 @@ impl Default for WindowDecorations {
 }
 
 #[derive(Debug, FromDynamic, ToDynamic, PartialEq, Eq, Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum IntegratedTitleButton {
     Hide,
     Maximize,

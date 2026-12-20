@@ -30,6 +30,12 @@ struct MatchResults {
     group: CharSelectGroup,
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct CharacterView {
+    heading: String,
+    rows: Vec<(String, bool)>,
+}
+
 pub struct CharSelector {
     origin: Option<super::InteractionToken>,
     group: RefCell<CharSelectGroup>,
@@ -380,30 +386,34 @@ impl CharSelector {
         }
     }
 
-    fn compute(
-        term_window: &mut TermWindow,
-        selection: &str,
-        group: CharSelectGroup,
-        aliases: &[Alias],
-        matches: &MatchResults,
-        max_rows_on_screen: usize,
-        selected_row: usize,
-        top_row: usize,
-    ) -> anyhow::Result<Vec<ComputedElement>> {
-        let font = term_window
-            .fonts
-            .char_select_font()
-            .expect("to resolve char selection font");
+    pub(super) fn presentation(&self, term_window: &TermWindow) -> anyhow::Result<CharacterView> {
+        let selection = self.selection.borrow();
+        let selection = selection.as_str();
+
+        let group = *self.group.borrow();
+
+        let mut results = self.matches.borrow_mut();
+
+        let font = term_window.fonts.char_select_font()?;
         let metrics = RenderMetrics::with_font_metrics(&font.metrics());
 
-        let top_bar_height = if term_window.show_tab_bar && !term_window.config.tab_bar_at_bottom {
-            term_window.tab_bar_pixel_height().unwrap()
-        } else {
-            0.
+        let max_rows_on_screen = ((term_window.dimensions.pixel_height * 8 / 10)
+            / metrics.cell_size.height as usize)
+            .saturating_sub(2);
+        *self.max_rows_on_screen.borrow_mut() = max_rows_on_screen;
+
+        let rebuild_matches = results
+            .as_ref()
+            .map(|m| m.selection != selection || m.group != group)
+            .unwrap_or(true);
+        if rebuild_matches {
+            results.replace(MatchResults {
+                selection: selection.to_string(),
+                matches: compute_matches(selection, &self.aliases, group),
+                group,
+            });
         };
-        let (padding_left, padding_top) = term_window.padding_left_top();
-        let border = term_window.get_os_border();
-        let top_pixel_y = top_bar_height + padding_top + border.top.get() as f32;
+        let matches = results.as_ref().unwrap();
 
         let label = match group {
             CharSelectGroup::RecentlyUsed => "Recent",
@@ -421,26 +431,59 @@ impl CharSelector {
             CharSelectGroup::ShortCodes => "Short Codes",
         };
 
-        let mut elements = vec![Element::new(
-            &font,
-            ElementContent::Text(format!("{label}: {selection}_")),
-        )
-        .colors(ElementColors {
-            border: BorderColor::default(),
-            bg: LinearRgba::TRANSPARENT.into(),
-            text: term_window.config.char_select_fg_color.to_linear().into(),
-        })
-        .display(DisplayType::Block)];
-
+        let mut rows = Vec::new();
         for (display_idx, alias) in matches
             .matches
             .iter()
-            .map(|&idx| &aliases[idx])
+            .map(|&idx| &self.aliases[idx])
             .enumerate()
-            .skip(top_row)
+            .skip(*self.top_row.borrow())
             .take(max_rows_on_screen)
         {
-            let (bg, text) = if display_idx == selected_row {
+            rows.push((
+                format!(
+                    "{} {} ({})",
+                    alias.glyph(),
+                    alias.name(),
+                    alias.codepoints()
+                ),
+                display_idx == *self.selected_row.borrow(),
+            ));
+        }
+        Ok(CharacterView {
+            heading: format!("{label}: {selection}_"),
+            rows,
+        })
+    }
+
+    pub(super) fn compute(
+        term_window: &mut TermWindow,
+        model: &CharacterView,
+    ) -> anyhow::Result<Vec<ComputedElement>> {
+        let font = term_window.fonts.char_select_font()?;
+        let metrics = RenderMetrics::with_font_metrics(&font.metrics());
+
+        let top_bar_height = if term_window.show_tab_bar && !term_window.config.tab_bar_at_bottom {
+            term_window.tab_bar_pixel_height().unwrap()
+        } else {
+            0.
+        };
+        let (padding_left, padding_top) = term_window.padding_left_top();
+        let border = term_window.get_os_border();
+        let top_pixel_y = top_bar_height + padding_top + border.top.get() as f32;
+
+        let mut elements = vec![
+            Element::new(&font, ElementContent::Text(model.heading.clone()))
+                .colors(ElementColors {
+                    border: BorderColor::default(),
+                    bg: LinearRgba::TRANSPARENT.into(),
+                    text: term_window.config.char_select_fg_color.to_linear().into(),
+                })
+                .display(DisplayType::Block),
+        ];
+
+        for (label, selected) in &model.rows {
+            let (bg, text) = if *selected {
                 (
                     term_window.config.char_select_fg_color.to_linear().into(),
                     term_window.config.char_select_bg_color.to_linear().into(),
@@ -452,27 +495,19 @@ impl CharSelector {
                 )
             };
             elements.push(
-                Element::new(
-                    &font,
-                    ElementContent::Text(format!(
-                        "{} {} ({})",
-                        alias.glyph(),
-                        alias.name(),
-                        alias.codepoints()
-                    )),
-                )
-                .colors(ElementColors {
-                    border: BorderColor::default(),
-                    bg,
-                    text,
-                })
-                .padding(BoxDimension {
-                    left: Dimension::Cells(0.25),
-                    right: Dimension::Cells(0.25),
-                    top: Dimension::Cells(0.),
-                    bottom: Dimension::Cells(0.),
-                })
-                .display(DisplayType::Block),
+                Element::new(&font, ElementContent::Text(label.clone()))
+                    .colors(ElementColors {
+                        border: BorderColor::default(),
+                        bg,
+                        text,
+                    })
+                    .padding(BoxDimension {
+                        left: Dimension::Cells(0.25),
+                        right: Dimension::Cells(0.25),
+                        top: Dimension::Cells(0.),
+                        bottom: Dimension::Cells(0.),
+                    })
+                    .display(DisplayType::Block),
             );
         }
 
@@ -707,49 +742,10 @@ impl Modal for CharSelector {
         &self,
         term_window: &mut TermWindow,
     ) -> anyhow::Result<Ref<'_, [ComputedElement]>> {
-        let selection = self.selection.borrow();
-        let selection = selection.as_str();
-
-        let group = *self.group.borrow();
-
-        let mut results = self.matches.borrow_mut();
-
-        let font = term_window
-            .fonts
-            .char_select_font()
-            .expect("to resolve char selection font");
-        let metrics = RenderMetrics::with_font_metrics(&font.metrics());
-
-        let max_rows_on_screen = ((term_window.dimensions.pixel_height * 8 / 10)
-            / metrics.cell_size.height as usize)
-            - 2;
-        *self.max_rows_on_screen.borrow_mut() = max_rows_on_screen;
-
-        let rebuild_matches = results
-            .as_ref()
-            .map(|m| m.selection != selection || m.group != group)
-            .unwrap_or(true);
-        if rebuild_matches {
-            results.replace(MatchResults {
-                selection: selection.to_string(),
-                matches: compute_matches(selection, &self.aliases, group),
-                group,
-            });
-        };
-        let matches = results.as_ref().unwrap();
-
         if self.element.borrow().is_none() {
-            let element = Self::compute(
-                term_window,
-                selection,
-                group,
-                &self.aliases,
-                matches,
-                max_rows_on_screen,
-                *self.selected_row.borrow(),
-                *self.top_row.borrow(),
-            )?;
-            self.element.borrow_mut().replace(element);
+            let model = self.presentation(term_window)?;
+            let elements = Self::compute(term_window, &model)?;
+            self.element.borrow_mut().replace(elements);
         }
         Ok(Ref::map(self.element.borrow(), |v| {
             v.as_ref().unwrap().as_slice()

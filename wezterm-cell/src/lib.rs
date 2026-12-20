@@ -391,6 +391,16 @@ impl CellAttributes {
         self.deallocate_fat_attributes_if_none();
     }
 
+    /// Restore an attachment in the order supplied by the sender. A fresh
+    /// placement may be inserted anywhere among equal z-indices, but doing
+    /// that during reconstruction can change which image is visible.
+    pub fn restore_image(&mut self, image: Box<ImageCell>) {
+        self.allocate_fat_attributes();
+        let stack = &mut self.fat.as_mut().unwrap().image;
+        let index = stack.partition_point(|prior| prior.z_index() <= image.z_index());
+        stack.insert(index, image);
+    }
+
     /// Add an image attachement, preserving any existing attachments.
     /// The list of images is maintained in z-index order
     pub fn attach_image(&mut self, image: Box<ImageCell>) -> &mut Self {

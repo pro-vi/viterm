@@ -288,6 +288,15 @@ struct CachedFonts {
     meta: Rc<LoadedFont>,
 }
 
+/// Both the card and its optional action refer to the card that was
+/// painted, even if a filter change reuses the same screen rectangle.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
+pub struct CardHit {
+    display_idx: usize,
+    card_idx: usize,
+}
+
 pub struct CardGridModal {
     pub(super) origin: Option<super::InteractionToken>,
     opts: CardGridOptions,
@@ -374,6 +383,138 @@ fn compute_card_matches(query: &str, cards: &[CardGridCard]) -> Vec<usize> {
 
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     scored.into_iter().map(|(_, idx)| idx).collect()
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct CardGridView {
+    style_and_cards: super::scene::Setting,
+    query: String,
+    filter_active: bool,
+    indices: Vec<usize>,
+    selected: usize,
+    page: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl CardGridModal {
+    pub(super) fn presentation(&self) -> CardGridView {
+        self.ensure_matches();
+        let mut opts = self.opts.clone();
+        opts.action = KeyAssignment::Nop;
+        opts.keys.clear();
+        opts.initial_selected_id = None;
+        opts.initial_query = None;
+        for card in &mut opts.cards {
+            card.id.clear();
+            card.search_text = None;
+            if let Some(id) = &mut card.action_id {
+                id.clear();
+            }
+        }
+        for action in &mut opts.header_actions {
+            action.id.clear();
+        }
+        for item in &mut opts.dock_items {
+            item.id.clear();
+        }
+        let matches = self.matches.borrow();
+        let matches = matches.as_ref().expect("matches prepared above");
+        CardGridView {
+            style_and_cards: opts.to_dynamic().into(),
+            query: matches.query.clone(),
+            filter_active: *self.filter_active.borrow(),
+            indices: matches.indices.clone(),
+            selected: *self.selected.borrow(),
+            page: *self.page.borrow(),
+        }
+    }
+
+    pub(super) fn measurements(&self) -> (usize, usize, usize) {
+        (
+            *self.cols_on_screen.borrow(),
+            *self.per_page_on_screen.borrow(),
+            *self.page.borrow(),
+        )
+    }
+
+    pub(super) fn set_measurements(&self, cols: usize, per_page: usize, page: usize) {
+        *self.cols_on_screen.borrow_mut() = cols;
+        *self.per_page_on_screen.borrow_mut() = per_page;
+        *self.page.borrow_mut() = page;
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl CardGridView {
+    pub(super) fn check_measurements(&self, cols: usize, per_page: usize, page: usize) -> bool {
+        cols > 0
+            && per_page > 0
+            && self.selected / per_page == page
+            && self.selected < self.indices.len().max(1)
+    }
+
+    pub(super) fn install(&self, term: &TermWindow, same_panel: bool) -> anyhow::Result<()> {
+        let current = term.get_modal();
+        if let Some(grid) = current
+            .as_ref()
+            .filter(|_| same_panel)
+            .and_then(|m| m.downcast_ref::<CardGridModal>())
+        {
+            let changed = *grid.query.borrow() != self.query
+                || *grid.filter_active.borrow() != self.filter_active
+                || *grid.selected.borrow() != self.selected
+                || *grid.page.borrow() != self.page
+                || grid
+                    .matches
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|m| m.indices != self.indices);
+            if changed {
+                grid.element.borrow_mut().take();
+                *grid.query.borrow_mut() = self.query.clone();
+                *grid.filter_active.borrow_mut() = self.filter_active;
+                *grid.selected.borrow_mut() = self.selected;
+                *grid.page.borrow_mut() = self.page;
+                grid.matches.borrow_mut().replace(MatchCache {
+                    query: self.query.clone(),
+                    indices: self.indices.clone(),
+                });
+            }
+            return Ok(());
+        }
+        let opts: CardGridOptions = super::scene::resolve_display(&self.style_and_cards)?;
+        anyhow::ensure!(
+            matches!(opts.action, KeyAssignment::Nop) && opts.keys.is_empty(),
+            "unexpected card actions"
+        );
+        anyhow::ensure!(
+            self.selected < self.indices.len().max(1)
+                && self.page <= self.selected
+                && self.indices.len() <= opts.cards.len()
+                && self.indices.iter().all(|&i| i < opts.cards.len()),
+            "invalid card selection"
+        );
+        let per_page = opts.style.max_cards_per_page.unwrap_or(6).max(1);
+        let cols = opts.style.columns.unwrap_or(3).clamp(1, 4);
+        term.set_modal(Rc::new(CardGridModal {
+            origin: None,
+            opts,
+            query: RefCell::new(self.query.clone()),
+            filter_active: RefCell::new(self.filter_active),
+            matches: RefCell::new(Some(MatchCache {
+                query: self.query.clone(),
+                indices: self.indices.clone(),
+            })),
+            selected: RefCell::new(self.selected),
+            page: RefCell::new(self.page),
+            cols_on_screen: RefCell::new(cols),
+            per_page_on_screen: RefCell::new(per_page),
+            element: RefCell::new(None),
+            fonts: RefCell::new(None),
+        }));
+        Ok(())
+    }
 }
 
 impl CardGridModal {
@@ -522,6 +663,18 @@ impl CardGridModal {
         }
     }
 
+    fn current_hit(&self, hit: CardHit) -> bool {
+        self.ensure_matches();
+        let per_page = (*self.per_page_on_screen.borrow()).max(1);
+        hit.display_idx / per_page == *self.page.borrow()
+            && self
+                .matches
+                .borrow()
+                .as_ref()
+                .and_then(|m| m.indices.get(hit.display_idx))
+                == Some(&hit.card_idx)
+    }
+
     fn card_result(&self, display_idx: usize) -> Option<(CardGridResult, bool)> {
         self.ensure_matches();
         let matches = self.matches.borrow();
@@ -582,14 +735,20 @@ impl CardGridModal {
         })
     }
 
-    pub fn activate_card(&self, display_idx: usize, term_window: &mut TermWindow) {
-        if let Some((result, keep_open)) = self.card_result(display_idx) {
+    pub fn activate_card(&self, hit: CardHit, term_window: &mut TermWindow) {
+        if !self.current_hit(hit) {
+            return;
+        }
+        if let Some((result, keep_open)) = self.card_result(hit.display_idx) {
             self.dispatch_result(result, keep_open, term_window);
         }
     }
 
-    pub fn activate_card_action(&self, display_idx: usize, term_window: &mut TermWindow) {
-        if let Some((result, keep_open)) = self.card_action_result(display_idx) {
+    pub fn activate_card_action(&self, hit: CardHit, term_window: &mut TermWindow) {
+        if !self.current_hit(hit) {
+            return;
+        }
+        if let Some((result, keep_open)) = self.card_action_result(hit.display_idx) {
             self.dispatch_result(result, keep_open, term_window);
         }
     }
@@ -1818,7 +1977,10 @@ impl CardGridModal {
                     r_lc,
                     r_dw,
                     r_dc,
-                    Some(UIItemType::CardGridCard(display_idx)),
+                    Some(UIItemType::CardGridCard(CardHit {
+                        display_idx,
+                        card_idx,
+                    })),
                 )?;
 
                 if card.is_toggle {
@@ -2155,7 +2317,10 @@ impl CardGridModal {
                         None,
                         0.0,
                         None,
-                        Some(UIItemType::CardGridCardAction(display_idx)),
+                        Some(UIItemType::CardGridCardAction(CardHit {
+                            display_idx,
+                            card_idx,
+                        })),
                     )?;
                     let mut tx = ax + pt(4.0);
                     if let Some(mut k) = kel.take() {
@@ -3098,7 +3263,10 @@ impl CardGridModal {
                     None,
                     0.0,
                     None,
-                    Some(UIItemType::CardGridCard(display_idx)),
+                    Some(UIItemType::CardGridCard(CardHit {
+                        display_idx,
+                        card_idx,
+                    })),
                 )?;
 
                 // Optional top accent stripe on active / highlighted cards.
@@ -3474,7 +3642,10 @@ impl CardGridModal {
                         None,
                         0.0,
                         None,
-                        Some(UIItemType::CardGridCardAction(display_idx)),
+                        Some(UIItemType::CardGridCardAction(CardHit {
+                            display_idx,
+                            card_idx,
+                        })),
                     )?;
                     ael.translate(euclid::vec2(ab_x + pt(8.0), 0.0));
                     inner_elems.push(ael);
@@ -4156,6 +4327,60 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_later_page_retains_its_original_choice_and_filter() {
+        let mut opts = sample_opts(
+            (0..5)
+                .map(|n| sample_card(&n.to_string(), "same", None))
+                .collect(),
+        );
+        opts.style.max_cards_per_page = Some(2);
+        opts.initial_selected_id = Some("4".into());
+        opts.initial_filter_active = true;
+        let live = CardGridModal::new(opts).unwrap();
+        let view = live.presentation();
+        assert!(view.filter_active);
+        assert_eq!(view.selected, 4);
+        assert_eq!(view.page, 2);
+        assert!(view.check_measurements(1, 2, 2));
+        assert!(!view.check_measurements(1, 2, 1));
+        let received: CardGridOptions =
+            super::super::scene::resolve_display(&view.style_and_cards).unwrap();
+        assert_eq!(received.action, KeyAssignment::Nop);
+        assert!(received
+            .cards
+            .iter()
+            .all(|card| card.id.is_empty() && card.search_text.is_none()));
+        assert_eq!(live.card_result(4).unwrap().0.id.as_deref(), Some("4"));
+    }
+
+    #[test]
+    fn removing_a_filter_cannot_redirect_a_click_to_the_new_first_card() {
+        let mut opts = sample_opts(vec![
+            sample_card("north", "North", None),
+            sample_card("west", "West", None),
+        ]);
+        opts.style.max_cards_per_page = Some(1);
+        let grid = CardGridModal::new(opts).unwrap();
+        assert!(grid.paste_text_pure("west"));
+        let hit = CardHit {
+            display_idx: 0,
+            card_idx: 1,
+        };
+        assert!(grid.current_hit(hit));
+        grid.handle_key_pure(KeyCode::Escape, KeyModifiers::NONE);
+        assert!(!grid.current_hit(hit));
+        assert!(grid.current_hit(CardHit {
+            display_idx: 0,
+            card_idx: 0
+        }));
+        assert!(!grid.current_hit(CardHit {
+            display_idx: 1,
+            card_idx: 1
+        }));
     }
 
     #[test]

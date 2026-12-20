@@ -13,6 +13,13 @@ use mux::Mux;
 use std::cell::{Ref, RefCell};
 use wezterm_term::{KeyCode, KeyModifiers, MouseEvent};
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct PaneLabels {
+    targets: Vec<mux::pane::PaneId>,
+    labels: Vec<String>,
+    show_pane_ids: bool,
+}
+
 pub struct PaneSelector {
     element: RefCell<Option<Vec<ComputedElement>>>,
     labels: Vec<String>,
@@ -57,16 +64,25 @@ impl PaneSelector {
         }
     }
 
-    fn compute(
+    pub(super) fn presentation(&self) -> PaneLabels {
+        PaneLabels {
+            targets: self.targets.clone(),
+            labels: self.labels.clone(),
+            show_pane_ids: self.show_pane_ids,
+        }
+    }
+
+    pub(super) fn compute(
         term_window: &mut TermWindow,
-        targets: &[mux::pane::PaneId],
-        labels: &[String],
-        show_pane_ids: bool,
+        model: &PaneLabels,
+        panes: &[mux::tab::PositionedPane],
     ) -> anyhow::Result<Vec<ComputedElement>> {
-        let font = term_window
-            .fonts
-            .pane_select_font()
-            .expect("to resolve pane selection font");
+        let PaneLabels {
+            targets,
+            labels,
+            show_pane_ids,
+        } = model;
+        let font = term_window.fonts.pane_select_font()?;
         let metrics = RenderMetrics::with_font_metrics(&font.metrics());
 
         let top_bar_height = if term_window.show_tab_bar && !term_window.config.tab_bar_at_bottom {
@@ -78,8 +94,6 @@ impl PaneSelector {
         let border = term_window.get_os_border();
         let top_pixel_y = top_bar_height + padding_top + border.top.get() as f32;
 
-        let panes = term_window.get_panes_to_render();
-
         let mut elements = vec![];
         for pos in panes {
             let Some(label) = targets
@@ -89,7 +103,7 @@ impl PaneSelector {
             else {
                 continue;
             };
-            let caption = if show_pane_ids {
+            let caption = if *show_pane_ids {
                 format!("{}: {}", label, pos.pane.pane_id())
             } else {
                 label.clone()
@@ -310,8 +324,8 @@ impl Modal for PaneSelector {
         term_window: &mut TermWindow,
     ) -> anyhow::Result<Ref<'_, [ComputedElement]>> {
         if self.element.borrow().is_none() {
-            let element =
-                Self::compute(term_window, &self.targets, &self.labels, self.show_pane_ids)?;
+            let panes = term_window.get_panes_to_render();
+            let element = Self::compute(term_window, &self.presentation(), &panes)?;
             self.element.borrow_mut().replace(element);
         }
         Ok(Ref::map(self.element.borrow(), |v| {

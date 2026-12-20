@@ -17,19 +17,29 @@ use wezterm_term::{Line, Progress};
 use window::{IntegratedTitleButton, IntegratedTitleButtonAlignment, IntegratedTitleButtonStyle};
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 pub struct TabBarState {
+    // The displayed order may already differ from a newer mux update.
+    // Keep its identity map in the host alongside the hit rectangles.
+    #[cfg_attr(target_os = "macos", serde(skip))]
+    pub(crate) tab_ids: std::sync::Arc<[mux::tab::TabId]>,
     line: Line,
     items: Vec<TabEntry>,
     /// The groups folded into one item each, indexed by
     /// `TabBarItem::TabGroup::group_idx`.
     folded: Vec<FoldedTabGroup>,
+    /// Index in the same tab list that supplied the group's members. Reading
+    /// the mux again during layout could pair a new index with old titles.
+    pub(crate) active_member_index: Option<usize>,
     /// When a tab shows the built-in indeterminate progress spinner, the instant
     /// at which the tab bar should be rebuilt to advance to the next frame;
     /// None when no spinner is visible.
+    #[cfg_attr(target_os = "macos", serde(skip))]
     next_progress_frame_due: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 pub enum TabBarItem {
     None,
     /// The left status area of the given tab bar row, counting from 0.
@@ -100,6 +110,7 @@ pub fn tab_number(tab_index: usize, zero_based: bool) -> usize {
 /// The parts of a folded group's text: its tab numbers, its label, its marks
 /// (each a tab number and a glyph) and its busy text.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 pub struct GroupTitle {
     pub prefix: String,
     pub label: String,
@@ -168,6 +179,7 @@ fn shorten(label: &str, cells: usize) -> String {
 /// A group drawn as one item: the tabs it holds, in tab order, each with the
 /// title it would have in the bar.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 pub struct FoldedTabGroup {
     pub tabs: Range<usize>,
     /// The ids of the tabs in `tabs`, which name the group while tabs move.
@@ -405,6 +417,7 @@ fn group_title(
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 pub struct TabEntry {
     pub item: TabBarItem,
     pub title: Line,
@@ -671,6 +684,7 @@ fn is_tab_hover(mouse_x: Option<usize>, x: usize, tab_title_len: usize) -> bool 
 impl TabBarState {
     pub fn default() -> Self {
         Self {
+            tab_ids: Default::default(),
             line: Line::with_width(1, SEQ_ZERO),
             items: vec![TabEntry {
                 item: TabBarItem::None,
@@ -679,8 +693,13 @@ impl TabBarState {
                 width: 1,
             }],
             folded: vec![],
+            active_member_index: None,
             next_progress_frame_due: None,
         }
+    }
+
+    pub(crate) fn group_members(&self) -> impl Iterator<Item = (usize, &[TabId])> {
+        self.folded.iter().map(|g| (g.tabs.start, g.ids.as_slice()))
     }
 
     pub fn folded(&self) -> &[FoldedTabGroup] {
@@ -1249,9 +1268,14 @@ impl TabBarState {
         }
 
         Self {
+            tab_ids: tab_info.iter().map(|tab| tab.tab_id).collect(),
             line,
             items,
             folded,
+            active_member_index: tab_info
+                .iter()
+                .find(|tab| tab.is_active)
+                .map(|tab| tab.tab_index),
             next_progress_frame_due: has_indeterminate_progress.then(next_spinner_frame_due),
         }
     }
@@ -1664,6 +1688,41 @@ mod test {
             .title
             .visible_cells()
             .all(|cell| cell.attrs().background() == ColorAttribute::Default));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folded_group_renders_with_the_active_index_of_its_own_tab_list() {
+        config::designate_this_as_the_main_thread();
+        let config = ConfigHandle::default_config();
+        let tabs: Vec<TabInformation> = (0..4).map(|i| tab(101 + i, i as usize, i == 2)).collect();
+        let mut group = spec(&[102, 103, 104], "tools");
+        group.strips = vec!["#105090".parse().unwrap()];
+        group.marks = vec![TabGroupMark {
+            tab: 103,
+            glyph: "◆".into(),
+        }];
+        let bar = TabBarState::new(
+            200,
+            None,
+            &tabs,
+            &[],
+            None,
+            &config,
+            &[],
+            &[],
+            &[group],
+            false,
+        );
+        let encoded = serde_json::to_vec(&bar.folded()[0]).unwrap();
+        let recovered: FoldedTabGroup = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(recovered, bar.folded()[0]);
+        let active: Vec<_> = recovered
+            .entries(bar.active_member_index)
+            .into_iter()
+            .filter_map(|(idx, active, _)| active.then_some(idx))
+            .collect();
+        assert_eq!(active, vec![2]);
     }
 
     #[test]

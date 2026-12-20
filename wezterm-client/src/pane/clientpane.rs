@@ -547,6 +547,17 @@ impl Pane for ClientPane {
         mux::pane::impl_for_each_logical_line_via_get_logical_lines(self, lines, for_line);
     }
 
+    fn has_current_lines(
+        &self,
+        lines: Range<StableRowIndex>,
+        seqno: termwiz::surface::SequenceNo,
+        images: mux::pane::ImageRequirement,
+    ) -> bool {
+        self.renderable
+            .lock()
+            .has_current_lines(lines, seqno, images)
+    }
+
     fn prepare_scrollback(&self, lines: Range<StableRowIndex>) -> bool {
         self.renderable.lock().prepare_scrollback(lines)
     }

@@ -683,6 +683,10 @@ impl Pane for QuickSelectOverlay {
         dirty.intersection_with_range(lines)
     }
 
+    fn apply_hyperlinks(&self, lines: Range<StableRowIndex>, rules: &[termwiz::hyperlink::Rule]) {
+        self.delegate.apply_hyperlinks(lines, rules);
+    }
+
     fn for_each_logical_line_in_stable_range_mut(
         &self,
         lines: Range<StableRowIndex>,
@@ -823,6 +827,15 @@ impl Pane for QuickSelectOverlay {
                 self.with_lines.with_lines_mut(first_row, &mut overlay_refs);
             }
         }
+    }
+
+    fn has_current_lines(
+        &self,
+        lines: Range<StableRowIndex>,
+        seqno: termwiz::surface::SequenceNo,
+        images: mux::pane::ImageRequirement,
+    ) -> bool {
+        self.delegate.has_current_lines(lines, seqno, images)
     }
 
     fn prepare_scrollback(&self, lines: Range<StableRowIndex>) -> bool {
@@ -1056,7 +1069,6 @@ impl QuickSelectRenderable {
 
         self.results.clear();
         self.targets.clear();
-        self.by_label.clear();
         self.by_line.clear();
         self.by_label.clear();
         self.result_pos.take();

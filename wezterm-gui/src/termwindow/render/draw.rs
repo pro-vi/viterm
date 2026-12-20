@@ -44,10 +44,22 @@ impl crate::TermWindow {
     }
 
     fn call_draw_webgpu(&mut self) -> anyhow::Result<()> {
+        let webgpu = self.webgpu.as_ref().unwrap();
+        let output = webgpu
+            .surface
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing presentation surface"))?
+            .get_current_texture()?;
+        self.draw_into(&output.texture)?;
+        output.present();
+        Ok(())
+    }
+
+    pub(crate) fn draw_into(&mut self, target: &wgpu::Texture) -> anyhow::Result<()> {
         use crate::termwindow::webgpu::WebGpuTexture;
 
         let pane_uniforms = self.pane_shader_uniforms();
-        let webgpu = self.webgpu.as_mut().unwrap();
+        let webgpu = self.webgpu.as_ref().unwrap();
         let render_state = self.render_state.as_ref().unwrap();
 
         let has_postprocess = webgpu.has_postprocess();
@@ -62,10 +74,7 @@ impl crate::TermWindow {
             webgpu.ensure_intermediate_texture(width, height);
         }
 
-        let output = webgpu.surface.get_current_texture()?;
-        let surface_view = output
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let surface_view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
         // Choose render target: intermediate texture if post-processing, otherwise surface
         let intermediate_texture = webgpu.postprocess_intermediate_texture.borrow();
@@ -234,7 +243,6 @@ impl crate::TermWindow {
 
         // submit will accept anything that implements IntoIter
         webgpu.queue.submit(std::iter::once(encoder.finish()));
-        output.present();
 
         Ok(())
     }

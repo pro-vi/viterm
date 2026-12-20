@@ -100,7 +100,7 @@ impl KeyTableState {
         input_map: &InputMap,
         key: &KeyCode,
         mods: Modifiers,
-        only_key_bindings: OnlyKeyBindings,
+        lookup: KeyLookup,
     ) -> Option<(KeyTableEntry, Option<String>)> {
         while self.process_expiration() {}
 
@@ -127,7 +127,7 @@ impl KeyTableState {
                 // If we've passed the key-bindings-only phase, then we want
                 // to prevent the default action of passing the key through.
                 // Prior to that, we mustn't prevent subsequent phases.
-                if only_key_bindings == OnlyKeyBindings::No {
+                if lookup != KeyLookup::BindingsOnly {
                     result = Some((
                         KeyTableEntry {
                             action: KeyAssignment::Nop,
@@ -174,7 +174,7 @@ impl KeyTableState {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Key {
     Code(::termwiz::input::KeyCode),
     Composed(String),
@@ -182,9 +182,11 @@ pub enum Key {
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
-enum OnlyKeyBindings {
-    Yes,
-    No,
+enum KeyLookup {
+    BindingsOnly,
+    Full,
+    // Window shortcuts and the leader were already processed at arrival.
+    Overlay,
 }
 
 impl super::TermWindow {
@@ -213,21 +215,23 @@ impl super::TermWindow {
         pane: &Arc<dyn Pane>,
         keycode: &KeyCode,
         mods: Modifiers,
-        only_key_bindings: OnlyKeyBindings,
+        lookup: KeyLookup,
     ) -> Option<(KeyTableEntry, Option<String>)> {
         if let Some(overlay) = self.pane_state(pane.pane_id()).overlay.as_mut() {
-            if let Some((entry, table_name)) = overlay.key_table_state.lookup_key(
-                &self.input_map,
-                keycode,
-                mods,
-                only_key_bindings,
-            ) {
+            if let Some((entry, table_name)) =
+                overlay
+                    .key_table_state
+                    .lookup_key(&self.input_map, keycode, mods, lookup)
+            {
                 return Some((entry, table_name.map(|s| s.to_string())));
             }
         }
+        if lookup == KeyLookup::Overlay {
+            return None;
+        }
         if let Some((entry, table_name)) =
             self.key_table_state
-                .lookup_key(&self.input_map, keycode, mods, only_key_bindings)
+                .lookup_key(&self.input_map, keycode, mods, lookup)
         {
             return Some((entry, table_name.map(|s| s.to_string())));
         }
@@ -244,11 +248,11 @@ impl super::TermWindow {
         raw_modifiers: Modifiers,
         leader_active: bool,
         leader_mod: Modifiers,
-        only_key_bindings: OnlyKeyBindings,
+        lookup: KeyLookup,
         is_down: bool,
         key_event: Option<&KeyEvent>,
     ) -> bool {
-        if is_down && !leader_active {
+        if is_down && !leader_active && lookup != KeyLookup::Overlay {
             // Check to see if this key-press is the leader activating
             if let Some(duration) = self.input_map.is_leader(&keycode, raw_modifiers) {
                 // Yes; record its expiration
@@ -269,7 +273,7 @@ impl super::TermWindow {
         }
 
         if is_down {
-            if only_key_bindings == OnlyKeyBindings::No {
+            if lookup != KeyLookup::BindingsOnly {
                 if let Some(modal) = self.get_modal() {
                     if let Key::Code(term_key) = self.win_key_code_to_termwiz_key_code(keycode) {
                         match modal.key_down(term_key, raw_modifiers.remove_positional_mods(), self)
@@ -285,12 +289,9 @@ impl super::TermWindow {
                 }
             }
 
-            if let Some((entry, table_name)) = self.lookup_key(
-                pane,
-                &keycode,
-                raw_modifiers | leader_mod,
-                only_key_bindings,
-            ) {
+            if let Some((entry, table_name)) =
+                self.lookup_key(pane, &keycode, raw_modifiers | leader_mod, lookup)
+            {
                 if self.config.debug_key_events {
                     log::info!(
                         "{}{:?} {:?} -> perform {:?}",
@@ -304,8 +305,10 @@ impl super::TermWindow {
                     );
                 }
 
-                self.key_table_state.did_process_key();
-                let handled = match self.perform_key_assignment(&pane, &entry.action) {
+                if lookup != KeyLookup::Overlay {
+                    self.key_table_state.did_process_key();
+                }
+                let handled = match self.perform_shortcut(&pane, &entry.action) {
                     Ok(PerformAssignmentResult::Handled) => true,
                     Err(_) => true,
                     Ok(_) => false,
@@ -327,13 +330,7 @@ impl super::TermWindow {
 
         // While the leader modifier is active, only registered
         // keybindings are recognized.
-        let only_key_bindings = match (only_key_bindings, leader_active) {
-            (OnlyKeyBindings::Yes, _) => OnlyKeyBindings::Yes,
-            (_, true) => OnlyKeyBindings::Yes,
-            _ => OnlyKeyBindings::No,
-        };
-
-        if only_key_bindings == OnlyKeyBindings::No {
+        if lookup == KeyLookup::Full && !leader_active {
             let config = &self.config;
 
             // This is a bit ugly.
@@ -358,6 +355,12 @@ impl super::TermWindow {
 
             if bypass_compose {
                 if let Key::Code(term_key) = self.win_key_code_to_termwiz_key_code(keycode) {
+                    #[cfg(target_os = "macos")]
+                    if key_event.is_some_and(|event| {
+                        crate::window_host::defer_key(self, event, &Key::Code(term_key))
+                    }) {
+                        return true;
+                    }
                     let tw_raw_modifiers = raw_modifiers;
 
                     let mut did_encode = false;
@@ -480,7 +483,7 @@ impl super::TermWindow {
                 key.modifiers,
                 leader_active,
                 leader_mod,
-                OnlyKeyBindings::Yes,
+                KeyLookup::BindingsOnly,
                 key.key_is_down,
                 None,
             ) {
@@ -501,7 +504,7 @@ impl super::TermWindow {
             key.modifiers,
             leader_active,
             leader_mod,
-            OnlyKeyBindings::Yes,
+            KeyLookup::BindingsOnly,
             key.key_is_down,
             None,
         ) {
@@ -522,7 +525,7 @@ impl super::TermWindow {
             key.modifiers,
             leader_active,
             leader_mod,
-            OnlyKeyBindings::Yes,
+            KeyLookup::BindingsOnly,
             key.key_is_down,
             None,
         ) {
@@ -600,6 +603,18 @@ impl super::TermWindow {
     }
 
     pub fn key_event_impl(&mut self, window_key: KeyEvent, context: &dyn WindowOps) {
+        self.dispatch_key_event(window_key, context, None);
+    }
+
+    // A deferred key already passed window-level lookup. Only the new
+    // recipient's bindings can still claim it. A leader or window key
+    // table activated since then belongs to later input.
+    pub(crate) fn dispatch_key_event(
+        &mut self,
+        window_key: KeyEvent,
+        context: &dyn WindowOps,
+        deferred: Option<Key>,
+    ) {
         let pane = match self.get_active_pane_or_overlay() {
             Some(pane) => pane,
             None => return,
@@ -608,12 +623,18 @@ impl super::TermWindow {
         // The leader key is a kind of modal modifier key.
         // It is allowed to be active for up to the leader timeout duration,
         // after which it auto-deactivates.
-        let (leader_active, leader_mod) = if self.leader_is_active_mut() {
-            // Currently active
-            (true, Modifiers::LEADER)
+        let lookup = if deferred.is_some() {
+            KeyLookup::Overlay
         } else {
-            (false, Modifiers::NONE)
+            KeyLookup::Full
         };
+        let (leader_active, leader_mod) =
+            if lookup == KeyLookup::Full && self.leader_is_active_mut() {
+                // Currently active
+                (true, Modifiers::LEADER)
+            } else {
+                (false, Modifiers::NONE)
+            };
 
         if self.config.debug_key_events {
             log::info!(
@@ -638,7 +659,7 @@ impl super::TermWindow {
             window_key.modifiers,
             leader_active,
             leader_mod,
-            OnlyKeyBindings::No,
+            lookup,
             window_key.key_is_down,
             Some(&window_key),
         ) {
@@ -648,15 +669,16 @@ impl super::TermWindow {
         // If we get here, then none of the keys matched
         // any key table rules. Therefore, we should pop all `until_unknown`
         // entries from the stack.
-        if window_key.key_is_down {
+        if lookup == KeyLookup::Full && window_key.key_is_down {
             self.key_table_state.pop_until_unknown();
         }
 
-        let key = self.win_key_code_to_termwiz_key_code(&window_key.key);
+        let key =
+            deferred.unwrap_or_else(|| self.win_key_code_to_termwiz_key_code(&window_key.key));
 
         match key {
             Key::Code(key) => {
-                if window_key.key_is_down && !key.is_modifier() {
+                if lookup == KeyLookup::Full && window_key.key_is_down && !key.is_modifier() {
                     if leader_active {
                         // Leader was pressed and this non-modifier keypress isn't
                         // a registered key binding; swallow this event and cancel
@@ -673,6 +695,57 @@ impl super::TermWindow {
                     }
                 }
 
+                self.submit_terminal_key(pane, context, window_key, Key::Code(key));
+            }
+            Key::Composed(s) => {
+                if !window_key.key_is_down {
+                    return;
+                }
+                if leader_active {
+                    // Leader was pressed and this non-modifier keypress isn't
+                    // a registered key binding; swallow this event and cancel
+                    // the leader modifier.
+                    self.leader_done();
+                    return;
+                }
+                if let Some(modal) = self.get_modal() {
+                    if modal.composed_text(&s, self) {
+                        return;
+                    }
+                }
+                if lookup == KeyLookup::Full {
+                    self.key_table_state.did_process_key();
+                }
+                self.submit_terminal_key(pane, context, window_key, Key::Composed(s));
+            }
+            Key::None => {}
+        }
+    }
+
+    fn submit_terminal_key(
+        &mut self,
+        pane: Arc<dyn Pane>,
+        context: &dyn WindowOps,
+        event: KeyEvent,
+        key: Key,
+    ) {
+        #[cfg(target_os = "macos")]
+        if crate::window_host::defer_key(self, &event, &key) {
+            return;
+        }
+        self.send_terminal_key(pane, context, event, key);
+    }
+
+    pub(crate) fn send_terminal_key(
+        &mut self,
+        pane: Arc<dyn Pane>,
+        context: &dyn WindowOps,
+        window_key: KeyEvent,
+        key: Key,
+    ) {
+        let modifiers = window_key.modifiers;
+        match key {
+            Key::Code(key) => {
                 let res = if let Some(encoded) = self.encode_win32_input(&pane, &window_key) {
                     if self.config.debug_key_events {
                         log::info!("win32: Encoded input as {:?}", encoded);
@@ -726,22 +799,6 @@ impl super::TermWindow {
                 }
             }
             Key::Composed(s) => {
-                if !window_key.key_is_down {
-                    return;
-                }
-                if leader_active {
-                    // Leader was pressed and this non-modifier keypress isn't
-                    // a registered key binding; swallow this event and cancel
-                    // the leader modifier.
-                    self.leader_done();
-                    return;
-                }
-                if let Some(modal) = self.get_modal() {
-                    if modal.composed_text(&s, self) {
-                        return;
-                    }
-                }
-                self.key_table_state.did_process_key();
                 if self.config.debug_key_events {
                     log::info!("send to pane string={:?}", s);
                 }

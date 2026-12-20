@@ -557,6 +557,17 @@ impl portable_pty::ChildKiller for FailedProcessSpawn {
     }
 }
 
+// A remote client can still own local commands. The GUI taking its final
+// retirement snapshot must exclude starts until the supervisor releases
+// that snapshot. Only local PTY creation waits, never the GUI event loop.
+#[cfg(target_os = "macos")]
+static LOCAL_SPAWN: smol::lock::RwLock<()> = smol::lock::RwLock::new(());
+
+#[cfg(target_os = "macos")]
+pub fn reserve_local_spawns() -> Option<smol::lock::RwLockWriteGuard<'static, ()>> {
+    LOCAL_SPAWN.try_write()
+}
+
 #[async_trait(?Send)]
 impl Domain for LocalDomain {
     async fn spawn_pane(
@@ -565,6 +576,10 @@ impl Domain for LocalDomain {
         command: Option<CommandBuilder>,
         command_dir: Option<String>,
     ) -> anyhow::Result<Arc<dyn Pane>> {
+        // Hold the read guard from command construction through mux
+        // registration, so the next inspection always sees the new pane.
+        #[cfg(target_os = "macos")]
+        let _admission = LOCAL_SPAWN.read().await;
         let pane_id = alloc_pane_id();
         let cmd = self
             .build_command(command, command_dir, pane_id)

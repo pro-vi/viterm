@@ -193,6 +193,9 @@ struct Inner {
     histograms: HashMap<Key, Arc<ScaledHistogram>>,
     throughput: HashMap<Key, Arc<Throughput>>,
     counters: HashMap<Key, Arc<MyCounter>>,
+    printer: Option<std::thread::Thread>,
+    activation: Option<String>,
+    submitting: bool,
 }
 
 impl Inner {
@@ -261,7 +264,7 @@ impl Inner {
         let started = Instant::now();
         let mut seq = 0u64;
         loop {
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::park_timeout(Duration::from_secs(1));
 
             if !ENABLE_STAT_PRINT.load(Ordering::Acquire) {
                 break;
@@ -271,51 +274,104 @@ impl Inner {
             if seconds == 0 {
                 continue;
             }
-            if last_print.elapsed() >= Duration::from_secs(seconds) {
-                // Rows are copied under the lock and written after it is
-                // released: every metric call takes this lock, and a slow
-                // stderr must not hold them up.
-                let (mut rates, mut histograms, mut counts) = (vec![], vec![], vec![]);
-                {
-                    let mut inner = inner.lock();
-                    for (key, tput) in &mut inner.throughput {
-                        let current = tput.current();
-                        let (p50, p75, p95) = tput.percentiles();
-                        rates.push(vec![
-                            key.to_string(),
-                            format!("{:.2?}", current),
-                            format!("{:.2?}", p50),
-                            format!("{:.2?}", p75),
-                            format!("{:.2?}", p95),
-                        ]);
-                    }
-                    for (key, histogram) in &inner.histograms {
-                        histograms.push(histogram.row(key));
-                    }
-                    for (key, count) in &inner.counters {
-                        counts.push(vec![
-                            key.to_string(),
-                            count.value.load(Ordering::Relaxed).to_string(),
-                        ]);
-                    }
-                }
+            let due = last_print.elapsed() >= Duration::from_secs(seconds);
+            if Self::print(
+                &inner,
+                due.then_some((role, started, seq + 1)),
+                [&rate_cols, &cols, &count_cols],
+                || std::io::stderr().lock(),
+            ) {
                 seq += 1;
-                let mut out = std::io::stderr().lock();
-                let stamp = stamp_line(role, std::process::id(), started.elapsed(), seq);
-                writeln!(out, "\n{}", stamp).ok();
-                for (columns, data) in [
-                    (&rate_cols, &mut rates),
-                    (&cols, &mut histograms),
-                    (&count_cols, &mut counts),
-                ] {
-                    data.sort_by(|a, b| a[0].cmp(&b[0]));
-                    writeln!(out).ok();
-                    tabulate_output(columns, data, &mut out).ok();
-                }
-
                 last_print = Instant::now();
             }
         }
+    }
+
+    fn activate(
+        &mut self,
+        time: u64,
+        generation: u64,
+        host: &str,
+        engine: &str,
+        fingerprint: &str,
+    ) {
+        self.submitting = false;
+        // A full pipe or disabled logging must not create an unbounded
+        // backlog. Tell readers if a boundary had to be dropped.
+        let gap = if self.activation.is_some() {
+            "\n=== engine-activation-gap"
+        } else {
+            ""
+        };
+        self.activation = Some(format!(
+            "{gap}\n=== engine-active {time} {} {generation} {host} {engine} {fingerprint}\n",
+            std::process::id()
+        ));
+        if let Some(printer) = &self.printer {
+            printer.unpark();
+        }
+    }
+
+    fn print<W: Write>(
+        inner: &Mutex<Self>,
+        sample: Option<(&str, Instant, u64)>,
+        columns: [&[Column]; 3],
+        output: impl FnOnce() -> W,
+    ) -> bool {
+        // Take the boundary and copy the rows under the same lock. A
+        // change during I/O then precedes the next table, never this one.
+        let (mut rates, mut histograms, mut counts) = (vec![], vec![], vec![]);
+        let mut inner = inner.lock();
+        let sample = sample.filter(|_| !inner.submitting);
+        let activation = inner.activation.take();
+        if activation.is_none() && sample.is_none() {
+            return false;
+        }
+        let stamp = sample.map(|(role, started, seq)| {
+            stamp_line(role, std::process::id(), started.elapsed(), seq)
+        });
+        if stamp.is_some() {
+            for (key, tput) in &mut inner.throughput {
+                let current = tput.current();
+                let (p50, p75, p95) = tput.percentiles();
+                rates.push(vec![
+                    key.to_string(),
+                    format!("{:.2?}", current),
+                    format!("{:.2?}", p50),
+                    format!("{:.2?}", p75),
+                    format!("{:.2?}", p95),
+                ]);
+            }
+            for (key, histogram) in &inner.histograms {
+                histograms.push(histogram.row(key));
+            }
+            for (key, count) in &inner.counters {
+                counts.push(vec![
+                    key.to_string(),
+                    count.value.load(Ordering::Relaxed).to_string(),
+                ]);
+            }
+        }
+        drop(inner);
+
+        // Opening stderr can itself block behind an unrelated writer.
+        let mut out = output();
+        if let Some(message) = activation {
+            out.write_all(message.as_bytes()).ok();
+        }
+        if let Some(stamp) = stamp {
+            writeln!(out, "\n{}", stamp).ok();
+            for (columns, data) in columns
+                .iter()
+                .zip([&mut rates, &mut histograms, &mut counts])
+            {
+                data.sort_by(|a, b| a[0].cmp(&b[0]));
+                writeln!(out).ok();
+                tabulate_output(columns, data, &mut out).ok();
+            }
+            return true;
+        }
+        false
     }
 }
 
@@ -337,6 +393,9 @@ fn make_inner() -> Arc<Mutex<Inner>> {
         histograms: HashMap::new(),
         throughput: HashMap::new(),
         counters: HashMap::new(),
+        printer: None,
+        activation: None,
+        submitting: false,
     }))
 }
 
@@ -351,13 +410,45 @@ impl Stats {
         }
     }
 
+    /// The replacement's first frame can contribute metrics as soon as
+    /// submission succeeds. Defer sampling until presentation or fallback
+    /// identifies the running renderer. Recording itself continues.
+    pub fn renderer_submitted() {
+        INNER.lock().submitting = true;
+    }
+
+    /// Order the renderer change with respect to every sample, even when
+    /// the printer is still writing an older table. Return the same wall
+    /// time as the host's receipt. No stream is touched on the GUI thread.
+    pub fn renderer_activated(
+        generation: u64,
+        host: &str,
+        engine: &str,
+        fingerprint: &str,
+    ) -> Option<u64> {
+        let mut inner = INNER.lock();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_millis() as u64);
+        inner.activate(
+            now.unwrap_or_default(),
+            generation,
+            host,
+            engine,
+            fingerprint,
+        );
+        now
+    }
+
     /// Installs the recorder and starts printing its tables every
     /// `periodic_stat_logging` seconds; `role` names the process in the line
     /// that opens each printed set.
     pub fn init(role: &'static str) -> anyhow::Result<()> {
         let stats = Self::new();
         let inner = Arc::clone(&stats.inner);
-        std::thread::spawn(move || Inner::run(inner, role));
+        let printer = std::thread::spawn(move || Inner::run(inner, role));
+        stats.inner.lock().printer = Some(printer.thread().clone());
         metrics::set_global_recorder(stats)
             .map_err(|e| anyhow::anyhow!("Failed to set metrics recorder:{}", e))
     }
@@ -543,6 +634,71 @@ mod tests {
         let hist = ScaledHistogram::new(1_000_000_000.0);
         let row = hist.row(&Key::from_name("gui.tabbar.rebuild"));
         assert_eq!(row[4..], ["0", "0.00ns"]);
+    }
+
+    #[test]
+    fn activation_during_output_follows_the_copied_sample() {
+        let inner = make_inner();
+        let mut bytes = Vec::new();
+        let columns: [&[Column]; 3] = [&[], &[], &[]];
+        let started = Instant::now();
+        Inner::print(&inner, Some(("gui", started, 1)), columns, || {
+            // Opening a blocked stream must leave the GUI free to publish.
+            inner
+                .try_lock()
+                .expect("printing holds the recorder")
+                .activate(123, 1, "host", "replacement", "image");
+            &mut bytes
+        });
+        Inner::print(&inner, Some(("gui", started, 2)), columns, || &mut bytes);
+        let log = String::from_utf8(bytes).unwrap();
+        let lines: Vec<_> = log.lines().filter(|line| !line.is_empty()).collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].ends_with("seq 1"));
+        assert_eq!(
+            lines[1],
+            format!(
+                "=== engine-active 123 {} 1 host replacement image",
+                std::process::id()
+            )
+        );
+        assert!(lines[2].ends_with("seq 2"));
+    }
+
+    #[test]
+    fn activation_prevents_sampling_a_submitted_frame_under_the_previous_renderer() {
+        for generation in [0, 1] {
+            let inner = make_inner();
+            let mut bytes = Vec::new();
+            let sample = Some(("gui", Instant::now(), 1));
+            let columns: [&[Column]; 3] = [&[], &[], &[]];
+            inner.lock().submitting = true;
+            assert!(!Inner::print(&inner, sample, columns, || &mut bytes));
+            assert!(bytes.is_empty());
+            inner.lock().activate(100, generation, "a", "b", "image");
+            assert!(Inner::print(&inner, sample, columns, || &mut bytes));
+            let log = String::from_utf8(bytes).unwrap();
+            assert!(log.find("=== engine-active").unwrap() < log.find("STATS gui").unwrap());
+        }
+    }
+
+    #[test]
+    fn activation_without_a_due_table_preserves_only_the_latest_boundary() {
+        let inner = make_inner();
+        let mut bytes = Vec::new();
+        let columns: [&[Column]; 3] = [&[], &[], &[]];
+        for generation in 1..=3 {
+            inner.lock().activate(12, generation, "a", "b", "image");
+        }
+        Inner::print(&inner, None, columns, || &mut bytes);
+        Inner::print(&inner, None, columns, || &mut bytes);
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            format!(
+                "\n=== engine-activation-gap\n=== engine-active 12 {} 3 a b image\n",
+                std::process::id()
+            )
+        );
     }
 
     #[test]

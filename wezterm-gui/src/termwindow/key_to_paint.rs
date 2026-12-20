@@ -17,6 +17,16 @@ impl KeyToPaint {
         self.pending.get_or_insert(at);
     }
 
+    /// A replacement image can arrive after a key that it could not
+    /// have included. Leave such a key pending for a newer frame.
+    #[cfg(target_os = "macos")]
+    pub fn accepted(&mut self, captured: Instant, finished: Instant) -> Option<Duration> {
+        if self.pending.is_some_and(|sent| sent > captured) {
+            return None;
+        }
+        self.painted(finished)
+    }
+
     /// A paint finished at `at`: how long the earliest unpainted key waited,
     /// if any key did.
     pub fn painted(&mut self, at: Instant) -> Option<Duration> {
@@ -29,6 +39,19 @@ impl KeyToPaint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_older_image_cannot_consume_a_pending_key() {
+        let before = Instant::now();
+        let mut tracker = KeyToPaint::default();
+        let key = before + Duration::from_millis(2);
+        tracker.key_sent(key);
+        let late = key + Duration::from_millis(4);
+        assert_eq!(tracker.accepted(before, late), None);
+        assert_eq!(tracker.accepted(key, late), Some(Duration::from_millis(4)));
+        assert_eq!(tracker.accepted(key, late), None);
+    }
 
     #[test]
     fn a_key_waits_until_the_next_paint() {

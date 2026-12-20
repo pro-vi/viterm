@@ -45,6 +45,7 @@ impl Selection {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 pub enum SelectionX {
     /// Zero-based cell index
     Cell(usize),
@@ -147,6 +148,7 @@ impl PartialOrd<SelectionX> for usize {
 
 /// The x,y coordinates of either the start or end of a selection region
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 pub struct SelectionCoordinate {
     pub x: SelectionX,
     pub y: StableRowIndex,
@@ -164,6 +166,7 @@ impl SelectionCoordinate {
 /// Represents the selected text range.
 /// The end coordinates are inclusive.
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 pub struct SelectionRange {
     pub start: SelectionCoordinate,
     pub end: SelectionCoordinate,

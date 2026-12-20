@@ -471,6 +471,17 @@ impl Window {
         state.ime_text.is_empty() && state.dead_pending.is_none() && !state.live_resizing
     }
 
+    /// The caller explicitly requested a normal window. The user could
+    /// already have left fullscreen between queuing and dispatch.
+    pub fn leave_fullscreen(&self) {
+        Connection::with_window_inner(self.id, move |inner| {
+            if !inner.exit_native_fullscreen() {
+                inner.exit_simple_fullscreen();
+            }
+            Ok(())
+        });
+    }
+
     pub async fn new_window<F>(
         _class_name: &str,
         name: &str,
@@ -1134,15 +1145,20 @@ impl WindowInner {
             let fullscreen = window_view.inner.borrow_mut().fullscreen.take();
             match fullscreen {
                 Some(saved_rect) => unsafe {
-                    // Restore prior dimensions
-                    self.window.orderOut_(nil);
+                    // Restoring a background window must not bring it forward.
+                    let key: BOOL = msg_send![*self.window, isKeyWindow];
+                    if key == YES {
+                        self.window.orderOut_(nil);
+                    }
                     apply_decorations_to_window(
                         &self.window,
                         self.config.window_decorations,
                         self.config.integrated_title_button_style,
                     );
                     self.window.setFrame_display_(saved_rect, YES);
-                    self.window.makeKeyAndOrderFront_(nil);
+                    if key == YES {
+                        self.window.makeKeyAndOrderFront_(nil);
+                    }
                     self.window.setOpaque_(NO);
                     current_app.setPresentationOptions_(
                         NSApplicationPresentationOptions::NSApplicationPresentationDefault,

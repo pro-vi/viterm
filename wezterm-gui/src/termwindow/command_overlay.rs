@@ -79,6 +79,16 @@ impl TermWindow {
         }
     }
 
+    /// A hidden command still owns its PTY. A command in transit does not
+    /// have a stable pane identity until its notification has been applied.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn resident_command(&self) -> Result<Option<&Arc<dyn Pane>>, &'static str> {
+        if self.command_overlay.starting {
+            return Err("local command starting");
+        }
+        Ok(self.command_overlay.pane())
+    }
+
     pub fn is_command_overlay_shown(&self) -> bool {
         self.shown_command_overlay().is_some()
     }

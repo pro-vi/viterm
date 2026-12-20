@@ -235,6 +235,14 @@ impl LogicalLine {
     }
 }
 
+/// A live view can draw current text when some images cannot be
+/// addressed by the server. A replacement needs every image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageRequirement {
+    Available,
+    Complete,
+}
+
 /// A Pane represents a view on a terminal
 #[async_trait(?Send)]
 pub trait Pane: Downcast + Send + Sync {
@@ -245,6 +253,12 @@ pub trait Pane: Downcast + Send + Sync {
     fn get_cursor_position(&self) -> StableCursorPosition;
 
     fn get_current_seqno(&self) -> SequenceNo;
+
+    /// Whether terminal echo is disabled for canonical input, if this
+    /// pane can observe it. Drawing never needs the other pane metadata.
+    fn password_input(&self) -> Option<bool> {
+        None
+    }
 
     /// Returns misc metadata that is pane-specific
     fn get_metadata(&self) -> Value {
@@ -271,6 +285,18 @@ pub trait Pane: Downcast + Send + Sync {
     /// Because of this, we also return the adjusted StableRowIndex for
     /// the first row in the range.
     fn get_lines(&self, lines: Range<StableRowIndex>) -> (StableRowIndex, Vec<Line>);
+
+    /// Whether the lines just read at this revision were complete. A remote
+    /// pane can temporarily return blank rows or an older cached row while
+    /// the server is supplying the requested data.
+    fn has_current_lines(
+        &self,
+        _lines: Range<StableRowIndex>,
+        seqno: SequenceNo,
+        _images: ImageRequirement,
+    ) -> bool {
+        !self.is_dead() && self.get_current_seqno() == seqno
+    }
 
     /// Request missing history before a draw. A remote pane can defer the
     /// frame until it has text for every row, including genuine blank lines.
