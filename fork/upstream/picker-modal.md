@@ -72,6 +72,15 @@ ranking:
   defects planted in a copy (the sort ignoring whole words; an item's sub-item
   chosen without them; labels counting none).
 
+The picker now keeps its loaded fonts when an arriving fallback font
+invalidates layout. Discarding the font on each redraw also discarded its
+pending fallback. A return symbol could stay a placeholder. A change of
+configuration, DPI or scale still replaces the fonts.
+
+At `3ff03bff2`, formatting and checking passed. The GUI test suite passed
+31 tests, including a case where two window configurations share the same
+generation. An AI agent wrote the change and the test.
+
 An AI coding agent designed and implemented the Rust modal, unit tests, and
 Lua docs, and ran the automated checks and throwaway GUI smoke runs. Visual
 inspection of the rendered modal in a live window has not yet been performed

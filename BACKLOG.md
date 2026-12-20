@@ -31,6 +31,14 @@ machine and not part of this repo.
 - why: built on `unit/glsl-pane-shader`. `wezterm_time_composing` is renewed when a composition starts, changes or ends, so a shader cannot tell committed text from cancelled text, and a cursor shader that morphs the composing box into the cursor plays that for a cancel too. What reaches the window differs. In a macOS 26.6.2 virtual machine on 2026-12-14, with Simplified Pinyin and engine `20261212-043040-4dc63606`, a commit was one `insertText`, and Escape sent no call at all: the key-down code in `window/src/os/macos/window.rs` cleared its own copy of the marked text. A uniform such as `wezterm_composing_committed`, set when a composed key event ends the composition, would carry the difference
 - notes: `2026-12-12-pane-shader-follow-ups.md`
 
+### `pane-shader-text-updates`
+
+- side: gui
+- state: proposed
+- needs: an experiment on `unit/glsl-pane-shader` to distinguish new text from repainting or moving existing text.
+- why: With the cursor hidden, a program can stream text without moving a visible cursor. At `9510e11e`, `wezterm-gui/src/termwindow/shadertoy.rs` sets `iCursorVisible` to zero and retains the last cursor positions. The shader gets the current pane texture but no indication of which cells received text.
+- test: In a throwaway pane, hide the cursor, append a word in chunks, then replace a character in place. Check whether the renderer can report just the changed cells and their timing without sending text to the shader. Repaint the same frame, scroll through existing rows, then scroll back. None of those actions should report new text. Repeat with the cursor visible to check that cursor effects still work.
+
 ### `composed-text-caret`
 
 - side: gui

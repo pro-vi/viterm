@@ -3,6 +3,7 @@
 #
 #   fork/reassemble.sh check       report each unit: ref, base, staleness
 #   fork/reassemble.sh start       build build-next from upstream/main
+#   fork/reassemble.sh replay REV  reconstruct an unchanged suffix of build after REV
 #   fork/reassemble.sh continue    after resolving and committing a conflicted merge
 #   fork/reassemble.sh compare     what build-next changes against build
 #   fork/reassemble.sh promote     move build to build-next (build must be checked out)
@@ -10,8 +11,9 @@
 # PATCHES.md is the only list of units. A row whose status says "not merged"
 # is skipped; every other row is merged, in ledger order, with `--no-ff`.
 # A unit whose base is another unit must come after that unit in the ledger.
-# A unit cut from a merge of two units names both in its base column and
-# comes after both.
+# A unit combining several features lists every required base in its column
+# and follows all of them. Replay checks only the suffix after a retained
+# checkpoint. Use check and start for a new base or any changed unit.
 #
 # Nothing here touches `build` except `promote`, so a rebuild can be tried,
 # thrown away (`git branch -D build-next`) and tried again.
@@ -53,11 +55,12 @@ trap 'rm -f "$notes"' EXIT
 die() { printf 'reassemble: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 
-# One line per merged unit: "<slug> <base>...", in ledger order. A unit has
-# one base, or two when it was cut from a merge of two units.
+# One line per merged unit, with every base in ledger order.
 ledger_units() {
-  git show build:PATCHES.md | awk -F' \\| ' '
-    /^## / && seen { exit }
+  git show "${1:-build}:PATCHES.md" | awk -F' \\| ' '
+    # Drain the entire file. An early exit can send SIGPIPE to git show.
+    /^## / && seen { finished = 1 }
+    finished { next }
     /^\| `[^`]+` \| `unit\// {
       seen = 1
       slug = $1; sub(/^\| /, "", slug); gsub(/`/, "", slug)
@@ -132,7 +135,7 @@ cmd_check() {
     say "Some units do not contain their base. Rebase them first (CLAUDE.md, 'When upstream moves'):"
     say "  a unit on upstream/main:   git rebase upstream/main unit/<slug>"
     say "  a stack:                   git rebase --update-refs upstream/main unit/<leaf>"
-    say "  a unit on two units:       cut it again from a merge of the two (CLAUDE.md, 'A unit that needs two units')"
+    say "  a unit on several units:   merge its current bases and reapply its own commit (CLAUDE.md, 'A unit that needs several units')"
     return 1
   fi
 }
@@ -140,12 +143,18 @@ cmd_check() {
 merge_next() {
   local slug ref old
   while [ -s "$state/todo" ]; do
-    slug="$(head -n 1 "$state/todo")"
-    ref="$(unit_ref "$slug")"
+    read -r slug old < "$state/todo"
+    if [ -n "$old" ]; then
+      ref="$(git rev-parse "$old^2")"
+    else
+      ref="$(unit_ref "$slug")"
+    fi
     say "merge  $slug  ($ref)"
     if ! git merge --no-ff -q -m "Merge unit/$slug into build" "$ref"; then
-      old="$(git log --format=%H --merges --first-parent "$(cat "$state/old")" \
-             --grep="unit/$slug" | head -n 1)"
+      if [ -z "$old" ]; then
+        old="$(git log --format=%H --merges --first-parent "$(cat "$state/old")" \
+               --grep="unit/$slug" | head -n 1)"
+      fi
       if [ -n "$old" ] && reuse_resolution "$old"; then
         git commit -q -F - <<MSG
 Merge unit/$slug into build
@@ -191,23 +200,77 @@ restore_fork_files() {
   local old; old="$(cat "$state/old")"
   # shellcheck disable=SC2086 # FORK_FILES is a word list on purpose
   git checkout "$old" -- $FORK_FILES
-  git commit -q -m "build: restore the fork-only files" || true
+  if ! git diff --quiet --cached; then
+    git commit -q -m "build: restore the fork-only files"
+  fi
+  if [ -f "$state/replay" ]; then
+    rm -rf "$state"
+    [ "$(git rev-parse "$old^{tree}")" = "$(git rev-parse "HEAD^{tree}")" ] \
+      || die "replayed tree differs from $old"
+    say "identical: $TARGET reproduces the recorded tree of $old"
+    return
+  fi
   rm -rf "$state"
   say ""
   say "$TARGET is assembled. Next: fork/reassemble.sh compare"
 }
 
+# Reproduce an already integrated suffix without rebuilding earlier releases.
+# A moved unit or base needs a full assembly. Record each exact merge so
+# conflict resolution cannot select a later message mentioning the same unit.
+replay_units() {
+  local anchor=$1 revision=$2 prior all todo history slug bases base ref bref old parent tip extra
+  git rev-list --first-parent "$revision" | grep -Fx "$anchor" >/dev/null \
+    || die "the replay point must be on the first-parent history of build"
+  prior="$(ledger_units "$anchor")" || die "cannot read the earlier ledger"
+  all="$(ledger_units "$revision")" || die "cannot read the current ledger"
+  [ -n "$prior" ] || die "the earlier ledger has no units"
+  case "$all" in
+    "$prior"$'\n'*) todo="${all#"$prior"$'\n'}" ;;
+    *) die "replay needs an unchanged ledger prefix followed by new units" ;;
+  esac
+  history="$(git rev-list --first-parent --reverse --parents --merges "$anchor..$revision")" \
+    || die "cannot read the merge history"
+  [ "$(wc -l <<<"$history")" -eq "$(wc -l <<<"$todo")" ] || die "expected one merge per added unit"
+  while read -r slug bases; do
+    read -r old parent tip extra <&3 || die "missing merge for $slug"
+    [ -z "$extra" ] && [ -n "$bases" ] || die "invalid merge or base for $slug"
+    ref="$(unit_ref "$slug")" || return 1
+    [ "$tip" = "$(git rev-parse "$ref")" ] || die "the recorded merge differs from unit/$slug"
+    for base in $bases; do
+      bref="$(base_ref "$base")" || return 1
+      git merge-base --is-ancestor "$bref" "$parent" || die "missing $base before unit/$slug"
+      git merge-base --is-ancestor "$bref" "$tip" || die "unit/$slug is behind $base"
+    done
+    printf '%s %s\n' "$slug" "$old"
+  done <<<"$todo" 3<<<"$history"
+}
+
 cmd_start() {
+  local start="$UPSTREAM" todo revision
   [ -z "$(git status --porcelain --untracked-files=no)" ] || die "working tree has changes"
   [ ! -d "$state" ] || die "a rebuild is in progress; 'continue' it or 'rm -rf $state'"
   ! git rev-parse -q --verify "refs/heads/$TARGET" >/dev/null \
     || die "$TARGET exists; delete it (git branch -D $TARGET) to start over"
-  cmd_check || die "stale units; see above"
+  if [ "$#" -eq 1 ]; then
+    start="$(git rev-parse --verify --end-of-options "$1^{commit}")"
+    revision="$(git rev-parse build)"
+    UPSTREAM="$(git merge-base "$revision" upstream/main)"
+    todo="$(replay_units "$start" "$revision")" || die "cannot replay this range"
+  else
+    cmd_check || die "stale units; see above"
+    revision="$(git rev-parse build)"
+  fi
   mkdir -p "$state"
   cp "$0" "$state/reassemble.sh"
-  git rev-parse build > "$state/old"
-  ledger_units | awk '{print $1}' > "$state/todo"
-  git switch -q -c "$TARGET" "$UPSTREAM"
+  printf '%s\n' "$revision" > "$state/old"
+  if [ "$#" -eq 1 ]; then
+    touch "$state/replay"
+    printf '%s\n' "$todo" > "$state/todo"
+  else
+    ledger_units "$revision" | awk '{print $1}' > "$state/todo"
+  fi
+  git switch -q -c "$TARGET" "$start"
   merge_next
 }
 
@@ -250,8 +313,9 @@ cmd_promote() {
 case "${1:-}" in
   check) cmd_check ;;
   start) cmd_start ;;
+  replay) [ "$#" -eq 2 ] || die "usage: fork/reassemble.sh replay REV"; cmd_start "$2" ;;
   continue) cmd_continue ;;
   compare) cmd_compare ;;
   promote) cmd_promote ;;
-  *) sed -n '2,8p' "$0"; exit 64 ;;
+  *) sed -n '2,9p' "$0"; exit 64 ;;
 esac

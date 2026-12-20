@@ -11,14 +11,15 @@ and `BACKLOG.md` exist only there, on purpose: a unit branch must contain
 nothing but its own change. `.inbox/` holds local investigation notes and
 `docs/plans/` local plans; both are deliberately untracked.
 
-## The four kinds of branch
+## Branches
 
 | branch | holds |
 |---|---|
 | `main` | a pure mirror of `upstream/main`. Never commit here. |
-| `unit/<slug>` | exactly one change, based on `upstream/main`, written so it could be sent upstream as it stands |
+| `unit/<slug>` | one change based on `upstream/main` or the units it needs, written so it could be sent upstream as it stands |
 | `build` | `upstream/main` plus `git merge --no-ff` of each active unit, plus the fork-only files. **Every installed engine build comes from here.** |
-| everything else | upstream's own branches, fetched. None of them is ours. |
+| `archive/<group>/<slug>` | an earlier branch tip kept for inspection, outside the active ledger |
+| upstream branches | branches fetched from the upstream repository |
 
 `PATCHES.md` is the ledger: one row per unit that has a branch, with its base,
 side, status, the files it touches, why it exists and the test that proves it. A
@@ -96,7 +97,7 @@ Two rules that are easy to break by accident:
   evidence on throwaway servers. Its binary omits the other units. After
   merging it, build and verify the integrated `build` branch again.
 
-### A unit that needs two units
+### A unit that needs several units
 
 A change can need the code of two units that do not depend on each other, and
 conflict with neither as text, so that no merge stops to take it.
@@ -113,13 +114,24 @@ git merge --no-ff unit/<second>
 # … then the one change, one commit …
 ```
 
-Its `base` column names both units, its row comes after both, and
-`fork/reassemble.sh check` holds it to both. When a reassembly finds it behind
-either base, note its own commit and cut it again:
-`git switch -C unit/<slug> unit/<first>`, `git merge --no-ff unit/<second>`,
-`git cherry-pick <its commit>`. It can go upstream only after both bases have
-landed, when its base becomes `upstream/main`. Take this form only for a change
-neither unit can hold; a change that needs one unit is stacked on that unit.
+Name every prerequisite in the `base` column. Put the new row after all
+those units. `fork/reassemble.sh check` verifies the ancestry of each base.
+A single prerequisite needs only a stacked branch.
+
+For example, `unit/input-delivery` joins four bases in one merge, then
+adds the input change in a single commit. `unit/in-place-gui-update` uses
+the same layout for the window features it renders. To inspect either
+change alone, run `git diff unit/<slug>^ unit/<slug>`. To inspect the
+prerequisites, run `git show -s --format=%P unit/<slug>^`.
+
+When a prerequisite moves, keep the old unit tip available. For bases
+that overlap, merge them in ledger order in a temporary checkout and
+resolve each conflict. Check the combined tree before applying the
+feature. To preserve a single merge, use `git write-tree` and
+`git commit-tree` with one `-p` per prerequisite tip in the same order.
+Start the rebuilt unit from that merge and cherry-pick the unit's own
+change. It can go upstream once all prerequisites have landed and its
+base is `upstream/main`.
 
 ## Ready to send upstream
 
@@ -129,7 +141,7 @@ decision is made, and the ledger must say which units are. A unit is ready to
 send when all of these hold:
 
 1. It is one change, on current `upstream/main`, on the unit it cannot
-   compile without, or on a merge of the two units it cannot compile without
+   compile without, or on a merge of the units it cannot compile without
    (*Adding a change*).
 2. Its commit message is written for an upstream reader.
 3. On a checkout of the unit branch, `cargo fmt --all -- --check` passes and
@@ -163,7 +175,7 @@ the fork-only files. Units are never rebased onto `build`.
 |---|---|
 | Independent units (both `upstream/main`) | merge in any order |
 | PATCHES `base` is another unit | merge the base first |
-| PATCHES `base` names two units | merge both first |
+| PATCHES `base` names several units | merge every listed base first |
 | Same-file conflict, both based on `upstream/main` | resolve in that `--no-ff` merge; do not rebase the incoming unit onto the partner |
 | Unit tip does not contain current `upstream/main` | rebase onto its PATCHES `base` before merging |
 | Unit already merged into `build` needs a fix | a new commit on the unit, merged again; never amend or rebase it (below) |
@@ -389,6 +401,13 @@ git switch build && fork/reassemble.sh promote
 git push --force-with-lease=unit/<slug>:<old sha> origin unit/<slug>   # each rebased unit
 git push --force-with-lease=build:<old sha> origin build               # promote prints this
 ```
+
+To verify an unchanged group of units at the end of `build`, run
+`fork/reassemble.sh replay <commit>` from a clean checkout. Supply the
+first-parent commit just before those merges. Replay keeps that history,
+checks the ledger order, unit tips and required ancestors, and builds
+`build-next`. Success requires the exact recorded tree. Use `check` and
+`start` for a changed unit or a new upstream base.
 
 Read `compare` before promoting. With `upstream/main` and the units unchanged,
 the result must be identical; any difference is a fix that lived only in an old
