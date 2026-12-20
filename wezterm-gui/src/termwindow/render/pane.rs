@@ -165,7 +165,7 @@ impl crate::TermWindow {
                         .mul_alpha(config.window_background_opacity),
                 )
                 .context("filled_rectangle")?;
-            quad.set_hsv(if pos.is_active {
+            quad.set_hsv(if pos.is_active && !self.pane_unfocused_by_modal() {
                 None
             } else {
                 Some(config.inactive_pane_hsb)
@@ -213,7 +213,7 @@ impl crate::TermWindow {
                     .filled_rectangle(layers, 0, background_rect, background)
                     .context("filled_rectangle")?;
 
-                quad.set_hsv(if pos.is_active {
+                quad.set_hsv(if pos.is_active && !self.pane_unfocused_by_modal() {
                     None
                 } else {
                     Some(config.inactive_pane_hsb)
@@ -423,10 +423,12 @@ impl crate::TermWindow {
 
                     let shape_hash = self.term_window.shape_hash_for_line(line);
 
+                    let visual_active =
+                        self.pos.is_active && !self.term_window.pane_unfocused_by_modal();
                     let quad_key = LineQuadCacheKey {
                         pane_id: self.pane_id,
                         password_input,
-                        pane_is_active: self.pos.is_active,
+                        pane_is_active: visual_active,
                         config_generation: self.term_window.config.generation(),
                         shape_generation: self.term_window.shape_generation,
                         quad_generation: self.term_window.quad_generation,
@@ -503,7 +505,7 @@ impl crate::TermWindow {
                                 config: &self.term_window.config,
                                 cursor_border_color: self.cursor_border_color,
                                 foreground: self.foreground,
-                                is_active: self.pos.is_active,
+                                is_active: visual_active,
                                 pane: Some(&self.pos.pane),
                                 selection_fg: self.selection_fg,
                                 selection_bg: self.selection_bg,

@@ -71,6 +71,7 @@ use wezterm_term::{Alert, Progress, StableRowIndex, TerminalConfiguration, Termi
 
 pub mod background;
 pub mod box_model;
+pub mod card_grid;
 pub mod charselect;
 pub mod clipboard;
 pub mod keyevent;
@@ -78,6 +79,7 @@ pub mod modal;
 mod mouseevent;
 pub mod palette;
 pub mod paneselect;
+pub mod picker;
 mod prevcursor;
 pub mod render;
 pub mod resize;
@@ -160,6 +162,17 @@ pub enum UIItemType {
     ScrollThumb,
     BelowScrollThumb,
     Split(PositionedSplit),
+    PickerScrim,
+    PickerModal,
+    PickerRow(usize),
+    CardGridScrim,
+    CardGridModal,
+    CardGridFilter,
+    CardGridCard(usize),
+    CardGridCardAction(usize),
+    CardGridHeaderAction(usize),
+    CardGridDockItem(usize),
+    CardGridPageNav(isize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -446,6 +459,7 @@ pub struct TermWindow {
     dragging: Option<(UIItem, MouseEvent)>,
 
     modal: RefCell<Option<Rc<dyn Modal>>>,
+    picker_dismiss_press: Option<MousePress>,
 
     event_states: HashMap<String, EventState>,
     pub current_event: Option<Value>,
@@ -792,6 +806,7 @@ impl TermWindow {
             is_click_to_focus_window: false,
             key_table_state: KeyTableState::default(),
             modal: RefCell::new(None),
+            picker_dismiss_press: None,
             opengl_info: None,
         };
 
@@ -1317,6 +1332,7 @@ impl TermWindow {
                 | MuxNotification::WorkspaceRenamed { .. }
                 | MuxNotification::PaneRemoved(_)
                 | MuxNotification::WindowWorkspaceChanged(_)
+                | MuxNotification::WindowTabOrderChanged(_)
                 | MuxNotification::ActiveWorkspaceChanged(_)
                 | MuxNotification::Empty
                 | MuxNotification::WindowCreated(_) => {}
@@ -1525,7 +1541,8 @@ impl TermWindow {
             | MuxNotification::ActiveWorkspaceChanged(_)
             | MuxNotification::WorkspaceRenamed { .. }
             | MuxNotification::Empty
-            | MuxNotification::WindowWorkspaceChanged(_) => return true,
+            | MuxNotification::WindowWorkspaceChanged(_)
+            | MuxNotification::WindowTabOrderChanged(_) => return true,
             MuxNotification::Alert {
                 alert: Alert::PaletteChanged { .. },
                 ..
@@ -1867,6 +1884,62 @@ impl TermWindow {
 
     fn get_modal(&self) -> Option<Rc<dyn Modal>> {
         self.modal.borrow().as_ref().map(|m| Rc::clone(&m))
+    }
+
+    pub fn pane_unfocused_by_modal(&self) -> bool {
+        self.get_modal()
+            .map(|modal| modal.unfocuses_pane())
+            .unwrap_or(false)
+    }
+
+    pub fn has_picker_modal(&self) -> bool {
+        self.get_modal()
+            .and_then(|modal| modal.downcast_ref::<picker::PickerModal>().map(|_| true))
+            .unwrap_or(false)
+    }
+
+    pub fn show_picker(&mut self, opts: picker::PickerOptions) {
+        match picker::PickerModal::new(opts) {
+            Ok(modal) => {
+                self.set_modal(Rc::new(modal));
+            }
+            Err(err) => {
+                log::error!("show_picker: {err:#}");
+            }
+        }
+    }
+
+    pub fn close_picker(&self) {
+        if self.has_picker_modal() {
+            self.cancel_modal();
+        }
+    }
+
+    pub fn has_card_grid_modal(&self) -> bool {
+        self.get_modal()
+            .and_then(|modal| {
+                modal
+                    .downcast_ref::<card_grid::CardGridModal>()
+                    .map(|_| true)
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn show_card_grid(&mut self, opts: card_grid::CardGridOptions) {
+        match card_grid::CardGridModal::new(opts) {
+            Ok(modal) => {
+                self.set_modal(Rc::new(modal));
+            }
+            Err(err) => {
+                log::error!("show_card_grid: {err:#}");
+            }
+        }
+    }
+
+    pub fn close_card_grid(&self) {
+        if self.has_card_grid_modal() {
+            self.cancel_modal();
+        }
     }
 
     fn update_scrollbar(&mut self) {
@@ -2269,6 +2342,9 @@ impl TermWindow {
         window.set_active_tab_idx_without_saving(tab_idx);
 
         drop(window);
+        if tab_idx != active_tab_idx {
+            mux.notify(MuxNotification::WindowTabOrderChanged(self.mux_window_id));
+        }
         self.update_title();
         self.update_scrollbar();
 

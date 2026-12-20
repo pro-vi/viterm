@@ -43,7 +43,18 @@ impl super::TermWindow {
             | UIItemType::AboveScrollThumb
             | UIItemType::BelowScrollThumb
             | UIItemType::ScrollThumb
-            | UIItemType::Split(_) => {}
+            | UIItemType::Split(_)
+            | UIItemType::PickerScrim
+            | UIItemType::PickerModal
+            | UIItemType::PickerRow(_)
+            | UIItemType::CardGridScrim
+            | UIItemType::CardGridModal
+            | UIItemType::CardGridFilter
+            | UIItemType::CardGridCard(_)
+            | UIItemType::CardGridCardAction(_)
+            | UIItemType::CardGridHeaderAction(_)
+            | UIItemType::CardGridDockItem(_)
+            | UIItemType::CardGridPageNav(_) => {}
         }
     }
 
@@ -54,7 +65,18 @@ impl super::TermWindow {
             | UIItemType::AboveScrollThumb
             | UIItemType::BelowScrollThumb
             | UIItemType::ScrollThumb
-            | UIItemType::Split(_) => {}
+            | UIItemType::Split(_)
+            | UIItemType::PickerScrim
+            | UIItemType::PickerModal
+            | UIItemType::PickerRow(_)
+            | UIItemType::CardGridScrim
+            | UIItemType::CardGridModal
+            | UIItemType::CardGridFilter
+            | UIItemType::CardGridCard(_)
+            | UIItemType::CardGridCardAction(_)
+            | UIItemType::CardGridHeaderAction(_)
+            | UIItemType::CardGridDockItem(_)
+            | UIItemType::CardGridPageNav(_) => {}
         }
     }
 
@@ -125,6 +147,10 @@ impl super::TermWindow {
             WMEK::Release(ref press) => {
                 self.current_mouse_capture = None;
                 self.current_mouse_buttons.retain(|p| p != press);
+                if self.picker_dismiss_press.as_ref() == Some(press) {
+                    self.picker_dismiss_press = None;
+                    return;
+                }
                 if press == &MousePress::Left && self.window_drag_position.take().is_some() {
                     // Completed a window drag
                     return;
@@ -216,6 +242,20 @@ impl super::TermWindow {
             None
         };
 
+        if let WMEK::Press(_) = &event.kind {
+            if self.has_picker_modal() || self.has_card_grid_modal() {
+                if let Some(item) = &ui_item {
+                    if matches!(
+                        item.item_type,
+                        UIItemType::TabBar(_) | UIItemType::CloseTab(_)
+                    ) {
+                        self.close_picker();
+                        self.close_card_grid();
+                    }
+                }
+            }
+        }
+
         if let Some(item) = ui_item.clone() {
             if capture_mouse {
                 self.current_mouse_capture = Some(MouseCapture::UI);
@@ -239,7 +279,27 @@ impl super::TermWindow {
             );
         }
 
-        if prior_ui_item != ui_item {
+        let modal_ui_or_none = |item: &Option<UIItem>| {
+            item.as_ref().map_or(true, |item| {
+                matches!(
+                    item.item_type,
+                    UIItemType::PickerScrim
+                        | UIItemType::PickerModal
+                        | UIItemType::PickerRow(_)
+                        | UIItemType::CardGridScrim
+                        | UIItemType::CardGridModal
+                        | UIItemType::CardGridFilter
+                        | UIItemType::CardGridCard(_)
+                        | UIItemType::CardGridCardAction(_)
+                        | UIItemType::CardGridHeaderAction(_)
+                        | UIItemType::CardGridDockItem(_)
+                        | UIItemType::CardGridPageNav(_)
+                )
+            })
+        };
+        if prior_ui_item != ui_item
+            && !(modal_ui_or_none(&prior_ui_item) && modal_ui_or_none(&ui_item))
+        {
             self.update_title_post_status();
         }
     }
@@ -382,6 +442,132 @@ impl super::TermWindow {
             UIItemType::CloseTab(idx) => {
                 self.mouse_event_close_tab(idx, event, context);
             }
+            UIItemType::PickerScrim => {
+                if let WMEK::Press(press) = &event.kind {
+                    self.close_picker();
+                    self.picker_dismiss_press = Some(*press);
+                    self.last_mouse_click = None;
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::PickerModal => {
+                if let WMEK::VertWheel(n) = event.kind {
+                    if let Some(modal) = self.get_modal() {
+                        if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>() {
+                            picker.scroll_by(if n < 0 { 1 } else { -1 }, self);
+                        }
+                    }
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::PickerRow(display_idx) => {
+                match event.kind {
+                    WMEK::Press(MousePress::Left) => {
+                        if let Some(modal) = self.get_modal() {
+                            if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>()
+                            {
+                                picker.activate_display_row(display_idx, self);
+                            }
+                        }
+                    }
+                    WMEK::VertWheel(n) => {
+                        if let Some(modal) = self.get_modal() {
+                            if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>()
+                            {
+                                picker.scroll_by(if n < 0 { 1 } else { -1 }, self);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridScrim => {
+                if let WMEK::Press(press) = &event.kind {
+                    self.close_card_grid();
+                    self.picker_dismiss_press = Some(*press);
+                    self.last_mouse_click = None;
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridModal => {
+                if let WMEK::VertWheel(n) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| {
+                        grid.step_page(if n < 0 { 1 } else { -1 }, tw)
+                    });
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridFilter => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| grid.focus_filter(tw));
+                }
+                context.set_cursor(Some(CursorIcon::Text));
+            }
+            UIItemType::CardGridCard(display_idx) => {
+                match event.kind {
+                    WMEK::Press(MousePress::Left) => {
+                        self.with_card_grid_modal(|grid, tw| grid.activate_card(display_idx, tw));
+                        self.swallow_closed_card_grid_release(MousePress::Left);
+                    }
+                    WMEK::VertWheel(n) => {
+                        self.with_card_grid_modal(|grid, tw| {
+                            grid.step_page(if n < 0 { 1 } else { -1 }, tw)
+                        });
+                    }
+                    _ => {}
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridCardAction(display_idx) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| {
+                        grid.activate_card_action(display_idx, tw)
+                    });
+                    self.swallow_closed_card_grid_release(MousePress::Left);
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridHeaderAction(idx) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| grid.activate_header_action(idx, tw));
+                    self.swallow_closed_card_grid_release(MousePress::Left);
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridDockItem(idx) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| grid.activate_dock_item(idx, tw));
+                    self.swallow_closed_card_grid_release(MousePress::Left);
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridPageNav(delta) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| grid.step_page(delta, tw));
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+        }
+    }
+
+    fn with_card_grid_modal(
+        &mut self,
+        f: impl FnOnce(&super::card_grid::CardGridModal, &mut Self),
+    ) {
+        if let Some(modal) = self.get_modal() {
+            if let Some(grid) = modal.downcast_ref::<super::card_grid::CardGridModal>() {
+                f(grid, self);
+            }
+        }
+    }
+
+    /// Swallow the matching mouse release whenever a press inside CardGridModal
+    /// closed the modal so the release cannot leak into the pane underneath.
+    fn swallow_closed_card_grid_release(&mut self, press: MousePress) {
+        if !self.has_card_grid_modal() {
+            self.picker_dismiss_press = Some(press);
+            self.last_mouse_click = None;
         }
     }
 

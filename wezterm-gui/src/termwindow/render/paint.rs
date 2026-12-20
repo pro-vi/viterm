@@ -252,7 +252,7 @@ impl crate::TermWindow {
         for pos in panes {
             if pos.is_active {
                 self.update_text_cursor(&pos);
-                if focused {
+                if focused && !self.pane_unfocused_by_modal() {
                     pos.pane.advise_focus();
                     mux::Mux::get().record_focus_for_current_identity(pos.pane.pane_id());
                 }
