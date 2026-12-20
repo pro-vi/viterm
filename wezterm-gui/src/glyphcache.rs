@@ -158,6 +158,7 @@ impl<'a> std::hash::Hash for dyn GlyphKeyTrait + 'a {
 
 /// Caches a rendered glyph.
 /// The image data may be None for whitespace glyphs.
+#[derive(Clone)]
 pub struct CachedGlyph {
     pub has_color: bool,
     pub brightness_adjust: f32,
@@ -168,6 +169,35 @@ pub struct CachedGlyph {
     pub bearing_y: PixelLength,
     pub texture: Option<Sprite>,
     pub scale: f64,
+}
+
+// Kerning and combining marks change a glyph's advance and offsets
+// without changing the bitmap. Keep the atlas allocation shared, using
+// the same scaling operations on a cache hit as on its original load.
+struct GlyphEntry {
+    glyph: Rc<CachedGlyph>,
+    scale: f64,
+    metric_scale: f64,
+}
+
+impl GlyphEntry {
+    fn positioned(&self, info: &GlyphInfo) -> Rc<CachedGlyph> {
+        let x_advance = info.x_advance * self.scale * self.metric_scale;
+        let x_offset = info.x_offset * self.scale * self.metric_scale;
+        let y_offset = info.y_offset * self.scale * self.metric_scale;
+        if self.glyph.x_advance == x_advance
+            && self.glyph.x_offset == x_offset
+            && self.glyph.y_offset == y_offset
+        {
+            return Rc::clone(&self.glyph);
+        }
+        Rc::new(CachedGlyph {
+            x_advance,
+            x_offset,
+            y_offset,
+            ..(*self.glyph).clone()
+        })
+    }
 }
 
 impl std::fmt::Debug for CachedGlyph {
@@ -558,7 +588,7 @@ impl DecodedImage {
 /// A number of items here are HashMaps rather than LfuCaches;
 /// eviction is managed by recreating Self when the Atlas is filled
 pub struct GlyphCache {
-    glyph_cache: HashMap<GlyphKey, Rc<CachedGlyph>>,
+    glyph_cache: HashMap<GlyphKey, GlyphEntry>,
     pub atlas: Atlas,
     pub fonts: Rc<FontConfiguration>,
     pub image_cache: LfuCache<[u8; 32], DecodedImage>,
@@ -624,6 +654,46 @@ impl GlyphCache {
     }
 }
 
+#[test]
+fn glyph_position_is_independent_of_cache_warmup() -> anyhow::Result<()> {
+    let fonts = Rc::new(FontConfiguration::new(
+        Some(config::ConfigHandle::default_config()),
+        144,
+    )?);
+    let font = fonts.command_palette_font()?;
+    let metrics = RenderMetrics::with_font_metrics(&font.metrics());
+    let style = TextStyle::default();
+    let plain = font
+        .blocking_shape("T", None, wezterm_bidi::Direction::LeftToRight, None, None)?
+        .into_iter()
+        .next()
+        .context("missing glyph")?;
+    let mut shifted = plain.clone();
+    shifted.x_advance -= PixelLength::new(0.75);
+    shifted.x_offset += PixelLength::new(0.25);
+    shifted.y_offset += PixelLength::new(0.5);
+    let mut cold = GlyphCache::new_in_memory(&fonts, 256)?;
+    let direct = cold.cached_glyph(&shifted, &style, false, &font, &metrics, 1)?;
+    let mut warm = GlyphCache::new_in_memory(&fonts, 256)?;
+    let first = warm.cached_glyph(&plain, &style, false, &font, &metrics, 1)?;
+    let repeated = warm.cached_glyph(&shifted, &style, false, &font, &metrics, 1)?;
+    assert_ne!(first.x_advance, direct.x_advance);
+    assert_eq!(
+        (repeated.x_advance, repeated.x_offset, repeated.y_offset),
+        (direct.x_advance, direct.x_offset, direct.y_offset)
+    );
+    assert_eq!(warm.glyph_cache.len(), 1);
+    assert_eq!(
+        repeated.texture.as_ref().unwrap().coords,
+        first.texture.as_ref().unwrap().coords
+    );
+    assert!(Rc::ptr_eq(
+        &first,
+        &warm.cached_glyph(&plain, &style, false, &font, &metrics, 1)?
+    ));
+    Ok(())
+}
+
 impl GlyphCache {
     /// Resolve a glyph from the cache, rendering the glyph on-demand if
     /// the cache doesn't already hold the desired glyph.
@@ -648,11 +718,11 @@ impl GlyphCache {
 
         if let Some(entry) = self.glyph_cache.get(&key as &dyn GlyphKeyTrait) {
             metrics::histogram!("glyph_cache.glyph_cache.hit.rate").record(1.);
-            return Ok(Rc::clone(entry));
+            return Ok(entry.positioned(info));
         }
         metrics::histogram!("glyph_cache.glyph_cache.miss.rate").record(1.);
 
-        let glyph = match self.load_glyph(info, font, followed_by_space, num_cells) {
+        let entry = match self.load_glyph(info, font, followed_by_space, num_cells) {
             Ok(g) => g,
             Err(err) => {
                 if err
@@ -674,20 +744,25 @@ impl GlyphCache {
                     info,
                     style
                 );
-                Rc::new(CachedGlyph {
-                    brightness_adjust: 1.0,
-                    has_color: false,
-                    texture: None,
-                    x_advance: PixelLength::zero(),
-                    x_offset: PixelLength::zero(),
-                    y_offset: PixelLength::zero(),
-                    bearing_x: PixelLength::zero(),
-                    bearing_y: PixelLength::zero(),
-                    scale: 1.0,
-                })
+                GlyphEntry {
+                    scale: 0.,
+                    metric_scale: 1.,
+                    glyph: Rc::new(CachedGlyph {
+                        brightness_adjust: 1.0,
+                        has_color: false,
+                        texture: None,
+                        x_advance: PixelLength::zero(),
+                        x_offset: PixelLength::zero(),
+                        y_offset: PixelLength::zero(),
+                        bearing_x: PixelLength::zero(),
+                        bearing_y: PixelLength::zero(),
+                        scale: 1.0,
+                    }),
+                }
             }
         };
-        self.glyph_cache.insert(key.to_owned(), Rc::clone(&glyph));
+        let glyph = Rc::clone(&entry.glyph);
+        self.glyph_cache.insert(key.to_owned(), entry);
         Ok(glyph)
     }
 
@@ -705,7 +780,7 @@ impl GlyphCache {
         font: &Rc<LoadedFont>,
         followed_by_space: bool,
         num_cells: u8,
-    ) -> anyhow::Result<Rc<CachedGlyph>> {
+    ) -> anyhow::Result<GlyphEntry> {
         let base_metrics;
         let idx_metrics;
         let brightness_adjust;
@@ -819,7 +894,8 @@ impl GlyphCache {
 
         let (cell_width, cell_height) = (base_metrics.cell_width, base_metrics.cell_height);
 
-        let glyph = if glyph.width == 0 || glyph.height == 0 {
+        let whitespace = glyph.width == 0 || glyph.height == 0;
+        let glyph = if whitespace {
             // a whitespace glyph
             CachedGlyph {
                 brightness_adjust: 1.0,
@@ -893,7 +969,11 @@ impl GlyphCache {
             g
         };
 
-        Ok(Rc::new(glyph))
+        Ok(GlyphEntry {
+            glyph: Rc::new(glyph),
+            scale,
+            metric_scale: if whitespace { 1. } else { metrics_only_scale },
+        })
     }
 
     fn cached_image_impl(

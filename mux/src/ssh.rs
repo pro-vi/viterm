@@ -1,5 +1,5 @@
 use crate::connui::ConnectionUI;
-use crate::domain::{alloc_domain_id, Domain, DomainId, DomainState, WriterWrapper};
+use crate::domain::{alloc_domain_id, Domain, DomainId, DomainState};
 use crate::localpane::LocalPane;
 use crate::pane::{alloc_pane_id, Pane, PaneId};
 use crate::Mux;
@@ -757,14 +757,12 @@ impl Domain for RemoteSshDomain {
         // eg: tmux integration to be tunnelled via the remote
         // session without duplicating a lot of logic over here.
 
-        let writer = WriterWrapper::new(writer);
-
         let terminal = wezterm_term::Terminal::new(
             size,
             std::sync::Arc::new(config::TermConfig::new()),
             "WezTerm",
             config::wezterm_version(),
-            Box::new(writer.clone()),
+            writer,
         );
 
         let pane: Arc<dyn Pane> = Arc::new(LocalPane::new(
@@ -772,7 +770,6 @@ impl Domain for RemoteSshDomain {
             terminal,
             child,
             pty,
-            Box::new(writer),
             self.id,
             "RemoteSshDomain".to_string(),
         ));

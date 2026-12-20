@@ -449,6 +449,9 @@ pub struct QuickSelectArguments {
     /// Overrides the main quick_select_patterns config
     #[dynamic(default)]
     pub patterns: Vec<String>,
+    /// Additional visible targets, including linked labels and joined text.
+    #[dynamic(default)]
+    pub target_rules: Vec<termwiz::hyperlink::Rule>,
     #[dynamic(default)]
     pub action: Option<Box<KeyAssignment>>,
     /// Skip triggering `action` after paste is performed (capital selection)
@@ -533,6 +536,53 @@ fn default_message() -> String {
     "🛑 Really continue?".to_string()
 }
 
+/// The registry belongs to the host. Lua and the configuration format
+/// continue to see the event name as a plain string.
+#[derive(Clone, PartialEq)]
+pub struct EventName {
+    pub name: String,
+    pub(crate) owner: Option<crate::lua::ActionOwner>,
+}
+
+impl From<String> for EventName {
+    fn from(name: String) -> Self {
+        Self { name, owner: None }
+    }
+}
+
+impl From<&str> for EventName {
+    fn from(name: &str) -> Self {
+        name.to_owned().into()
+    }
+}
+
+impl std::fmt::Display for EventName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.name, f)
+    }
+}
+
+impl std::fmt::Debug for EventName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.name, f)
+    }
+}
+
+impl FromDynamic for EventName {
+    fn from_dynamic(
+        value: &Value,
+        opts: FromDynamicOptions,
+    ) -> Result<Self, wezterm_dynamic::Error> {
+        String::from_dynamic(value, opts).map(Self::from)
+    }
+}
+
+impl ToDynamic for EventName {
+    fn to_dynamic(&self) -> Value {
+        self.name.to_dynamic()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, FromDynamic, ToDynamic)]
 pub enum KeyAssignment {
     SpawnTab(SpawnTabDomain),
@@ -578,6 +628,10 @@ pub enum KeyAssignment {
     HideApplication,
     QuitApplication,
     SpawnCommandInNewTab(SpawnCommand),
+    /// Show or hide a pane that runs the given command over the whole tab
+    /// area of the window, without resizing the panes of any tab. The first
+    /// toggle starts the command; hiding it leaves the command running.
+    ToggleCommandOverlay(SpawnCommand),
     SpawnCommandInNewWindow(SpawnCommand),
     SplitHorizontal(SpawnCommand),
     SplitVertical(SpawnCommand),
@@ -603,7 +657,7 @@ pub enum KeyAssignment {
     CloseCurrentPane {
         confirm: bool,
     },
-    EmitEvent(String),
+    EmitEvent(EventName),
     QuickSelect,
     QuickSelectArgs(QuickSelectArguments),
 
@@ -649,7 +703,18 @@ pub enum KeyAssignment {
     InputSelector(InputSelector),
     Confirmation(Confirmation),
 }
-impl_lua_conversion_dynamic!(KeyAssignment);
+impl<'lua> mlua::IntoLua<'lua> for KeyAssignment {
+    fn into_lua(self, lua: &'lua mlua::Lua) -> mlua::Result<mlua::Value<'lua>> {
+        luahelper::to_lua(lua, self)
+    }
+}
+
+impl<'lua> mlua::FromLua<'lua> for KeyAssignment {
+    fn from_lua(value: mlua::Value<'lua>, lua: &'lua mlua::Lua) -> mlua::Result<Self> {
+        let caller = crate::lua::ActionOwner::for_caller(lua)?;
+        crate::lua::BindingOwners::assignment(lua, value, &caller)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, FromDynamic, ToDynamic)]
 pub struct SplitPane {

@@ -32,6 +32,7 @@ struct MatchResults {
 }
 
 pub struct CommandPalette {
+    origin: Option<super::InteractionToken>,
     element: RefCell<Option<Vec<ComputedElement>>>,
     selection: RefCell<String>,
     matches: RefCell<Option<MatchResults>>,
@@ -89,13 +90,15 @@ pub struct UserPaletteEntry {
 impl_lua_conversion_dynamic!(UserPaletteEntry);
 
 fn build_commands(
+    term: &TermWindow,
     gui_window: GuiWin,
     pane: Option<MuxPane>,
     filter_copy_mode: bool,
 ) -> Vec<ExpandedCommand> {
-    let mut commands = CommandDef::actions_for_palette_and_menubar(&config::configuration());
+    let mut commands = CommandDef::actions_for_palette_and_menubar(&term.config);
 
-    match config::run_immediate_with_lua_config(|lua| {
+    let augment = || -> anyhow::Result<Vec<UserPaletteEntry>> {
+        let lua = term.action_owner().lua();
         let mut entries: Vec<UserPaletteEntry> = vec![];
 
         if let Some(lua) = lua {
@@ -105,12 +108,19 @@ fn build_commands(
             )?;
 
             if !matches!(&result, mlua::Value::Nil) {
-                entries = from_lua_value_dynamic(result)?;
+                entries = from_lua_value_dynamic(result.clone())?;
+                if let mlua::Value::Table(list) = result {
+                    for (i, entry) in entries.iter_mut().enumerate() {
+                        let item: mlua::Table = list.raw_get(i + 1)?;
+                        entry.action = item.raw_get("action")?;
+                    }
+                }
             }
         }
 
         Ok(entries)
-    }) {
+    };
+    match augment() {
         Ok(entries) => {
             for entry in entries {
                 commands.push(ExpandedCommand {
@@ -232,9 +242,17 @@ impl CommandPalette {
             .get_active_pane_or_overlay()
             .map(|pane| MuxPane(pane.pane_id()));
 
-        let commands = build_commands(GuiWin::new(term_window), mux_pane, filter_copy_mode);
+        let commands = build_commands(
+            term_window,
+            GuiWin::new(term_window),
+            mux_pane,
+            filter_copy_mode,
+        );
 
         Self {
+            origin: term_window
+                .get_active_pane_or_overlay()
+                .map(|p| super::InteractionToken::for_bindings(term_window, &p)),
             element: RefCell::new(None),
             selection: RefCell::new(String::new()),
             commands,
@@ -631,15 +649,21 @@ impl Modal for CommandPalette {
                     },
                 };
                 let item = &self.commands[alias_idx];
+                let Some(origin) = self
+                    .origin
+                    .as_ref()
+                    .filter(|origin| origin.source(term_window).is_some())
+                else {
+                    log::error!("The original command pane is no longer active");
+                    return Ok(true);
+                };
                 if let Err(err) = save_recent(item) {
                     log::error!("Error while saving recents: {err:#}");
                 }
                 term_window.cancel_modal();
 
-                if let Some(pane) = term_window.get_active_pane_or_overlay() {
-                    if let Err(err) = term_window.perform_key_assignment(&pane, &item.action) {
-                        log::error!("Error while performing {item:?}: {err:#}");
-                    }
+                if origin.perform(term_window, &item.action).is_err() {
+                    log::error!("Unable to perform the selected command");
                 }
                 return Ok(true);
             }

@@ -9,11 +9,9 @@ use crate::commands::derive_command_from_key_assignment;
 use crate::inputmap::InputMap;
 use crate::overlay::quickselect;
 use crate::overlay::selector::{matcher_pattern, matcher_score};
-use crate::termwindow::TermWindowNotif;
-use config::configuration;
 use config::keyassignment::{KeyAssignment, SpawnCommand, SpawnTabDomain};
+use config::ConfigHandle;
 use mux::domain::{DomainId, DomainState};
-use mux::pane::PaneId;
 use mux::termwiztermtab::TermWizTerminal;
 use mux::window::WindowId;
 use mux::Mux;
@@ -25,18 +23,58 @@ use termwiz::input::{InputEvent, KeyCode, KeyEvent, Modifiers, MouseButtons, Mou
 use termwiz::surface::{Change, Position};
 use termwiz::terminal::Terminal;
 use termwiz_funcs::truncate_right;
-use window::WindowOps;
 
 pub use config::keyassignment::LauncherFlags;
 
 #[derive(Clone)]
-struct Entry {
+enum Target {
+    Tab(mux::tab::TabId),
+    Domain(DomainId, String),
+    Workspace(String),
+}
+
+#[derive(Clone)]
+pub(crate) struct Entry {
+    target: Option<Target>,
     pub label: String,
     pub action: KeyAssignment,
 }
 
+impl Entry {
+    pub(crate) fn resolve(self, window_id: WindowId) -> anyhow::Result<KeyAssignment> {
+        let mux = Mux::get();
+        match self.target {
+            Some(Target::Tab(id)) => {
+                let index = mux
+                    .get_window(window_id)
+                    .and_then(|win| win.get_tab_idx_for_id(id));
+                let Some(index) = index else {
+                    anyhow::bail!("the selected tab was closed")
+                };
+                return Ok(KeyAssignment::ActivateTab(index as isize));
+            }
+            Some(Target::Domain(id, name)) => {
+                anyhow::ensure!(
+                    mux.get_domain_by_name(&name)
+                        .is_some_and(|dom| dom.domain_id() == id),
+                    "the selected domain has changed"
+                );
+            }
+            Some(Target::Workspace(name)) => {
+                anyhow::ensure!(
+                    mux.iter_workspaces().contains(&name),
+                    "the selected workspace was closed"
+                );
+            }
+            None => {}
+        }
+        Ok(self.action)
+    }
+}
+
 pub struct LauncherTabEntry {
     pub title: String,
+    pub tab_id: mux::tab::TabId,
     pub tab_idx: usize,
     pub pane_count: Option<usize>,
 }
@@ -53,7 +91,6 @@ pub struct LauncherArgs {
     flags: LauncherFlags,
     domains: Vec<LauncherDomainEntry>,
     tabs: Vec<LauncherTabEntry>,
-    pane_id: PaneId,
     domain_id_of_current_tab: DomainId,
     title: String,
     active_workspace: String,
@@ -69,12 +106,11 @@ impl LauncherArgs {
         title: &str,
         flags: LauncherFlags,
         mux_window_id: WindowId,
-        pane_id: PaneId,
         domain_id_of_current_tab: DomainId,
         help_text: &str,
         fuzzy_help_text: &str,
         alphabet: &str,
-    ) -> Self {
+    ) -> Option<Self> {
         let mux = Mux::get();
 
         let active_workspace = mux.active_workspace();
@@ -90,26 +126,23 @@ impl LauncherArgs {
             // overlay, but since the overlay runs in a different thread, accessing
             // the mux list is a bit awkward.  To get the ball rolling we capture
             // the list of tabs up front and live with a static list.
-            let window = mux
-                .get_window(mux_window_id)
-                .expect("to resolve my own window_id");
+            let window = mux.get_window(mux_window_id)?;
             window
                 .iter_tabs()
                 .enumerate()
-                .map(|(tab_idx, tab)| {
+                .filter_map(|(tab_idx, tab)| {
                     let tab_title = tab.get_title();
                     let title = if tab_title.is_empty() {
-                        tab.get_active_pane()
-                            .expect("tab to have a pane")
-                            .get_title()
+                        tab.get_active_pane()?.get_title()
                     } else {
                         tab_title
                     };
-                    LauncherTabEntry {
+                    Some(LauncherTabEntry {
                         title,
+                        tab_id: tab.tab_id(),
                         tab_idx,
                         pane_count: tab.count_panes(),
-                    }
+                    })
                 })
                 .collect()
         } else {
@@ -153,11 +186,10 @@ impl LauncherArgs {
             vec![]
         };
 
-        Self {
+        Some(Self {
             flags,
             domains,
             tabs,
-            pane_id,
             domain_id_of_current_tab,
             title: title.to_string(),
             workspaces,
@@ -165,7 +197,7 @@ impl LauncherArgs {
             help_text: help_text.to_string(),
             fuzzy_help_text: fuzzy_help_text.to_string(),
             alphabet: alphabet.to_string(),
-        }
+        })
     }
 }
 
@@ -178,8 +210,7 @@ struct LauncherState {
     entries: Vec<Entry>,
     filter_term: String,
     filtered_entries: Vec<Entry>,
-    pane_id: PaneId,
-    window: ::window::Window,
+    config: ConfigHandle,
     filtering: bool,
     help_text: String,
     fuzzy_help_text: String,
@@ -227,7 +258,7 @@ impl LauncherState {
     }
 
     fn build_entries(&mut self, args: LauncherArgs) {
-        let config = configuration();
+        let config = self.config.clone();
         // Pull in the user defined entries from the launch_menu
         // section of the configuration.
         if args.flags.contains(LauncherFlags::LAUNCH_MENU_ITEMS) {
@@ -240,6 +271,7 @@ impl LauncherState {
                             None => "(default shell)".to_string(),
                         },
                     },
+                    target: None,
                     action: KeyAssignment::SpawnCommandInNewTab(item.clone()),
                 });
             }
@@ -248,6 +280,7 @@ impl LauncherState {
         for domain in &args.domains {
             let entry = if domain.state == DomainState::Attached {
                 Entry {
+                    target: Some(Target::Domain(domain.domain_id, domain.name.clone())),
                     label: format!("New Tab ({})", domain.label),
                     action: KeyAssignment::SpawnCommandInNewTab(SpawnCommand {
                         domain: SpawnTabDomain::DomainName(domain.name.to_string()),
@@ -256,6 +289,7 @@ impl LauncherState {
                 }
             } else {
                 Entry {
+                    target: Some(Target::Domain(domain.domain_id, domain.name.clone())),
                     label: format!("Attach {}", domain.label),
                     action: KeyAssignment::AttachDomain(domain.name.to_string()),
                 }
@@ -274,6 +308,7 @@ impl LauncherState {
             for ws in &args.workspaces {
                 if *ws != args.active_workspace {
                     self.entries.push(Entry {
+                        target: Some(Target::Workspace(ws.clone())),
                         label: format!("Switch to workspace: `{}`", ws),
                         action: KeyAssignment::SwitchToWorkspace {
                             name: Some(ws.clone()),
@@ -283,6 +318,7 @@ impl LauncherState {
                 }
             }
             self.entries.push(Entry {
+                target: None,
                 label: format!(
                     "Create new Workspace (current is `{}`)",
                     args.active_workspace
@@ -300,6 +336,7 @@ impl LauncherState {
                     Some(pane_count) => format!("{}. {pane_count} panes", tab.title),
                     None => format!("{}.", tab.title),
                 },
+                target: Some(Target::Tab(tab.tab_id)),
                 action: KeyAssignment::ActivateTab(tab.tab_idx as isize),
             });
         }
@@ -316,6 +353,7 @@ impl LauncherState {
                 }
                 self.entries.push(Entry {
                     label: format!("{}. {}", cmd.brief, cmd.doc),
+                    target: None,
                     action: cmd.action,
                 });
             }
@@ -356,6 +394,7 @@ impl LauncherState {
 
                 key_entries.push(Entry {
                     label,
+                    target: None,
                     action: entry.action,
                 });
             }
@@ -393,7 +432,7 @@ impl LauncherState {
         let max_label_len = labels.iter().map(|s| s.len()).max().unwrap_or(0);
         let mut labels_iter = labels.into_iter();
 
-        let config = configuration();
+        let config = self.config.clone();
         let colors = &config.resolved_palette;
         let launcher_label_fg = colors.launcher_label_fg;
         let launcher_label_bg = colors.launcher_label_bg;
@@ -474,20 +513,6 @@ impl LauncherState {
         term.render(&changes)
     }
 
-    fn launch(&self, active_idx: usize) -> bool {
-        if let Some(entry) = self.filtered_entries.get(active_idx) {
-            let assignment = entry.action.clone();
-            self.window.notify(TermWindowNotif::PerformAssignment {
-                pane_id: self.pane_id,
-                assignment,
-                tx: None,
-            });
-            true
-        } else {
-            false
-        }
-    }
-
     fn move_up(&mut self) {
         self.active_idx = self.active_idx.saturating_sub(1);
         if self.active_idx < self.top_row {
@@ -496,13 +521,13 @@ impl LauncherState {
     }
 
     fn move_down(&mut self) {
-        self.active_idx = (self.active_idx + 1).min(self.filtered_entries.len() - 1);
+        self.active_idx = (self.active_idx + 1).min(self.filtered_entries.len().saturating_sub(1));
         if self.active_idx > self.top_row + self.max_items {
             self.top_row = self.active_idx.saturating_sub(self.max_items);
         }
     }
 
-    fn run_loop(&mut self, term: &mut TermWizTerminal) -> anyhow::Result<()> {
+    fn run_loop(&mut self, term: &mut TermWizTerminal) -> anyhow::Result<Option<Entry>> {
         while let Ok(Some(event)) = term.poll_input(None) {
             match event {
                 InputEvent::Key(KeyEvent {
@@ -515,8 +540,8 @@ impl LauncherState {
                         // by construction, we have pos as usize <= self.max_items
                         // for free
                         self.active_idx = self.top_row + pos as usize;
-                        if self.launch(self.active_idx) {
-                            break;
+                        if let Some(entry) = self.filtered_entries.get(self.active_idx) {
+                            return Ok(Some(entry.clone()));
                         }
                     }
                 }
@@ -617,8 +642,8 @@ impl LauncherState {
                         self.active_idx = self.top_row + y as usize - 1;
 
                         if mouse_buttons == MouseButtons::LEFT {
-                            if self.launch(self.active_idx) {
-                                break;
+                            if let Some(entry) = self.filtered_entries.get(self.active_idx) {
+                                return Ok(Some(entry.clone()));
                             }
                         }
                     }
@@ -631,8 +656,8 @@ impl LauncherState {
                     key: KeyCode::Enter,
                     ..
                 }) => {
-                    if self.launch(self.active_idx) {
-                        break;
+                    if let Some(entry) = self.filtered_entries.get(self.active_idx) {
+                        return Ok(Some(entry.clone()));
                     }
                 }
                 _ => {}
@@ -640,26 +665,25 @@ impl LauncherState {
             self.render(term)?;
         }
 
-        Ok(())
+        Ok(None)
     }
 }
 
-pub fn launcher(
+pub(crate) fn launcher(
     args: LauncherArgs,
     mut term: TermWizTerminal,
-    window: ::window::Window,
+    config: ConfigHandle,
     initial_choice_idx: usize,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<Entry>> {
     let filtering = args.flags.contains(LauncherFlags::FUZZY);
     let mut state = LauncherState {
         active_idx: initial_choice_idx,
         max_items: 0,
-        pane_id: args.pane_id,
+        config,
         top_row: 0,
         entries: vec![],
         filter_term: String::new(),
         filtered_entries: vec![],
-        window,
         filtering,
         help_text: args.help_text.clone(),
         fuzzy_help_text: args.fuzzy_help_text.clone(),

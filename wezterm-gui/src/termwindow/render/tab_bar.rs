@@ -24,10 +24,18 @@ impl crate::TermWindow {
             }
             if self.fancy_tab_bar.is_none() {
                 let palette = self.palette().clone();
-                let (tab_bar, popup) = self.build_fancy_tab_bar(&palette)?;
+                let (tab_bar, fit, popup) = self.build_fancy_tab_bar(&palette)?;
                 self.fancy_tab_bar.replace(tab_bar);
+                let notify_fit = super::fancy_tab_bar::tab_bar_fit_layout_changed(
+                    self.tab_bar_fit.as_ref(),
+                    fit.as_ref(),
+                );
+                self.tab_bar_fit = fit;
                 self.fancy_tab_bar_hinted = hinting;
                 self.set_tab_group_popup_layout(popup);
+                if notify_fit {
+                    self.schedule_status_update();
+                }
             }
 
             self.ui_items.append(&mut self.paint_fancy_tab_bar()?);
@@ -120,18 +128,34 @@ impl crate::TermWindow {
         fontconfig: &wezterm_font::FontConfiguration,
         render_metrics: &RenderMetrics,
     ) -> anyhow::Result<f32> {
+        Self::tab_bar_pixel_height_for_rows(config, fontconfig, render_metrics, config.tab_bar_rows)
+    }
+
+    fn tab_bar_pixel_height_for_rows(
+        config: &ConfigHandle,
+        fontconfig: &wezterm_font::FontConfiguration,
+        render_metrics: &RenderMetrics,
+        tab_bar_rows: usize,
+    ) -> anyhow::Result<f32> {
         if config.use_fancy_tab_bar {
             let font = fontconfig.title_font()?;
-            Ok(
-                (font.metrics().cell_height.get() as f32 * config.fancy_tab_bar_style.row_height)
-                    .ceil(),
-            )
+            let row = (font.metrics().cell_height.get() as f32
+                * config.fancy_tab_bar_style.row_height)
+                .ceil();
+            Ok(row * tab_bar_rows.max(1) as f32)
         } else {
+            // The retro tab bar draws a single terminal line, so it has no
+            // room for a second row of tabs.
             Ok(render_metrics.cell_size.height as f32)
         }
     }
 
     pub fn tab_bar_pixel_height(&self) -> anyhow::Result<f32> {
-        Self::tab_bar_pixel_height_impl(&self.config, &self.fonts, &self.render_metrics)
+        Self::tab_bar_pixel_height_for_rows(
+            &self.config,
+            &self.fonts,
+            &self.render_metrics,
+            self.effective_tab_bar_rows(),
+        )
     }
 }

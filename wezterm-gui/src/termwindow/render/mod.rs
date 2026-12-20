@@ -7,6 +7,7 @@ use crate::quad::{
 };
 use crate::shapecache::*;
 use crate::termwindow::render::paint::AllowImage;
+use crate::termwindow::shadertoy::DrawnCursor;
 use crate::termwindow::{BorrowedShapeCacheKey, RenderState, ShapedInfo, TermWindowNotif};
 use crate::utilsprites::RenderMetrics;
 use ::window::bitmaps::{TextureCoord, TextureRect, TextureSize};
@@ -45,6 +46,33 @@ pub mod split;
 pub mod tab_bar;
 pub mod window_buttons;
 
+// An unscaled mask must sample the center of each texel, even if the
+// texture atlas changes. A half-pixel origin puts nearest sampling on
+// the boundary. Preserve the pixels covered by the adjoining rectangles:
+// the first covered pixel is the first whose center is on or past the edge.
+fn first_covered_pixel(edge: f32) -> f32 {
+    (edge - 0.5).ceil()
+}
+
+#[test]
+fn polygon_mask_keeps_the_covered_pixels_and_samples_their_centers() {
+    for edge in [-1.5, -0.25, 0., 0.75, 10., 815.5, 829.5, 880.25] {
+        let start = first_covered_pixel(edge);
+        let mut samples = 0;
+        for row in 0..=14 {
+            let center = edge.floor() + row as f32 + 0.5;
+            if (edge..edge + 14.).contains(&center) {
+                for top in [16., 118., 228.] {
+                    let sample = top + (center - start);
+                    assert_eq!(sample, top + samples as f32 + 0.5);
+                }
+                samples += 1;
+            }
+        }
+        assert_eq!(samples, 14);
+    }
+}
+
 /// The data that we associate with a line; we use this to cache it shape hash
 #[derive(Debug)]
 pub struct CachedLineState {
@@ -81,6 +109,9 @@ pub struct LineQuadCacheValue {
     // that we can invalidate when it changes
     pub current_highlight: Option<Arc<Hyperlink>>,
     pub invalidate_on_hover_change: bool,
+    /// The cursor, if this line drew it, kept so that a line drawn from the
+    /// cache still reports it to a pane shader.
+    pub cursor: Option<DrawnCursor>,
 }
 
 pub struct LineToElementParams<'a> {
@@ -121,6 +152,8 @@ pub struct LineToElementShape {
 
 pub struct RenderScreenLineResult {
     pub invalidate_on_hover_change: bool,
+    /// The cursor, if this line drew it.
+    pub cursor: Option<DrawnCursor>,
 }
 
 pub struct RenderScreenLineParams<'a> {
@@ -299,18 +332,23 @@ impl crate::TermWindow {
         let left_offset = self.dimensions.pixel_width as f32 / 2.;
         let top_offset = self.dimensions.pixel_height as f32 / 2.;
         let gl_state = self.render_state.as_ref().unwrap();
-        let sprite = gl_state
-            .glyph_cache
-            .borrow_mut()
-            .cached_block(
-                BlockKey::PolyWithCustomMetrics {
-                    polys,
-                    underline_height,
-                    cell_size: euclid::size2(cell_size.width as isize, cell_size.height as isize),
-                },
-                &self.render_metrics,
-            )?
-            .texture_coords();
+        let sprite = gl_state.glyph_cache.borrow_mut().cached_block(
+            BlockKey::PolyWithCustomMetrics {
+                polys,
+                underline_height,
+                cell_size: euclid::size2(cell_size.width as isize, cell_size.height as isize),
+            },
+            &self.render_metrics,
+        )?;
+        let point = if cfg!(target_os = "macos")
+            && self.webgpu.is_some()
+            && sprite.coords.size.to_f32() == cell_size
+        {
+            euclid::point2(first_covered_pixel(point.x), first_covered_pixel(point.y))
+        } else {
+            point
+        };
+        let sprite = sprite.texture_coords();
 
         let mut quad = layers.allocate(layer_num)?;
 
@@ -632,7 +670,8 @@ impl crate::TermWindow {
             _ => (CursorShape::default(), CursorVisibility::Hidden),
         };
 
-        let focused_and_active = self.focused.is_some() && params.is_active_pane;
+        let window_focused = self.focused.is_some() && !self.pane_unfocused_by_modal();
+        let focused_and_active = window_focused && params.is_active_pane;
 
         let (fg_color, bg_color, cursor_bg) = match (
             params.selected,
@@ -688,7 +727,7 @@ impl crate::TermWindow {
             && params.is_active_pane
             && cursor_shape.is_blinking()
             && params.config.cursor_blink_rate != 0
-            && self.focused.is_some();
+            && window_focused;
 
         let mut fg_color_alt = fg_color;
         let bg_color_alt = bg_color;

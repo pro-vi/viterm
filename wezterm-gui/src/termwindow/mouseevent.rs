@@ -10,11 +10,10 @@ use ::window::{
 use config::keyassignment::{KeyAssignment, MouseEventTrigger, SpawnTabDomain};
 use config::MouseEventAltScreen;
 use mux::pane::{Pane, WithPaneLines};
-use mux::tab::SplitDirection;
+use mux::tab::{PositionedPane, SplitDirection};
 use mux::Mux;
 use mux_lua::MuxPane;
 use std::convert::TryInto;
-use std::ops::Sub;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,7 +24,7 @@ use wezterm_term::input::{MouseButton, MouseEventKind as TMEK};
 use wezterm_term::{ClickPosition, LastMouseClick, StableRowIndex};
 
 impl super::TermWindow {
-    fn resolve_ui_item(&self, event: &MouseEvent) -> Option<UIItem> {
+    pub(super) fn resolve_ui_item(&self, event: &MouseEvent) -> Option<UIItem> {
         let x = event.coords.x;
         let y = event.coords.y;
         self.ui_items
@@ -45,7 +44,18 @@ impl super::TermWindow {
             | UIItemType::AboveScrollThumb
             | UIItemType::BelowScrollThumb
             | UIItemType::ScrollThumb
-            | UIItemType::Split(_) => {}
+            | UIItemType::Split(_)
+            | UIItemType::PickerScrim
+            | UIItemType::PickerModal
+            | UIItemType::PickerRow(_)
+            | UIItemType::CardGridScrim
+            | UIItemType::CardGridModal
+            | UIItemType::CardGridFilter
+            | UIItemType::CardGridCard(_)
+            | UIItemType::CardGridCardAction(_)
+            | UIItemType::CardGridHeaderAction(_)
+            | UIItemType::CardGridDockItem(_)
+            | UIItemType::CardGridPageNav(_) => {}
         }
     }
 
@@ -57,8 +67,37 @@ impl super::TermWindow {
             | UIItemType::AboveScrollThumb
             | UIItemType::BelowScrollThumb
             | UIItemType::ScrollThumb
-            | UIItemType::Split(_) => {}
+            | UIItemType::Split(_)
+            | UIItemType::PickerScrim
+            | UIItemType::PickerModal
+            | UIItemType::PickerRow(_)
+            | UIItemType::CardGridScrim
+            | UIItemType::CardGridModal
+            | UIItemType::CardGridFilter
+            | UIItemType::CardGridCard(_)
+            | UIItemType::CardGridCardAction(_)
+            | UIItemType::CardGridHeaderAction(_)
+            | UIItemType::CardGridDockItem(_)
+            | UIItemType::CardGridPageNav(_) => {}
         }
+    }
+
+    /// Location relative to terminal content, before rounding for text selection.
+    pub(super) fn content_pixels(&self, event: &MouseEvent) -> (isize, isize) {
+        let border = self.get_os_border();
+
+        let first_line_offset = if self.show_tab_bar && !self.config.tab_bar_at_bottom {
+            self.tab_bar_pixel_height().unwrap_or(0.) as isize
+        } else {
+            0
+        } + border.top.get() as isize;
+
+        let (padding_left, padding_top) = self.padding_left_top();
+
+        (
+            event.coords.x - (padding_left + border.left.get() as f32) as isize,
+            event.coords.y - padding_top as isize - first_line_offset,
+        )
     }
 
     pub fn mouse_event_impl(&mut self, event: MouseEvent, context: &dyn WindowOps) {
@@ -70,52 +109,32 @@ impl super::TermWindow {
 
         self.current_mouse_event.replace(event.clone());
 
-        let border = self.get_os_border();
-
-        let first_line_offset = if self.show_tab_bar && !self.config.tab_bar_at_bottom {
-            self.tab_bar_pixel_height().unwrap_or(0.) as isize
+        let (px, py) = self.content_pixels(&event);
+        let y = (py.max(0) / self.render_metrics.cell_size.height) as i64;
+        let x = px.max(0) as f32 / self.render_metrics.cell_size.width as f32;
+        // A click can activate another split. Its mouse mode determines
+        // whether to round for selection or report the exact cell.
+        let follows_pointer = matches!(event.kind, WMEK::Press(_) | WMEK::VertWheel(_))
+            || (event.kind == WMEK::Move && self.config.pane_focus_follows_mouse);
+        let destination = if follows_pointer && self.current_mouse_capture.is_none() {
+            self.pane_at_cell(x as usize, y)
         } else {
-            0
-        } + border.top.get() as isize;
+            None
+        };
+        let x = mouse_column(
+            x,
+            destination
+                .as_ref()
+                .map_or(&pane, |p| &p.pane)
+                .is_mouse_grabbed(),
+        );
 
-        let (padding_left, padding_top) = self.padding_left_top();
-
-        let y = (event
-            .coords
-            .y
-            .sub(padding_top as isize)
-            .sub(first_line_offset)
-            .max(0)
-            / self.render_metrics.cell_size.height) as i64;
-
-        let x = (event
-            .coords
-            .x
-            .sub((padding_left + border.left.get() as f32) as isize)
-            .max(0) as f32)
-            / self.render_metrics.cell_size.width as f32;
-        let x = if !pane.is_mouse_grabbed() {
-            // Round the x coordinate so that we're a bit more forgiving of
-            // the horizontal position when selecting cells
-            x.round()
-        } else {
-            x
-        }
-        .trunc() as usize;
-
-        let mut y_pixel_offset = event
-            .coords
-            .y
-            .sub(padding_top as isize)
-            .sub(first_line_offset);
+        let mut y_pixel_offset = py;
         if y > 0 {
             y_pixel_offset = y_pixel_offset.max(0) % self.render_metrics.cell_size.height;
         }
 
-        let mut x_pixel_offset = event
-            .coords
-            .x
-            .sub((padding_left + border.left.get() as f32) as isize);
+        let mut x_pixel_offset = px;
         if x > 0 {
             x_pixel_offset = x_pixel_offset.max(0) % self.render_metrics.cell_size.width;
         }
@@ -132,6 +151,10 @@ impl super::TermWindow {
                     // The press that closed a tab group popup went no further,
                     // and neither does its release.
                     self.popup_dismiss_press = None;
+                    return;
+                }
+                if self.picker_dismiss_press.as_ref() == Some(press) {
+                    self.picker_dismiss_press = None;
                     return;
                 }
                 if press == &MousePress::Left && self.window_drag_position.take().is_some() {
@@ -233,8 +256,25 @@ impl super::TermWindow {
             // A press while tab group hints are shown closes them, then acts
             // as it would without them.
             self.close_tab_group_hints();
-            if self.open_popup_tab().is_some() {
-                match press_on_popup(ui_item.as_ref().map(|item| &item.item_type)) {
+            if let Some(open_tab) = self.open_popup_tab() {
+                let toggles_open_expanded_group = self.config.tab_group_expand_active
+                    && matches!(press, MousePress::Left)
+                    && matches!(
+                        ui_item.as_ref().map(|item| &item.item_type),
+                        Some(UIItemType::TabBar(TabBarItem::Tab {
+                            tab_idx,
+                            active: true,
+                        })) if self
+                            .tab_bar
+                            .folded_group_of(open_tab)
+                            .map_or(false, |g| self.tab_bar.folded()[g].tabs.contains(tab_idx))
+                    );
+                let action = if toggles_open_expanded_group {
+                    PressOnPopup::Keep
+                } else {
+                    press_on_popup(ui_item.as_ref().map(|item| &item.item_type))
+                };
+                match action {
                     PressOnPopup::Keep => {}
                     PressOnPopup::CloseAndAct => self.close_tab_group_popup(),
                     PressOnPopup::CloseOnly => {
@@ -243,6 +283,17 @@ impl super::TermWindow {
                         // Nor does it count toward a double click.
                         self.last_mouse_click = None;
                         return;
+                    }
+                }
+            }
+            if self.has_picker_modal() || self.has_card_grid_modal() {
+                if let Some(item) = &ui_item {
+                    if matches!(
+                        item.item_type,
+                        UIItemType::TabBar(_) | UIItemType::CloseTab(_)
+                    ) {
+                        self.close_picker();
+                        self.close_card_grid();
                     }
                 }
             }
@@ -259,6 +310,7 @@ impl super::TermWindow {
         ) {
             self.mouse_event_terminal(
                 pane,
+                destination,
                 ClickPosition {
                     column: x,
                     row: y,
@@ -271,15 +323,7 @@ impl super::TermWindow {
             );
         }
 
-        // Moving over a tab group popup changes nothing in the tab bar, so
-        // it does not rebuild it (each rebuild calls format-tab-title for
-        // every tab).
-        let popup_or_none = |item: &Option<UIItem>| {
-            item.as_ref().map_or(true, |item| {
-                matches!(item.item_type, UIItemType::TabGroupPopup(_))
-            })
-        };
-        if prior_ui_item != ui_item && !(popup_or_none(&prior_ui_item) && popup_or_none(&ui_item)) {
+        if prior_ui_item != ui_item {
             self.update_title_post_status();
         }
     }
@@ -423,12 +467,152 @@ impl super::TermWindow {
                 self.mouse_event_close_tab(idx, event, context);
             }
             UIItemType::TabGroupPopup(entry) => {
-                if let (Some(tab_idx), WMEK::Press(MousePress::Left)) = (entry, &event.kind) {
-                    self.activate_tab(tab_idx as isize).ok();
-                    self.close_tab_group_popup();
+                match event.kind {
+                    WMEK::Press(MousePress::Left) => {
+                        if let Some(tab_idx) = entry {
+                            self.activate_tab(tab_idx as isize).ok();
+                            self.close_tab_group_popup();
+                        }
+                    }
+                    WMEK::VertWheel(n) if n != 0 => {
+                        if let Some(modal) = self.get_modal() {
+                            if let Some(popup) =
+                                modal.downcast_ref::<super::tabgrouppopup::TabGroupPopup>()
+                            {
+                                popup.scroll_by(if n < 0 { 1 } else { -1 }, self);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 context.set_cursor(Some(CursorIcon::Default));
             }
+            UIItemType::PickerScrim => {
+                if let WMEK::Press(press) = &event.kind {
+                    self.close_picker();
+                    self.picker_dismiss_press = Some(*press);
+                    self.last_mouse_click = None;
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::PickerModal => {
+                if let WMEK::VertWheel(n) = event.kind {
+                    if let Some(modal) = self.get_modal() {
+                        if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>() {
+                            picker.scroll_by(if n < 0 { 1 } else { -1 }, self);
+                        }
+                    }
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::PickerRow(display_idx) => {
+                match event.kind {
+                    WMEK::Press(MousePress::Left) => {
+                        if let Some(modal) = self.get_modal() {
+                            if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>()
+                            {
+                                picker.activate_display_row(display_idx, self);
+                            }
+                        }
+                    }
+                    WMEK::VertWheel(n) => {
+                        if let Some(modal) = self.get_modal() {
+                            if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>()
+                            {
+                                picker.scroll_by(if n < 0 { 1 } else { -1 }, self);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridScrim => {
+                if let WMEK::Press(press) = &event.kind {
+                    self.close_card_grid();
+                    self.picker_dismiss_press = Some(*press);
+                    self.last_mouse_click = None;
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridModal => {
+                if let WMEK::VertWheel(n) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| {
+                        grid.step_page(if n < 0 { 1 } else { -1 }, tw)
+                    });
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridFilter => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| grid.focus_filter(tw));
+                }
+                context.set_cursor(Some(CursorIcon::Text));
+            }
+            UIItemType::CardGridCard(display_idx) => {
+                match event.kind {
+                    WMEK::Press(MousePress::Left) => {
+                        self.with_card_grid_modal(|grid, tw| grid.activate_card(display_idx, tw));
+                        self.swallow_closed_card_grid_release(MousePress::Left);
+                    }
+                    WMEK::VertWheel(n) => {
+                        self.with_card_grid_modal(|grid, tw| {
+                            grid.step_page(if n < 0 { 1 } else { -1 }, tw)
+                        });
+                    }
+                    _ => {}
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridCardAction(display_idx) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| {
+                        grid.activate_card_action(display_idx, tw)
+                    });
+                    self.swallow_closed_card_grid_release(MousePress::Left);
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridHeaderAction(idx) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| grid.activate_header_action(idx, tw));
+                    self.swallow_closed_card_grid_release(MousePress::Left);
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridDockItem(idx) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| grid.activate_dock_item(idx, tw));
+                    self.swallow_closed_card_grid_release(MousePress::Left);
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridPageNav(delta) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| grid.step_page(delta, tw));
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+        }
+    }
+
+    fn with_card_grid_modal(
+        &mut self,
+        f: impl FnOnce(&super::card_grid::CardGridModal, &mut Self),
+    ) {
+        if let Some(modal) = self.get_modal() {
+            if let Some(grid) = modal.downcast_ref::<super::card_grid::CardGridModal>() {
+                f(grid, self);
+            }
+        }
+    }
+
+    /// Swallow the matching mouse release whenever a press inside CardGridModal
+    /// closed the modal so the release cannot leak into the pane underneath.
+    fn swallow_closed_card_grid_release(&mut self, press: MousePress) {
+        if !self.has_card_grid_modal() {
+            self.picker_dismiss_press = Some(press);
+            self.last_mouse_click = None;
         }
     }
 
@@ -486,6 +670,7 @@ impl super::TermWindow {
             if let (true, Some(assignment)) = (default_action, action) {
                 window.window.notify(TermWindowNotif::PerformAssignment {
                     pane_id: pane.0,
+                    owner: None,
                     assignment,
                     tx: None,
                 });
@@ -508,16 +693,38 @@ impl super::TermWindow {
     ) {
         match event.kind {
             WMEK::Press(MousePress::Left) => match item {
-                TabBarItem::Tab { tab_idx, .. } => {
+                TabBarItem::Tab { tab_idx, active } => {
+                    if active && self.config.tab_group_expand_active {
+                        if let Some(group_idx) = self
+                            .tab_bar
+                            .folded()
+                            .iter()
+                            .position(|g| g.tabs.contains(&tab_idx))
+                        {
+                            self.click_tab_group_stub(group_idx, None);
+                            return;
+                        }
+                    }
                     self.activate_tab(tab_idx as isize).ok();
                 }
                 TabBarItem::TabGroup { group_idx, .. } => {
-                    self.toggle_tab_group_popup(group_idx);
+                    self.click_tab_group(group_idx);
+                }
+                TabBarItem::CommandOverlay { .. } => {
+                    if let Some(spawn) = self.config.command_overlay_tab.clone() {
+                        self.toggle_command_overlay(&spawn);
+                    }
+                }
+                TabBarItem::TabGroupStub {
+                    group_idx,
+                    scroll_to_end,
+                } => {
+                    self.click_tab_group_stub(group_idx, scroll_to_end);
                 }
                 TabBarItem::NewTabButton { .. } => {
                     self.do_new_tab_button_click(MousePress::Left);
                 }
-                TabBarItem::None | TabBarItem::LeftStatus | TabBarItem::RightStatus => {
+                TabBarItem::None | TabBarItem::LeftStatus(_) | TabBarItem::RightStatus(_) => {
                     let maximized = self
                         .window_state
                         .intersects(WindowState::MAXIMIZED | WindowState::FULL_SCREEN);
@@ -568,25 +775,30 @@ impl super::TermWindow {
                     self.do_new_tab_button_click(MousePress::Middle);
                 }
                 TabBarItem::TabGroup { .. }
+                | TabBarItem::TabGroupStub { .. }
+                | TabBarItem::CommandOverlay { .. }
                 | TabBarItem::None
-                | TabBarItem::LeftStatus
-                | TabBarItem::RightStatus
+                | TabBarItem::LeftStatus(_)
+                | TabBarItem::RightStatus(_)
                 | TabBarItem::WindowButton(_) => {}
             },
             WMEK::Press(MousePress::Right) => match item {
-                TabBarItem::Tab { .. } | TabBarItem::TabGroup { .. } => {
+                TabBarItem::Tab { .. }
+                | TabBarItem::TabGroup { .. }
+                | TabBarItem::TabGroupStub { .. } => {
                     self.show_tab_navigator();
                 }
                 TabBarItem::NewTabButton { .. } => {
                     self.do_new_tab_button_click(MousePress::Right);
                 }
-                TabBarItem::None
-                | TabBarItem::LeftStatus
-                | TabBarItem::RightStatus
+                TabBarItem::CommandOverlay { .. }
+                | TabBarItem::None
+                | TabBarItem::LeftStatus(_)
+                | TabBarItem::RightStatus(_)
                 | TabBarItem::WindowButton(_) => {}
             },
             WMEK::Move => match item {
-                TabBarItem::None | TabBarItem::LeftStatus | TabBarItem::RightStatus => {
+                TabBarItem::None | TabBarItem::LeftStatus(_) | TabBarItem::RightStatus(_) => {
                     context.set_window_drag_position(event.screen_coords);
                 }
                 TabBarItem::WindowButton(window::IntegratedTitleButton::Maximize) => {
@@ -602,6 +814,8 @@ impl super::TermWindow {
                 TabBarItem::WindowButton(_)
                 | TabBarItem::Tab { .. }
                 | TabBarItem::TabGroup { .. }
+                | TabBarItem::TabGroupStub { .. }
+                | TabBarItem::CommandOverlay { .. }
                 | TabBarItem::NewTabButton { .. } => {}
             },
             WMEK::VertWheel(n) => {
@@ -697,9 +911,19 @@ impl super::TermWindow {
         }
     }
 
+    fn pane_at_cell(&self, column: usize, row: i64) -> Option<PositionedPane> {
+        self.get_panes_to_render().into_iter().find(|pos| {
+            row >= pos.top as i64
+                && row <= (pos.top + pos.height) as i64
+                && column >= pos.left
+                && column <= pos.left + pos.width
+        })
+    }
+
     fn mouse_event_terminal(
         &mut self,
         mut pane: Arc<dyn Pane>,
+        destination: Option<PositionedPane>,
         position: ClickPosition,
         event: MouseEvent,
         context: &dyn WindowOps,
@@ -719,13 +943,17 @@ impl super::TermWindow {
             Some(MouseCapture::TerminalPane(_))
         );
 
-        for pos in self.get_panes_to_render() {
-            if !is_already_captured
-                && row >= pos.top as i64
-                && row <= (pos.top + pos.height) as i64
-                && column >= pos.left
-                && column <= pos.left + pos.width
-            {
+        let destination = destination.or_else(|| {
+            if is_already_captured {
+                self.get_panes_to_render()
+                    .into_iter()
+                    .find(|pos| pane.pane_id() == pos.pane.pane_id())
+            } else {
+                self.pane_at_cell(column, row)
+            }
+        });
+        if let Some(pos) = destination {
+            if !is_already_captured {
                 if pane.pane_id() != pos.pane.pane_id() {
                     // We're over a pane that isn't active
                     match &event.kind {
@@ -758,8 +986,7 @@ impl super::TermWindow {
                 }
                 column = column.saturating_sub(pos.left);
                 row = row.saturating_sub(pos.top as i64);
-                break;
-            } else if is_already_captured && pane.pane_id() == pos.pane.pane_id() {
+            } else {
                 column = column.saturating_sub(pos.left);
                 row = row.saturating_sub(pos.top as i64).max(0);
 
@@ -771,8 +998,6 @@ impl super::TermWindow {
                     y_pixel_offset -= self.render_metrics.cell_size.height
                         * (pos.top as isize - position.row as isize);
                 }
-
-                break;
             }
         }
 
@@ -1094,6 +1319,22 @@ impl super::TermWindow {
             }
         }
     }
+}
+
+fn mouse_column(x: f32, reporting: bool) -> usize {
+    if reporting {
+        x as usize
+    } else {
+        x.round() as usize
+    }
+}
+
+#[test]
+fn selection_can_round_to_the_next_column_but_mouse_reports_stay_in_the_cell() {
+    assert_eq!(mouse_column(17.75, false), 18);
+    assert_eq!(mouse_column(17.75, true), 17);
+    assert_eq!(mouse_column(17.5, true), 17);
+    assert_eq!(mouse_column(18.0, true), 18);
 }
 
 fn mouse_press_to_tmb(press: &MousePress) -> TMB {

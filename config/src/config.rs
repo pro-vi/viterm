@@ -49,6 +49,17 @@ use wezterm_input_types::{
 };
 use wezterm_term::TerminalSize;
 
+/// Command that can display a match under the pointer while modifiers are held.
+#[derive(Debug, Clone, FromDynamic, ToDynamic)]
+pub struct HoverPreview {
+    pub mods: Modifiers,
+    pub command: Vec<String>,
+    pub rules: Vec<hyperlink::Rule>,
+    pub domains: Vec<String>,
+    #[dynamic(default)]
+    pub delay_ms: u64,
+}
+
 #[derive(Debug, Clone, FromDynamic, ToDynamic, ConfigMeta)]
 pub struct Config {
     /// The font size, measured in points
@@ -449,6 +460,9 @@ pub struct Config {
     pub disable_default_quick_select_patterns: bool,
     #[dynamic(default)]
     pub quick_select_patterns: Vec<String>,
+
+    #[dynamic(default)]
+    pub hover_preview: Option<HoverPreview>,
     #[dynamic(default = "default_alphabet")]
     pub quick_select_alphabet: String,
     #[dynamic(default)]
@@ -492,6 +506,14 @@ pub struct Config {
     #[dynamic(default)]
     pub tab_bar_at_bottom: bool,
 
+    /// The number of rows of tabs to show in the tab bar. The default is 1.
+    /// With a larger value the tab bar is that many rows tall and the tabs
+    /// are distributed over the rows, which lets each tab be wider and its
+    /// title longer. Only the fancy tab bar honours this; the retro tab bar
+    /// is always a single row.
+    #[dynamic(default = "default_tab_bar_rows")]
+    pub tab_bar_rows: usize,
+
     #[dynamic(default = "default_true")]
     pub mouse_wheel_scrolls_tabs: bool,
 
@@ -504,6 +526,12 @@ pub struct Config {
 
     #[dynamic(default = "default_true")]
     pub show_new_tab_button_in_tab_bar: bool,
+
+    /// When set, the tab bar shows an item before the tabs that shows and
+    /// hides this command over the window's tabs, as ToggleCommandOverlay
+    /// does. The item is titled by the command's `label`, or its `args`.
+    #[dynamic(default)]
+    pub command_overlay_tab: Option<SpawnCommand>,
 
     #[dynamic(default = "default_true")]
     pub show_close_tab_button_in_tabs: bool,
@@ -518,9 +546,30 @@ pub struct Config {
     #[dynamic(default = "default_tab_max_width")]
     pub tab_max_width: usize,
 
+    /// When set, the fancy tab bar shows each title at its natural width and
+    /// cuts long titles, never below this many cells, only as far as needed
+    /// for every tab to fit in its rows. The default of 0 turns this off.
+    #[dynamic(default)]
+    pub tab_min_width: usize,
+
+    /// When set, the fancy tab bar keeps the width of this many characters
+    /// free at the right of every row for that row's right status, whatever
+    /// the status says, so the status text never changes where the tabs go.
+    /// A character is the average width of the lowercase letters and digits
+    /// in the tab bar font. Status text wider than this loses characters from
+    /// its start. The default of 0 gives the status the width of its text.
+    #[dynamic(default)]
+    pub tab_bar_status_width: f32,
+
     /// If true, hide the tab bar if the window only has a single tab.
     #[dynamic(default)]
     pub hide_tab_bar_if_only_one_tab: bool,
+
+    /// When true and `use_fancy_tab_bar` is enabled, a folded tab group holding
+    /// the active tab expands inline into a bounded window of local neighbor
+    /// tabs inside the tab bar's existing width instead of staying collapsed.
+    #[dynamic(default)]
+    pub tab_group_expand_active: bool,
 
     #[dynamic(default)]
     pub enable_scroll_bar: bool,
@@ -610,6 +659,29 @@ pub struct Config {
     /// performance.
     #[dynamic(default = "default_one_point_oh")]
     pub window_background_opacity: f32,
+
+    /// Specifies the path to a WGSL shader file that will be used
+    /// for post-processing the terminal output. The shader receives
+    /// the rendered terminal as a texture and can apply effects like
+    /// CRT simulation, bloom, scanlines, etc.
+    /// Requires front_end = "WebGpu" to be set.
+    #[dynamic(default)]
+    pub webgpu_shader: Option<PathBuf>,
+
+    /// When a custom webgpu_shader is configured, this controls the
+    /// frame rate for continuous shader updates (for animated shaders).
+    /// Set to 0 to disable continuous rendering (only re-render on changes).
+    /// Default is 0 (disabled). Set to 60 for smooth animations.
+    #[dynamic(default = "default_webgpu_shader_fps")]
+    pub webgpu_shader_fps: u8,
+
+    /// When webgpu_shader is a GLSL shader written for Ghostty, which runs
+    /// once per pane, frames for animation (see webgpu_shader_fps) are drawn
+    /// only for this many milliseconds after the focused pane's cursor or
+    /// composed text changes, or a pane gains focus. When unset they are drawn
+    /// all the time.
+    #[dynamic(default)]
+    pub webgpu_shader_animation_duration_ms: Option<u64>,
 
     /// inactive_pane_hue, inactive_pane_saturation and
     /// inactive_pane_brightness allow for transforming the color
@@ -1352,6 +1424,12 @@ impl Config {
                     cfg.window_background_image.replace(config_dir.join(path));
                 }
             }
+
+            if let Some(path) = &self.webgpu_shader {
+                if !path.is_absolute() {
+                    cfg.webgpu_shader.replace(config_dir.join(path));
+                }
+            }
         }
 
         // Add some reasonable default font rules
@@ -1825,6 +1903,10 @@ fn default_anim_fps() -> u8 {
     10
 }
 
+fn default_webgpu_shader_fps() -> u8 {
+    0
+}
+
 fn default_max_fps() -> u64 {
     60
 }
@@ -1889,6 +1971,10 @@ fn default_enq_answerback() -> String {
 
 fn default_tab_max_width() -> usize {
     16
+}
+
+fn default_tab_bar_rows() -> usize {
+    1
 }
 
 fn default_update_interval() -> u64 {
@@ -2215,4 +2301,26 @@ fn default_macos_forward_mods() -> Modifiers {
 
 fn default_colr_rasterizer() -> FontRasterizerSelection {
     FontRasterizerSelection::Harfbuzz
+}
+
+#[cfg(test)]
+mod tab_group_expand_config_tests {
+    use super::*;
+    use wezterm_dynamic::{FromDynamic, FromDynamicOptions, Value};
+
+    #[test]
+    fn tab_group_expand_active_defaults_false_and_parses_true() {
+        let default = Config::default_config();
+        assert!(!default.tab_group_expand_active);
+
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            Value::String("tab_group_expand_active".into()),
+            Value::Bool(true),
+        );
+        let parsed =
+            Config::from_dynamic(&Value::Object(map.into()), FromDynamicOptions::default())
+                .expect("config should parse tab_group_expand_active");
+        assert!(parsed.tab_group_expand_active);
+    }
 }

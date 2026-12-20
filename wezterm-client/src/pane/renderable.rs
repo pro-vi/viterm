@@ -2,7 +2,7 @@ use crate::domain::ClientInner;
 use crate::pane::clientpane::ClientPane;
 use anyhow::anyhow;
 use codec::*;
-use config::{configuration, ConfigHandle};
+use config::configuration;
 use lru::LruCache;
 use mux::pane::PaneId;
 use mux::renderable::{RenderableDimensions, StableCursorPosition};
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use termwiz::cell::{Cell, CellAttributes, Underline};
 use termwiz::color::AnsiColor;
@@ -40,6 +40,9 @@ enum LineEntry {
     // We have a local copy but it is stale and will need to be
     // fetched again
     Stale(Line),
+    // The text is current. The server cannot identify all overlapping
+    // images in this revision. Retrying the same request cannot help.
+    TextOnly(Line),
 }
 
 impl LineEntry {
@@ -49,6 +52,7 @@ impl LineEntry {
             Self::Fetching(since) => ("Fetching", Some(*since)),
             Self::LineAndFetching(_, since) => ("LineAndFetching", Some(*since)),
             Self::Stale(_) => ("Stale", None),
+            Self::TextOnly(_) => ("TextOnly", None),
         }
     }
 }
@@ -78,10 +82,18 @@ pub struct RenderableInner {
     last_input_rtt: u64,
 
     pub input_serial: InputSerial,
+    layout_generation: u64,
+    hydrated_rows: RangeSet<StableRowIndex>,
 }
 
 pub struct RenderableState {
     pub inner: RefCell<RenderableInner>,
+}
+
+// A full viewport must fit even when the user keeps no scrollback.
+// Otherwise a scan can evict its first row before reaching its last.
+fn line_capacity(scrollback: usize, viewport: usize) -> NonZeroUsize {
+    NonZeroUsize::new(scrollback.max(128).max(viewport)).unwrap()
 }
 
 impl RenderableInner {
@@ -105,9 +117,10 @@ impl RenderableInner {
             poll_interval: BASE_POLL_INTERVAL,
             cursor_position: StableCursorPosition::default(),
             dimensions,
-            lines: LruCache::new(
-                NonZeroUsize::new(configuration().scrollback_lines.max(128)).unwrap(),
-            ),
+            lines: LruCache::new(line_capacity(
+                configuration().scrollback_lines,
+                dimensions.viewport_rows,
+            )),
             title: title.to_string(),
             working_dir: None,
             fetch_limiter,
@@ -117,7 +130,26 @@ impl RenderableInner {
             last_input_rtt: 0,
             input_serial: InputSerial::empty(),
             seqno: SEQ_ZERO,
+            layout_generation: 0,
+            hydrated_rows: RangeSet::new(),
         }
+    }
+
+    pub fn layout_generation(&self) -> u64 {
+        self.layout_generation
+    }
+
+    pub fn viewport_ready(&self) -> bool {
+        if self.dead {
+            return true;
+        }
+        let rows = self.dimensions.viewport_rows;
+        if rows == 0 {
+            return false;
+        }
+        let top = self.dimensions.physical_top;
+        let end = top + rows as StableRowIndex;
+        (top..end).all(|r| self.hydrated_rows.contains(r))
     }
 
     /// Returns true if we think we should display the laggy connection
@@ -361,9 +393,15 @@ impl RenderableInner {
         self.seqno = delta.seqno;
 
         let config = configuration();
-        for (stable_row, line) in bonus_lines {
+        self.lines.resize(line_capacity(
+            config.scrollback_lines,
+            self.dimensions.viewport_rows,
+        ));
+        for (stable_row, mut line) in bonus_lines {
             log::trace!("bonus line {} seqno={}", stable_row, line.current_seqno());
-            self.put_line(stable_row, line, &config, None);
+            line.scan_and_create_hyperlinks(&config.hyperlink_rules);
+            self.lines.put(stable_row, LineEntry::Line(line));
+            self.hydrated_rows.add(stable_row);
             dirty.remove(stable_row);
         }
 
@@ -376,6 +414,7 @@ impl RenderableInner {
         let mut to_fetch = RangeSet::new();
         log::trace!("dirty as of seq {} -> {:?}", delta.seqno, dirty);
         for r in dirty.iter() {
+            self.hydrated_rows.remove_range(r.clone());
             for stable_row in r.clone() {
                 // If a line is in the (probable) viewport region,
                 // then we'll likely want to fetch it.
@@ -393,6 +432,7 @@ impl RenderableInner {
                 let entry = match prior {
                     Some(LineEntry::Fetching(_)) | None => LineEntry::Fetching(now),
                     Some(LineEntry::LineAndFetching(old, ..))
+                    | Some(LineEntry::TextOnly(old))
                     | Some(LineEntry::Stale(old))
                     | Some(LineEntry::Line(old)) => LineEntry::LineAndFetching(old, now),
                 };
@@ -423,20 +463,19 @@ impl RenderableInner {
     }
 
     pub fn make_all_stale(&mut self) {
-        let mut lines = LruCache::unbounded();
-        while let Some((stable_row, entry)) = self.lines.pop_lru() {
-            let entry = match entry {
-                LineEntry::Stale(old) | LineEntry::Line(old) => LineEntry::Stale(old),
-                entry => entry,
-            };
-            lines.put(stable_row, entry);
-        }
-        self.lines = lines;
+        self.lines.resize(line_capacity(
+            configuration().scrollback_lines,
+            self.dimensions.viewport_rows,
+        ));
+        stale_all_entries(&mut self.lines);
+        self.hydrated_rows = RangeSet::new();
+        self.layout_generation = self.layout_generation.wrapping_add(1);
     }
 
     fn make_stale(&mut self, stable_row: StableRowIndex) {
         match self.lines.pop(&stable_row) {
             Some(LineEntry::Stale(old))
+            | Some(LineEntry::TextOnly(old))
             | Some(LineEntry::Line(old))
             | Some(LineEntry::LineAndFetching(old, _)) => {
                 self.lines.put(stable_row, LineEntry::Stale(old));
@@ -445,59 +484,13 @@ impl RenderableInner {
         }
     }
 
-    fn put_line(
-        &mut self,
-        stable_row: StableRowIndex,
-        mut line: Line,
-        config: &ConfigHandle,
-        fetch_start: Option<Instant>,
-    ) {
-        line.scan_and_create_hyperlinks(&config.hyperlink_rules);
-
-        let entry = if let Some(fetch_start) = fetch_start {
-            // If we're completing a fetch, only replace entries that were
-            // set to fetching as part of our fetch.  If they are now longer
-            // tagged that way, then someone came along after us and changed
-            // the state, so we should leave it alone
-
-            match self.lines.pop(&stable_row) {
-                Some(LineEntry::LineAndFetching(_, then)) | Some(LineEntry::Fetching(then))
-                    if fetch_start == then =>
-                {
-                    log::trace!(
-                        "row {} fetch done -> Line seq={} vs self.seq={}",
-                        stable_row,
-                        line.current_seqno(),
-                        self.seqno
-                    );
-                    line.update_last_change_seqno(self.seqno);
-                    LineEntry::Line(line)
-                }
-                Some(e) => {
-                    // It changed since we started: leave it alone!
-                    log::trace!(
-                        "row {} {:?} changed since fetch started at {:?}, so leave it be",
-                        stable_row,
-                        e.kind(),
-                        fetch_start
-                    );
-                    self.lines.put(stable_row, e);
-                    return;
-                }
-                None => return,
-            }
-        } else {
-            LineEntry::Line(line)
-        };
-        self.lines.put(stable_row, entry);
-    }
-
     fn schedule_fetch_lines(&mut self, to_fetch: RangeSet<StableRowIndex>, now: Instant) {
         if to_fetch.is_empty() || self.dead {
             return;
         }
 
         let local_pane_id = self.local_pane_id;
+        let generation = self.layout_generation;
         log::trace!(
             "will fetch lines {:?} for remote tab id {} at {:?}",
             to_fetch,
@@ -519,22 +512,21 @@ impl RenderableInner {
 
             let result = match result {
                 Ok(result) => {
-                    let lines =
-                        hydrate_lines(Arc::clone(&client), remote_pane_id, result.lines).await;
-                    Ok(lines)
+                    Ok(hydrate_lines(Arc::clone(&client), remote_pane_id, result.lines).await)
                 }
                 Err(err) => Err(err),
             };
-            Self::apply_lines(local_pane_id, result, to_fetch, now)
+            Self::apply_lines(local_pane_id, result, to_fetch, now, generation)
         })
         .detach();
     }
 
     fn apply_lines(
         local_pane_id: PaneId,
-        result: anyhow::Result<Vec<(StableRowIndex, Line)>>,
+        result: anyhow::Result<FetchedRows>,
         to_fetch: RangeSet<StableRowIndex>,
         now: Instant,
+        generation: u64,
     ) -> anyhow::Result<()> {
         let mux = Mux::get();
         let pane = mux
@@ -542,38 +534,20 @@ impl RenderableInner {
             .ok_or_else(|| anyhow!("no such tab {}", local_pane_id))?;
         if let Some(client_tab) = pane.downcast_ref::<ClientPane>() {
             let renderable = client_tab.renderable.lock();
-            let mut inner = renderable.inner.borrow_mut();
-
-            match result {
-                Ok(lines) => {
-                    let config = configuration();
-
-                    log::trace!("fetch complete for {:?} at {:?}", to_fetch, now);
-                    for (stable_row, line) in lines.into_iter() {
-                        inner.put_line(stable_row, line, &config, Some(now));
-                    }
-                }
-                Err(err) => {
-                    log::error!("get_lines failed: {}", err);
-                    for r in to_fetch.iter() {
-                        for stable_row in r.clone() {
-                            let entry = match inner.lines.pop(&stable_row) {
-                                Some(LineEntry::Fetching(then)) if then == now => {
-                                    // leave it popped
-                                    continue;
-                                }
-                                Some(LineEntry::LineAndFetching(line, then)) if then == now => {
-                                    // revert to just a line
-                                    LineEntry::Line(line)
-                                }
-                                Some(entry) => entry,
-                                None => continue,
-                            };
-                            inner.lines.put(stable_row, entry);
-                        }
-                    }
-                }
-            }
+            let mut inner_guard = renderable.inner.borrow_mut();
+            let inner = &mut *inner_guard;
+            let config = configuration();
+            apply_fetch_batch(
+                &mut inner.lines,
+                inner.seqno,
+                inner.layout_generation,
+                &mut inner.hydrated_rows,
+                result,
+                &to_fetch,
+                now,
+                generation,
+                &config.hyperlink_rules,
+            );
         }
         log::trace!(
             "Generate PaneOutput event for local_pane_id={}",
@@ -636,92 +610,232 @@ impl RenderableInner {
     }
 }
 
-lazy_static::lazy_static! {
-    static ref IMAGE_LRU: Mutex<LruCache<[u8;32], Arc<ImageData>>> = Mutex::new(LruCache::new(NonZeroUsize::new(128).unwrap()));
+pub(super) fn immediate_rows(
+    packet: SerializedLines,
+) -> (Vec<(StableRowIndex, Line)>, RangeSet<StableRowIndex>) {
+    let (mut lines, cells) = packet.extract_data();
+    let mut retry = RangeSet::new();
+    for cell in cells {
+        retry.add(cell.line_idx);
+    }
+    if !retry.is_empty() {
+        lines.retain(|(row, _)| !retry.contains(*row));
+    }
+    (lines, retry)
 }
 
-pub(crate) async fn hydrate_lines(
+// A Kitty ID refers to mutable data within a pane. The server uses the
+// creation hash to locate the cell even after editing its pixels, so it
+// cannot identify the current contents or another image with the same seed.
+type ImageSource = ([u8; 32], Option<u32>);
+
+struct FetchedRows {
+    lines: Vec<(StableRowIndex, Line)>,
+    text_only: RangeSet<StableRowIndex>,
+}
+
+fn received_image(
+    cache: &mut LruCache<ImageSource, Arc<ImageData>>,
+    source: ImageSource,
+    data: Arc<ImageData>,
+) -> Arc<ImageData> {
+    // The wire hash identifies the image at creation. Compare the
+    // received revision, including dimensions and animation timing,
+    // before sharing storage with a previously fetched row.
+    if let Some(prior) = cache.get(&source) {
+        if Arc::ptr_eq(prior, &data) || *prior.data() == *data.data() {
+            return Arc::clone(prior);
+        }
+    }
+    let current = if source.1.is_some() && data.data().compute_hash() != data.hash() {
+        Arc::new(ImageData::with_data(data.data().clone()))
+    } else {
+        data
+    };
+    cache.put(source, Arc::clone(&current));
+    current
+}
+
+fn sources_to_fetch(
+    pane_id: PaneId,
+    cells: &[SerializedImageCell],
+    cache: &mut LruCache<ImageSource, Arc<ImageData>>,
+) -> (
+    HashMap<ImageSource, GetImageCell>,
+    HashMap<ImageSource, Arc<ImageData>>,
+) {
+    let mut requests = HashMap::new();
+    let mut ready = HashMap::new();
+    // The server can only distinguish images at one coordinate by hash.
+    // If two IDs overlap, only an unambiguous cell can supply their data.
+    let mut locations = HashMap::new();
+    for cell in cells {
+        let candidate = locations
+            .entry((cell.line_idx, cell.cell_idx, cell.data_hash))
+            .or_insert(Some(cell.image_id));
+        if *candidate != Some(cell.image_id) {
+            *candidate = None;
+        }
+    }
+    for im in cells {
+        let source = (im.data_hash, im.image_id);
+        if im.image_id.is_none() {
+            if let Some(data) = cache.get(&source) {
+                ready.entry(source).or_insert_with(|| Arc::clone(data));
+                continue;
+            }
+        }
+        if locations[&(im.line_idx, im.cell_idx, im.data_hash)].is_some() {
+            requests.entry(source).or_insert_with(|| GetImageCell {
+                pane_id,
+                line_idx: im.line_idx,
+                cell_idx: im.cell_idx,
+                data_hash: im.data_hash,
+            });
+        }
+    }
+    (requests, ready)
+}
+
+async fn hydrate_lines(
     client: Arc<ClientInner>,
     pane_id: PaneId,
     serialized_lines: SerializedLines,
-) -> Vec<(StableRowIndex, Line)> {
-    let (lines, image_cells) = serialized_lines.extract_data();
-
+) -> FetchedRows {
+    let (lines, mut image_cells) = serialized_lines.extract_data();
     if image_cells.is_empty() {
-        return lines;
+        return FetchedRows {
+            lines,
+            text_only: RangeSet::new(),
+        };
     }
 
-    let mut requests = HashMap::new();
-    let mut data_by_hash = HashMap::new();
-    for im in &image_cells {
-        if let Some(data) = IMAGE_LRU.lock().unwrap().get(&im.data_hash) {
-            data_by_hash.insert(im.data_hash, Arc::clone(data));
-        } else {
-            requests
-                .entry(&im.data_hash)
-                .or_insert_with(|| GetImageCell {
-                    pane_id,
-                    line_idx: im.line_idx,
-                    cell_idx: im.cell_idx,
-                    data_hash: im.data_hash,
-                });
-        }
-    }
-
-    for (_, request) in requests {
+    let (requests, mut ready) =
+        sources_to_fetch(pane_id, &image_cells, &mut client.images.lock().unwrap());
+    let text_only = exclude_ambiguous(&mut image_cells, &requests, &ready);
+    for (source, request) in requests {
         match client.client.get_image_cell(request).await {
             Ok(GetImageCellResponse {
-                data: Some(data), ..
-            }) => {
-                IMAGE_LRU
-                    .lock()
-                    .unwrap()
-                    .put(data.hash(), Arc::clone(&data));
-                data_by_hash.insert(data.hash(), data);
+                pane_id: owner,
+                data: Some(data),
+            }) if owner == pane_id && data.hash() == source.0 => {
+                let current = received_image(&mut client.images.lock().unwrap(), source, data);
+                ready.insert(source, current);
             }
-            Ok(GetImageCellResponse { data: None, .. }) => {
-                log::error!("no image data!");
-            }
-
-            Err(err) => {
-                log::error!("failed to retrieve image {err:#}");
-            }
+            Ok(_) => log::debug!("image cell changed while its data was being fetched"),
+            Err(err) => log::error!("failed to retrieve image {err:#}"),
         }
     }
+    let (lines, _) = restore_images(lines, image_cells, &ready);
+    FetchedRows { lines, text_only }
+}
 
+// Keep text when the protocol cannot address a particular image. A
+// requestable cell that changed during its RPC still takes the retry path.
+fn exclude_ambiguous(
+    cells: &mut Vec<SerializedImageCell>,
+    requests: &HashMap<ImageSource, GetImageCell>,
+    ready: &HashMap<ImageSource, Arc<ImageData>>,
+) -> RangeSet<StableRowIndex> {
+    let mut unresolved = RangeSet::new();
+    cells.retain(|c| {
+        let key = (c.data_hash, c.image_id);
+        if requests.contains_key(&key) || ready.contains_key(&key) {
+            true
+        } else {
+            unresolved.add(c.line_idx);
+            false
+        }
+    });
+    unresolved
+}
+
+fn restore_images(
+    lines: Vec<(StableRowIndex, Line)>,
+    image_cells: Vec<SerializedImageCell>,
+    data_by_source: &HashMap<ImageSource, Arc<ImageData>>,
+) -> (Vec<(StableRowIndex, Line)>, RangeSet<StableRowIndex>) {
     let mut line_by_idx = HashMap::new();
     for (line_idx, line) in lines {
         line_by_idx.insert(line_idx, line);
     }
 
+    let mut retry = RangeSet::new();
     for im in image_cells {
-        if let Some(data) = data_by_hash.get(&im.data_hash) {
-            if let Some(line) = line_by_idx.get_mut(&im.line_idx) {
-                if let Some(cell) = line.cells_mut_for_attr_changes_only().get_mut(im.cell_idx) {
-                    cell.attrs_mut()
-                        .attach_image(Box::new(ImageCell::with_z_index(
-                            im.top_left,
-                            im.bottom_right,
-                            Arc::clone(data),
-                            im.z_index,
-                            im.padding_left,
-                            im.padding_top,
-                            im.padding_right,
-                            im.padding_bottom,
-                            im.image_id,
-                            im.placement_id,
-                        )));
-                }
+        let target = line_by_idx
+            .get_mut(&im.line_idx)
+            .and_then(|line| line.cells_mut_for_attr_changes_only().get_mut(im.cell_idx));
+        let (Some(cell), Some(data)) = (target, data_by_source.get(&(im.data_hash, im.image_id)))
+        else {
+            if line_by_idx.remove(&im.line_idx).is_some() {
+                retry.add(im.line_idx);
             }
-        }
+            continue;
+        };
+        cell.attrs_mut()
+            .attach_image(Box::new(ImageCell::with_z_index(
+                im.top_left,
+                im.bottom_right,
+                Arc::clone(data),
+                im.z_index,
+                im.padding_left,
+                im.padding_top,
+                im.padding_right,
+                im.padding_bottom,
+                im.image_id,
+                im.placement_id,
+            )));
     }
+    (line_by_idx.into_iter().collect(), retry)
+}
 
-    line_by_idx.into_iter().collect()
+fn cached_text(cache: &LruCache<StableRowIndex, LineEntry>, range: Range<StableRowIndex>) -> bool {
+    range
+        .into_iter()
+        .all(|row| !matches!(cache.peek(&row), None | Some(LineEntry::Fetching(_))))
+}
+
+// Drawing a viewport used to read the row above it while scanning
+// hyperlinks. Keep that row warm for scrolling, but never evict a line
+// in the requested range. Read the visible rows first so they are MRU.
+fn prefetch_previous(
+    cache: &mut LruCache<StableRowIndex, LineEntry>,
+    lines: Range<StableRowIndex>,
+    viewport_rows: usize,
+    scrollback_top: StableRowIndex,
+    now: Instant,
+    fetch: &mut RangeSet<StableRowIndex>,
+) {
+    if lines.start <= scrollback_top
+        || viewport_rows == 0
+        || viewport_rows >= cache.cap().get()
+        || lines.len() != viewport_rows
+    {
+        return;
+    }
+    let row = lines.start - 1;
+    if !cache.contains(&row) {
+        cache.put(row, LineEntry::Fetching(now));
+        fetch.add(row);
+    }
 }
 
 impl RenderableState {
     pub fn get_cursor_position(&self) -> StableCursorPosition {
         self.inner.borrow().cursor_position
+    }
+
+    pub(crate) fn prepare_scrollback(&self, lines: Range<StableRowIndex>) -> bool {
+        {
+            let inner = self.inner.borrow();
+            if inner.dead || cached_text(&inner.lines, lines.clone()) {
+                return true;
+            }
+        }
+        // A fetch completion invalidates the window. Never present the
+        // placeholders get_lines returns while scheduling the request.
+        self.get_lines(lines);
+        false
     }
 
     pub fn get_lines(&self, lines: Range<StableRowIndex>) -> (StableRowIndex, Vec<Line>) {
@@ -744,6 +858,10 @@ impl RenderableState {
                 Some(LineEntry::LineAndFetching(line, then)) => {
                     result.push(line.clone());
                     LineEntry::LineAndFetching(line, then)
+                }
+                Some(LineEntry::TextOnly(line)) => {
+                    result.push(line.clone());
+                    LineEntry::TextOnly(line)
                 }
                 Some(LineEntry::Fetching(then)) => {
                     result.push(Line::with_width(inner.dimensions.cols, SEQ_ZERO));
@@ -787,6 +905,15 @@ impl RenderableState {
             inner.lines.put(idx, entry);
         }
 
+        let dimensions = inner.dimensions;
+        prefetch_previous(
+            &mut inner.lines,
+            lines.clone(),
+            dimensions.viewport_rows,
+            dimensions.scrollback_top,
+            now,
+            &mut to_fetch,
+        );
         log::trace!(
             "get_lines: {:?}, num result lines={}, will fetch {:?}",
             lines,
@@ -827,6 +954,7 @@ impl RenderableState {
                 }
                 Some(
                     LineEntry::Line(line)
+                    | LineEntry::TextOnly(line)
                     | LineEntry::Stale(line)
                     | LineEntry::LineAndFetching(line, _),
                 ) if line.changed_since(seqno) => {
@@ -856,5 +984,584 @@ impl RenderableState {
 
     pub fn get_dimensions(&self) -> RenderableDimensions {
         self.inner.borrow().dimensions
+    }
+}
+
+fn stale_all_entries(cache: &mut LruCache<StableRowIndex, LineEntry>) {
+    let mut lines = LruCache::new(cache.cap());
+    while let Some((stable_row, entry)) = cache.pop_lru() {
+        let entry = match entry {
+            LineEntry::Stale(old)
+            | LineEntry::TextOnly(old)
+            | LineEntry::Line(old)
+            | LineEntry::LineAndFetching(old, _) => LineEntry::Stale(old),
+            LineEntry::Fetching(_) => continue,
+        };
+        lines.put(stable_row, entry);
+    }
+    *cache = lines;
+}
+
+fn revert_in_flight(
+    cache: &mut LruCache<StableRowIndex, LineEntry>,
+    to_fetch: &RangeSet<StableRowIndex>,
+    now: Instant,
+) {
+    for r in to_fetch.iter() {
+        for stable_row in r.clone() {
+            let entry = match cache.pop(&stable_row) {
+                Some(LineEntry::Fetching(then)) if then == now => continue,
+                Some(LineEntry::LineAndFetching(line, then)) if then == now => {
+                    LineEntry::Stale(line)
+                }
+                Some(entry) => entry,
+                None => continue,
+            };
+            cache.put(stable_row, entry);
+        }
+    }
+}
+
+fn apply_fetch_batch(
+    cache: &mut LruCache<StableRowIndex, LineEntry>,
+    seqno: SequenceNo,
+    layout_generation: u64,
+    hydrated_rows: &mut RangeSet<StableRowIndex>,
+    result: anyhow::Result<FetchedRows>,
+    to_fetch: &RangeSet<StableRowIndex>,
+    now: Instant,
+    generation: u64,
+    hyperlink_rules: &[termwiz::hyperlink::Rule],
+) {
+    match result {
+        Ok(FetchedRows { lines, text_only }) => {
+            if layout_generation != generation {
+                log::trace!(
+                    "discarding stale fetch for {:?} (gen {} != current {})",
+                    to_fetch,
+                    generation,
+                    layout_generation
+                );
+                revert_in_flight(cache, to_fetch, now);
+                return;
+            }
+            log::trace!("fetch complete for {:?} at {:?}", to_fetch, now);
+            // Image restoration can reorder the reply. Match ordered
+            // rows in one pass so each removal need not rescan all
+            // remaining ranges.
+            let mut lines = lines;
+            lines.sort_by_key(|(row, _)| *row);
+            let mut received = lines.into_iter().peekable();
+            let mut missing = RangeSet::new();
+            for stable_row in to_fetch.iter_values() {
+                while received.next_if(|(row, _)| *row < stable_row).is_some() {}
+                let Some((_, mut line)) = received.next_if(|(row, _)| *row == stable_row) else {
+                    missing.add(stable_row);
+                    continue;
+                };
+                line.scan_and_create_hyperlinks(hyperlink_rules);
+                let entry = match cache.pop(&stable_row) {
+                    Some(LineEntry::LineAndFetching(_, then)) | Some(LineEntry::Fetching(then))
+                        if now == then =>
+                    {
+                        line.update_last_change_seqno(seqno);
+                        if text_only.contains(stable_row) {
+                            hydrated_rows.remove(stable_row);
+                            LineEntry::TextOnly(line)
+                        } else {
+                            hydrated_rows.add(stable_row);
+                            LineEntry::Line(line)
+                        }
+                    }
+                    Some(e) => {
+                        cache.put(stable_row, e);
+                        continue;
+                    }
+                    None => continue,
+                };
+                cache.put(stable_row, entry);
+            }
+            // A clamped or incomplete response cannot finish a later
+            // request for the same index. Release only our own markers.
+            revert_in_flight(cache, &missing, now);
+        }
+        Err(err) => {
+            log::error!("get_lines failed: {}", err);
+            revert_in_flight(cache, to_fetch, now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn fetched(lines: Vec<(StableRowIndex, Line)>) -> anyhow::Result<FetchedRows> {
+        Ok(FetchedRows {
+            lines,
+            text_only: RangeSet::new(),
+        })
+    }
+
+    fn test_line(text: &str) -> Line {
+        Line::from_text(text, &CellAttributes::default(), SEQ_ZERO, None)
+    }
+
+    #[test]
+    fn a_partial_reply_retries_only_its_unanswered_rows() {
+        let mut cache = LruCache::unbounded();
+        let now = Instant::now();
+        let newer = now + Duration::from_millis(1);
+        cache.put(10, LineEntry::Fetching(now));
+        cache.put(11, LineEntry::LineAndFetching(test_line("old image"), now));
+        cache.put(12, LineEntry::Fetching(newer));
+        cache.put(13, LineEntry::Fetching(now));
+        let mut requested = RangeSet::new();
+        requested.add_range(10..13);
+        let mut covered = RangeSet::new();
+        apply_fetch_batch(
+            &mut cache,
+            SEQ_ZERO,
+            9,
+            &mut covered,
+            fetched(vec![
+                (10, test_line("")),
+                (12, test_line("late")),
+                (13, test_line("clamped")),
+            ]),
+            &requested,
+            now,
+            9,
+            &[],
+        );
+        assert!(covered.contains(10));
+        assert!(!covered.contains(11));
+        assert!(!covered.contains(12));
+        assert!(!covered.contains(13));
+        assert!(matches!(cache.peek(&11), Some(LineEntry::Stale(_))));
+        assert!(matches!(cache.peek(&12),Some(LineEntry::Fetching(t)) if *t==newer));
+        assert!(matches!(cache.peek(&13),Some(LineEntry::Fetching(t)) if *t==now));
+        cache.put(11, LineEntry::Fetching(newer));
+        requested.remove(10);
+        apply_fetch_batch(
+            &mut cache,
+            SEQ_ZERO,
+            9,
+            &mut covered,
+            fetched(vec![(11, test_line("reloaded")), (12, test_line("new"))]),
+            &requested,
+            newer,
+            9,
+            &[],
+        );
+        assert!(viewport_covered(&covered, 10, 3));
+    }
+
+    #[test]
+    fn resizing_past_the_cache_floor_keeps_the_whole_viewport() {
+        let mut cache = LruCache::new(line_capacity(0, 128));
+        for height in [128, 129, 164, 128] {
+            cache.resize(line_capacity(0, height));
+            let now = Instant::now();
+            let mut requested = RangeSet::new();
+            requested.add_range(0..height as isize);
+            let mut covered = RangeSet::new();
+            let reply = requested
+                .iter_values()
+                .map(|idx| {
+                    cache.put(idx, LineEntry::Fetching(now));
+                    (idx, test_line("visible"))
+                })
+                .collect();
+            apply_fetch_batch(
+                &mut cache,
+                SEQ_ZERO,
+                1,
+                &mut covered,
+                fetched(reply),
+                &requested,
+                now,
+                1,
+                &[],
+            );
+            assert_eq!(cache.len(), height);
+            assert!(requested
+                .iter_values()
+                .all(|i| matches!(cache.peek(&i), Some(LineEntry::Line(_)))));
+            assert!(viewport_covered(&covered, 0, height));
+        }
+        assert_eq!(line_capacity(1000, 129).get(), 1000);
+    }
+
+    #[test]
+    fn reordered_image_rows_are_applied_in_requested_order() {
+        let (mut rows, cells, data) = row_with_image();
+        for i in 12..522 {
+            rows.push((i, test_line("row")));
+        }
+        rows.reverse();
+        let (mut reply, retry) =
+            restore_images(rows, cells, &HashMap::from([((data.hash(), None), data)]));
+        assert!(retry.is_empty());
+        // A later window's data and a missing row must not be installed.
+        reply.retain(|(i, _)| *i != 14);
+        reply.push((900, test_line("outside")));
+        reply.sort_by_key(|(index, _)| std::cmp::Reverse(*index));
+        let now = Instant::now();
+        let mut cache = LruCache::new(NonZeroUsize::new(512).unwrap());
+        let mut want = RangeSet::new();
+        want.add_range(10..522);
+        for row in want.iter_values() {
+            cache.put(row, LineEntry::Fetching(now));
+        }
+        let mut covered = RangeSet::new();
+        apply_fetch_batch(
+            &mut cache,
+            SEQ_ZERO,
+            3,
+            &mut covered,
+            fetched(reply),
+            &want,
+            now,
+            3,
+            &[],
+        );
+        assert_eq!(covered.len(), 511);
+        assert!(!covered.contains(14));
+        assert!(cache.peek(&14).is_none() && cache.peek(&900).is_none());
+        assert!(
+            matches!(cache.peek(&11),Some(LineEntry::Line(line)) if line.get_cell(1).unwrap().attrs().images().is_some())
+        );
+        assert_eq!(cache.peek_lru().map(|(row, _)| *row), Some(10));
+    }
+
+    fn row_with_image() -> (
+        Vec<(StableRowIndex, Line)>,
+        Vec<SerializedImageCell>,
+        Arc<ImageData>,
+    ) {
+        use termwiz::image::{ImageDataType, TextureCoordinate};
+        let data = Arc::new(ImageData::with_data(ImageDataType::new_single_frame(
+            1,
+            1,
+            vec![10, 20, 30, 255],
+        )));
+        let mut line = test_line("ab");
+        let cell = &mut line.cells_mut_for_attr_changes_only()[1];
+        cell.attrs_mut().attach_image(Box::new(ImageCell::new(
+            TextureCoordinate::new_f32(0., 0.),
+            TextureCoordinate::new_f32(1., 1.),
+            Arc::clone(&data),
+        )));
+        let (rows, cells) =
+            SerializedLines::from(vec![(10, test_line("plain")), (11, line)]).extract_data();
+        assert_eq!(cells.len(), 1);
+        (rows, cells, data)
+    }
+    #[test]
+    fn image_rows_are_pending_before_later_output_can_arrive() {
+        let (_, _, pixels) = row_with_image();
+        let mut image = test_line("tile");
+        image.cells_mut_for_attr_changes_only()[0]
+            .attrs_mut()
+            .attach_image(Box::new(ImageCell::new(
+                termwiz::image::TextureCoordinate::new_f32(0., 0.),
+                termwiz::image::TextureCoordinate::new_f32(1., 1.),
+                pixels,
+            )));
+        let message = SerializedLines::from(vec![(3, image), (4, test_line("now"))]);
+        let (text, retry) = immediate_rows(message);
+        assert_eq!(text, vec![(4, test_line("now"))]);
+        assert_eq!(retry.iter_values().collect::<Vec<_>>(), vec![3]);
+    }
+
+    #[test]
+    fn mutable_images_fetch_the_current_owner_even_on_a_cache_hit() {
+        let (_, mut cells, data) = row_with_image();
+        let mut cache = LruCache::new(NonZeroUsize::new(1).unwrap());
+        cache.put((data.hash(), None), data);
+        let (requests, ready) = sources_to_fetch(4, &cells, &mut cache);
+        assert!(requests.is_empty());
+        assert_eq!(ready.len(), 1);
+        cells[0].image_id = Some(12);
+        let mut second = cells[0].clone();
+        second.image_id = Some(13);
+        second.line_idx += 1;
+        cells.push(second);
+        for pane in [4, 6] {
+            let (requests, ready) = sources_to_fetch(pane, &cells, &mut cache);
+            assert!(ready.is_empty());
+            assert_eq!(requests.len(), 2);
+            for im in &cells {
+                let request = &requests[&(im.data_hash, im.image_id)];
+                assert_eq!(request.pane_id, pane);
+                assert_eq!(request.line_idx, im.line_idx);
+            }
+            cells.reverse();
+        }
+        // A hash alone cannot distinguish overlapping placements from
+        // two IDs. Each needs a cell that resolves only its own image.
+        cells[1].line_idx = cells[0].line_idx;
+        let (requests, ready) = sources_to_fetch(6, &cells, &mut cache);
+        assert!(ready.is_empty() && requests.is_empty());
+    }
+
+    #[test]
+    fn a_jump_waits_for_real_rows_but_not_missing_image_pixels() {
+        let mut cache = LruCache::new(NonZeroUsize::new(3).unwrap());
+        cache.put(7, LineEntry::Line(test_line("")));
+        cache.put(8, LineEntry::TextOnly(test_line("text")));
+        assert!(cached_text(&cache, 7..9));
+        assert!(!cached_text(&cache, 6..9));
+        cache.put(6, LineEntry::Fetching(Instant::now()));
+        assert!(!cached_text(&cache, 6..9));
+        cache.put(6, LineEntry::Line(test_line("oldest")));
+        assert!(cached_text(&cache, 6..9));
+    }
+
+    #[test]
+    fn prefetched_history_never_displaces_the_visible_rows() {
+        let now = Instant::now();
+        for (slots, top, expected) in [(3, 0, true), (2, 0, false), (3, 7, false)] {
+            let mut cache = LruCache::new(NonZeroUsize::new(slots).unwrap());
+            for row in 7..9 {
+                cache.put(row, LineEntry::Line(test_line("view")));
+            }
+            let mut fetch = RangeSet::new();
+            prefetch_previous(&mut cache, 7..9, 2, top, now, &mut fetch);
+            assert_eq!(fetch.contains(6), expected);
+            assert_eq!(cache.contains(&6), expected);
+            assert!(cache.contains(&7) && cache.contains(&8));
+            let mut again = RangeSet::new();
+            prefetch_previous(&mut cache, 7..9, 2, top, now, &mut again);
+            assert!(again.is_empty());
+        }
+    }
+
+    #[test]
+    fn separate_fetches_share_only_equal_received_pixels() {
+        let (_, _, a) = row_with_image();
+        let (_, _, b) = row_with_image();
+        let mut cache = LruCache::new(NonZeroUsize::new(4).unwrap());
+        let key = (a.hash(), Some(1));
+        let original = received_image(&mut cache, key, a);
+        let again = received_image(&mut cache, key, b);
+        assert!(Arc::ptr_eq(&original, &again));
+        let (_, _, edited) = row_with_image();
+        *edited.data() =
+            termwiz::image::ImageDataType::new_single_frame(1, 1, vec![80, 60, 40, 255]);
+        assert_eq!(edited.hash(), key.0);
+        let current = received_image(&mut cache, key, edited);
+        assert_ne!(current.hash(), original.hash());
+        assert!(!Arc::ptr_eq(&original, &current));
+        let (_, _, copy) = row_with_image();
+        *copy.data() = current.data().clone();
+        assert!(Arc::ptr_eq(
+            &current,
+            &received_image(&mut cache, key, copy)
+        ));
+    }
+
+    #[test]
+    fn ambiguous_images_keep_the_text_until_the_server_changes_the_row() {
+        let (lines, mut cells, _) = row_with_image();
+        cells[0].image_id = Some(5);
+        let mut next = cells[0].clone();
+        next.image_id = Some(7);
+        cells.push(next);
+        let mut images = LruCache::new(NonZeroUsize::new(4).unwrap());
+        let (requests, ready) = sources_to_fetch(1, &cells, &mut images);
+        let text_only = exclude_ambiguous(&mut cells, &requests, &ready);
+        assert!(requests.is_empty() && cells.is_empty());
+        let (lines, retry) = restore_images(lines, cells, &ready);
+        assert!(retry.is_empty());
+        let mut cache = LruCache::new(NonZeroUsize::new(2).unwrap());
+        let mut wanted = RangeSet::new();
+        wanted.add_range(10..12);
+        let mut covered = wanted.clone();
+        let now = Instant::now();
+        for row in 10..12 {
+            cache.put(row, LineEntry::Fetching(now));
+        }
+        apply_fetch_batch(
+            &mut cache,
+            SEQ_ZERO,
+            1,
+            &mut covered,
+            Ok(FetchedRows { lines, text_only }),
+            &wanted,
+            now,
+            1,
+            &[],
+        );
+        assert!(covered.contains(10) && !covered.contains(11));
+        let Some(LineEntry::TextOnly(line)) = cache.peek(&11) else {
+            panic!("lost text")
+        };
+        assert_eq!(line.get_cell(1).unwrap().str(), "b");
+        stale_all_entries(&mut cache);
+        assert!(matches!(cache.peek(&11), Some(LineEntry::Stale(_))));
+    }
+
+    #[test]
+    fn missing_image_data_does_not_certify_a_text_only_copy() {
+        let (rows, cells, _) = row_with_image();
+        let (rows, retry) = restore_images(rows, cells, &HashMap::new());
+        assert!(retry.contains(11));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 10);
+    }
+    #[test]
+    fn invalid_image_position_requires_a_new_row() {
+        let (rows, mut cells, data) = row_with_image();
+        cells[0].cell_idx = usize::MAX;
+        let (rows, retry) =
+            restore_images(rows, cells, &HashMap::from([((data.hash(), None), data)]));
+        assert!(retry.contains(11));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 10);
+    }
+    #[test]
+    fn complete_image_row_has_the_original_content() {
+        let (rows, cells, data) = row_with_image();
+        let (rows, retry) = restore_images(
+            rows,
+            cells,
+            &HashMap::from([((data.hash(), None), data.clone())]),
+        );
+        assert!(retry.is_empty());
+        assert_eq!(rows.len(), 2);
+        let row = &rows.iter().find(|(r, _)| *r == 11).unwrap().1;
+        let images = row.get_cell(1).unwrap().attrs().images().unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].image_data().hash(), data.hash());
+    }
+    fn viewport_covered(
+        hydrated: &RangeSet<StableRowIndex>,
+        top: StableRowIndex,
+        rows: usize,
+    ) -> bool {
+        rows > 0 && (top..top + rows as StableRowIndex).all(|r| hydrated.contains(r))
+    }
+
+    #[test]
+    fn stale_in_flight_fetch_does_not_strand_viewport_ready() {
+        let mut cache = LruCache::new(NonZeroUsize::new(16).unwrap());
+        let t0 = Instant::now();
+        cache.put(0, LineEntry::Fetching(t0));
+        cache.put(1, LineEntry::LineAndFetching(test_line("old"), t0));
+
+        stale_all_entries(&mut cache);
+        let layout_generation = 1;
+        let mut hydrated_rows = RangeSet::new();
+
+        assert!(cache.get(&0).is_none(), "Fetching entry must be cleared");
+        assert!(
+            matches!(cache.get(&1), Some(LineEntry::Stale(_))),
+            "LineAndFetching entry must revert to Stale"
+        );
+
+        let mut to_fetch = RangeSet::new();
+        to_fetch.add_range(0..2);
+
+        apply_fetch_batch(
+            &mut cache,
+            SEQ_ZERO,
+            layout_generation,
+            &mut hydrated_rows,
+            fetched(vec![(0, test_line("gen0-0")), (1, test_line("gen0-1"))]),
+            &to_fetch,
+            t0,
+            0,
+            &[],
+        );
+        assert!(!viewport_covered(&hydrated_rows, 0, 2));
+        assert!(cache.get(&0).is_none());
+        assert!(matches!(cache.get(&1), Some(LineEntry::Stale(_))));
+
+        let t1 = t0 + Duration::from_millis(5);
+        cache.put(0, LineEntry::Fetching(t1));
+        cache.put(1, LineEntry::LineAndFetching(test_line("old"), t1));
+        apply_fetch_batch(
+            &mut cache,
+            SEQ_ZERO,
+            layout_generation,
+            &mut hydrated_rows,
+            fetched(vec![(0, test_line("gen1-0")), (1, test_line("gen1-1"))]),
+            &to_fetch,
+            t1,
+            1,
+            &[],
+        );
+        assert!(viewport_covered(&hydrated_rows, 0, 2));
+        assert!(matches!(cache.get(&0), Some(LineEntry::Line(_))));
+        assert!(matches!(cache.get(&1), Some(LineEntry::Line(_))));
+    }
+
+    #[test]
+    fn partial_fetch_does_not_mark_full_viewport_ready() {
+        let mut cache = LruCache::new(NonZeroUsize::new(64).unwrap());
+        let mut hydrated_rows = RangeSet::new();
+        let t0 = Instant::now();
+        cache.put(0, LineEntry::Fetching(t0));
+        let mut one_row = RangeSet::new();
+        one_row.add(0);
+
+        apply_fetch_batch(
+            &mut cache,
+            SEQ_ZERO,
+            1,
+            &mut hydrated_rows,
+            fetched(vec![(0, test_line("spinner"))]),
+            &one_row,
+            t0,
+            1,
+            &[],
+        );
+        assert!(!viewport_covered(&hydrated_rows, 0, 40));
+
+        let mut rest = RangeSet::new();
+        rest.add_range(1..40);
+        for row in 1..40 {
+            cache.put(row, LineEntry::Fetching(t0));
+        }
+        apply_fetch_batch(
+            &mut cache,
+            SEQ_ZERO,
+            1,
+            &mut hydrated_rows,
+            fetched((1..40).map(|r| (r, test_line("row"))).collect()),
+            &rest,
+            t0,
+            1,
+            &[],
+        );
+        assert!(viewport_covered(&hydrated_rows, 0, 40));
+    }
+
+    #[test]
+    fn failed_fetch_reverts_in_flight_entries_so_next_render_retries() {
+        let mut cache = LruCache::new(NonZeroUsize::new(16).unwrap());
+        let t0 = Instant::now();
+        cache.put(0, LineEntry::Fetching(t0));
+        cache.put(1, LineEntry::LineAndFetching(test_line("old"), t0));
+        let mut to_fetch = RangeSet::new();
+        to_fetch.add_range(0..2);
+        let mut hydrated_rows = RangeSet::new();
+
+        apply_fetch_batch(
+            &mut cache,
+            SEQ_ZERO,
+            0,
+            &mut hydrated_rows,
+            Err(anyhow!("transient get_lines failure")),
+            &to_fetch,
+            t0,
+            0,
+            &[],
+        );
+        assert!(!viewport_covered(&hydrated_rows, 0, 2));
+        assert!(cache.get(&0).is_none());
+        assert!(matches!(cache.get(&1), Some(LineEntry::Stale(_))));
     }
 }

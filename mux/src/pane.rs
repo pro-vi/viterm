@@ -9,6 +9,7 @@ use rangeset::RangeSet;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use termwiz::hyperlink::Rule;
 use termwiz::input::KeyboardEncoding;
@@ -20,6 +21,73 @@ use wezterm_term::{
     Clipboard, DownloadHandler, KeyCode, KeyModifiers, MouseEvent, Progress, SemanticZone,
     StableRowIndex, TerminalConfiguration, TerminalSize,
 };
+
+// A local command and a mirrored pane share the GUI input boundary.
+// The revision advances only after the asynchronous write or reply ends.
+
+#[derive(Default)]
+struct Operations {
+    count: AtomicUsize,
+    revision: AtomicU64,
+}
+
+static INPUT: Operations = Operations {
+    count: AtomicUsize::new(0),
+    revision: AtomicU64::new(0),
+};
+
+impl Operations {
+    fn begin(&self) -> InputOperation<'_> {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        InputOperation(self)
+    }
+
+    fn settled(&self) -> Option<u64> {
+        let r = self.revision.load(Ordering::SeqCst);
+        (self.count.load(Ordering::SeqCst) == 0 && self.revision.load(Ordering::SeqCst) == r)
+            .then_some(r)
+    }
+}
+
+#[must_use]
+pub struct InputOperation<'a>(&'a Operations);
+
+impl Drop for InputOperation<'_> {
+    fn drop(&mut self) {
+        self.0.revision.fetch_add(1, Ordering::SeqCst);
+        self.0.count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub fn begin_input() -> InputOperation<'static> {
+    INPUT.begin()
+}
+pub fn completed_input_revision() -> Option<u64> {
+    INPUT.settled()
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    #[test]
+    fn a_queued_release_keeps_the_input_pending_across_the_first_reply() {
+        let state = Operations::default();
+        assert_eq!(state.settled(), Some(0));
+        let down = state.begin();
+        let up = state.begin();
+        assert_eq!(state.settled(), None);
+        drop(down);
+        assert_eq!(state.settled(), None);
+        drop(up);
+        assert_eq!(state.settled(), Some(2));
+        let clipboard = state.begin();
+        let paste = state.begin();
+        drop(clipboard);
+        assert_eq!(state.settled(), None);
+        drop(paste);
+        assert_eq!(state.settled(), Some(4));
+    }
+}
 
 static PANE_ID: ::std::sync::atomic::AtomicUsize = ::std::sync::atomic::AtomicUsize::new(0);
 pub type PaneId = usize;
@@ -204,6 +272,12 @@ pub trait Pane: Downcast + Send + Sync {
     /// the first row in the range.
     fn get_lines(&self, lines: Range<StableRowIndex>) -> (StableRowIndex, Vec<Line>);
 
+    /// Request missing history before a draw. A remote pane can defer the
+    /// frame until it has text for every row, including genuine blank lines.
+    fn prepare_scrollback(&self, _lines: Range<StableRowIndex>) -> bool {
+        true
+    }
+
     fn with_lines_mut(&self, lines: Range<StableRowIndex>, with_lines: &mut dyn WithPaneLines);
 
     fn for_each_logical_line_in_stable_range_mut(
@@ -247,6 +321,17 @@ pub trait Pane: Downcast + Send + Sync {
     }
     fn reader(&self) -> anyhow::Result<Option<Box<dyn std::io::Read + Send>>>;
     fn writer(&self) -> MappedMutexGuard<'_, dyn std::io::Write>;
+
+    /// Report the result of a raw write to the requesting client. Panes
+    /// with an asynchronous PTY writer complete it on their writer thread.
+    fn submit_input(
+        &self,
+        data: Vec<u8>,
+        done: wezterm_term::InputCompletion,
+    ) -> std::io::Result<()> {
+        done(self.writer().write_all(&data));
+        Ok(())
+    }
     fn resize(&self, size: TerminalSize) -> anyhow::Result<()>;
     /// Called as a hint that the pane is being resized as part of
     /// a zoom-to-fill-all-the-tab-space operation.

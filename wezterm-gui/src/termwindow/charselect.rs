@@ -31,6 +31,7 @@ struct MatchResults {
 }
 
 pub struct CharSelector {
+    origin: Option<super::InteractionToken>,
     group: RefCell<CharSelectGroup>,
     element: RefCell<Option<Vec<ComputedElement>>>,
     selection: RefCell<String>,
@@ -351,7 +352,7 @@ fn compute_matches(selection: &str, aliases: &[Alias], group: CharSelectGroup) -
 }
 
 impl CharSelector {
-    pub fn new(_term_window: &mut TermWindow, args: &CharSelectArguments) -> Self {
+    pub fn new(term_window: &mut TermWindow, args: &CharSelectArguments) -> Self {
         let aliases = build_aliases();
         let has_recents = aliases[0].group == CharSelectGroup::RecentlyUsed;
         let group = args.group.unwrap_or_else(|| {
@@ -363,6 +364,9 @@ impl CharSelector {
         });
 
         Self {
+            origin: term_window
+                .get_active_pane_or_overlay()
+                .map(|p| super::InteractionToken::new(term_window, &p)),
             element: RefCell::new(None),
             selection: RefCell::new(String::new()),
             group: RefCell::new(group),
@@ -668,6 +672,14 @@ impl Modal for CharSelector {
                     },
                 };
                 let item = &self.aliases[alias_idx];
+                let Some(pane) = self
+                    .origin
+                    .as_ref()
+                    .and_then(|origin| origin.source(term_window))
+                else {
+                    log::error!("The original character selection pane is no longer active");
+                    return Ok(true);
+                };
                 if let Err(err) = save_recent(item) {
                     log::error!("Error while saving recents: {err:#}");
                 }
@@ -681,9 +693,7 @@ impl Modal for CharSelector {
                 if self.copy_on_select {
                     term_window.copy_to_clipboard(self.copy_to, glyph.clone());
                 }
-                if let Some(pane) = term_window.get_active_pane_or_overlay() {
-                    pane.writer().write_all(glyph.as_bytes()).ok();
-                }
+                pane.writer().write_all(glyph.as_bytes())?;
                 term_window.cancel_modal();
                 return Ok(true);
             }

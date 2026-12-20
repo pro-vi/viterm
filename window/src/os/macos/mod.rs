@@ -13,7 +13,9 @@ pub mod connection;
 pub mod menu;
 pub mod window;
 
+mod input_state;
 mod keycodes;
+pub use input_state::InputMonitor;
 
 pub use self::window::*;
 pub use bitmap::*;

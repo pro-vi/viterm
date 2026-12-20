@@ -7,12 +7,12 @@ use std::ops::Range;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use termwiz::cell::{unicode_column_width, Cell, CellAttributes};
-use termwiz::color::{AnsiColor, ColorSpec};
+use termwiz::color::{AnsiColor, ColorAttribute, ColorSpec, SrgbaTuple};
 use termwiz::escape::csi::Sgr;
 use termwiz::escape::parser::Parser;
 use termwiz::escape::{Action, ControlCode, CSI};
 use termwiz::surface::SEQ_ZERO;
-use termwiz_funcs::{format_as_escapes, FormatColor, FormatItem};
+use termwiz_funcs::{format_as_escapes, truncate_right, FormatColor, FormatItem};
 use wezterm_term::{Line, Progress};
 use window::{IntegratedTitleButton, IntegratedTitleButtonAlignment, IntegratedTitleButtonStyle};
 
@@ -32,8 +32,10 @@ pub struct TabBarState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabBarItem {
     None,
-    LeftStatus,
-    RightStatus,
+    /// The left status area of the given tab bar row, counting from 0.
+    LeftStatus(usize),
+    /// The right status area of the given tab bar row, counting from 0.
+    RightStatus(usize),
     Tab {
         tab_idx: usize,
         active: bool,
@@ -42,6 +44,18 @@ pub enum TabBarItem {
     /// the active tab.
     TabGroup {
         group_idx: usize,
+        active: bool,
+    },
+    /// A collapsed overflow stub or folder cap inside an inline-expanded tab
+    /// group. Clicking it opens the full group popup; `scroll_to_end` targets
+    /// the start (`Some(false)`), end (`Some(true)`), or active tab (`None`).
+    TabGroupStub {
+        group_idx: usize,
+        scroll_to_end: Option<bool>,
+    },
+    /// The item `command_overlay_tab` asks for; `active` while the window
+    /// shows its command overlay.
+    CommandOverlay {
         active: bool,
     },
     NewTabButton,
@@ -54,6 +68,101 @@ pub enum TabBarItem {
 pub struct TabGroupSpec {
     pub tabs: Vec<TabId>,
     pub label: String,
+    /// Tabs of the group to name after the label, in order, each by its
+    /// number and a glyph, such as a tab whose program waits for input.
+    pub marks: Vec<TabGroupMark>,
+    /// Text after the marks, such as a sign that some tab is busy.
+    pub busy: Option<String>,
+    /// Optional title background color for the folded group item, painted as
+    /// tab fill or title text according to `fancy_tab_bar_style`.
+    pub background: Option<SrgbaTuple>,
+    /// Optional colors for the trailing deck layers behind the group item, in
+    /// priority order (index 0 is the primary status painted on the front face
+    /// when `background` is shown).
+    pub strips: Vec<SrgbaTuple>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabGroupMark {
+    pub tab: TabId,
+    pub glyph: String,
+}
+
+/// The number the tab bar draws for the tab at `tab_index`.
+pub fn tab_number(tab_index: usize, zero_based: bool) -> usize {
+    if zero_based {
+        tab_index
+    } else {
+        tab_index + 1
+    }
+}
+
+/// The parts of a folded group's text: its tab numbers, its label, its marks
+/// (each a tab number and a glyph) and its busy text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupTitle {
+    pub prefix: String,
+    pub label: String,
+    pub marks: Vec<String>,
+    pub busy: Option<String>,
+}
+
+impl GroupTitle {
+    /// The whole text, ` prefix label mark mark busy `.
+    pub fn text(&self) -> String {
+        self.compose(&self.label, self.marks.len(), true)
+    }
+
+    fn compose(&self, label: &str, marks: usize, busy: bool) -> String {
+        let mut out = format!("{}{}", self.prefix, label);
+        for mark in &self.marks[..marks] {
+            out.push(' ');
+            out.push_str(mark);
+        }
+        let dropped = self.marks.len() - marks;
+        if dropped > 0 {
+            out.push_str(&format!(" +{dropped}"));
+        }
+        if busy {
+            if let Some(b) = &self.busy {
+                out.push(' ');
+                out.push_str(b);
+            }
+        }
+        out.push(' ');
+        out
+    }
+
+    /// The text in at most `cells` cells, cut so that the marks go last: the
+    /// label shortens first, down to one character and an ellipsis; then the
+    /// busy text goes; then marks go from the end, `+n` saying how many.
+    /// The result is wider than `cells` when even the numbers, the shortest
+    /// label and `+n` do not fit; a caller that must fit then cuts it.
+    pub fn fit(&self, cells: usize) -> String {
+        let width = |s: &str| unicode_column_width(s, None);
+        let full = self.text();
+        if width(&full) <= cells {
+            return full;
+        }
+        let rest = width(&self.compose("", self.marks.len(), true));
+        if rest + 2 <= cells {
+            return self.compose(&shorten(&self.label, cells - rest), self.marks.len(), true);
+        }
+        let shortest = shorten(&self.label, 2);
+        (0..=self.marks.len())
+            .rev()
+            .map(|marks| self.compose(&shortest, marks, false))
+            .find(|text| width(text) <= cells)
+            .unwrap_or_else(|| self.compose(&shortest, 0, false))
+    }
+}
+
+/// `label` in at most `cells` cells, ending in an ellipsis when cut.
+fn shorten(label: &str, cells: usize) -> String {
+    if unicode_column_width(label, None) <= cells {
+        return label.to_string();
+    }
+    format!("{}\u{2026}", truncate_right(label, cells.saturating_sub(1)))
 }
 
 /// A group drawn as one item: the tabs it holds, in tab order, each with the
@@ -64,6 +173,140 @@ pub struct FoldedTabGroup {
     /// The ids of the tabs in `tabs`, which name the group while tabs move.
     pub ids: Vec<TabId>,
     pub titles: Vec<Line>,
+    /// The parts of the item's own text, for cutting it to a width.
+    pub text: GroupTitle,
+    /// Display label from the group's spec, used for inline expansion headers
+    /// and collapsed neighbor stubs.
+    pub label: String,
+    /// Priority-ordered attention marks `(tab_idx, glyph)` for members of this
+    /// group, used to surface hidden-tab marks on collapsed inline-expand stubs.
+    pub marks: Vec<(usize, String)>,
+    /// Colors for the trailing deck layers behind the group item, copied from
+    /// the spec that folded it.
+    pub strips: Vec<SrgbaTuple>,
+}
+
+/// Which side of an inline-expanded tab group a stub represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StubDirection {
+    Left,
+    Right,
+    Header,
+}
+
+/// The subrange of offsets within a `len`-tab group to show inline around
+/// `active_offset`. `radius = None` shows all tabs; `Some(r)` shows up to
+/// `2 * r + 1` tabs, borrowing slots inward from the opposite side when near
+/// an edge so edge tabs stay as informative as middle tabs.
+pub fn local_expand_window(
+    len: usize,
+    active_offset: usize,
+    radius: Option<usize>,
+) -> Range<usize> {
+    if len == 0 {
+        return 0..0;
+    }
+    let Some(rad) = radius else {
+        return 0..len;
+    };
+    let active = active_offset.min(len - 1);
+    let want = rad.saturating_mul(2).saturating_add(1).min(len);
+    let mut start = active.saturating_sub(rad);
+    let mut end = (active.saturating_add(rad).saturating_add(1)).min(len);
+    while end - start < want {
+        if start > 0 {
+            start -= 1;
+        } else if end < len {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    start..end
+}
+
+fn shorten_stub_label(label: &str, max_cells: usize) -> String {
+    if unicode_column_width(label, None) <= max_cells {
+        return label.to_string();
+    }
+    format!(
+        "{}\u{2026}",
+        truncate_right(label, max_cells.saturating_sub(1))
+    )
+}
+
+/// Formats a collapsed stub or folder header label inside an inline-expanded
+/// tab group. Hidden ranges keep up to `max_marks` priority-ordered attention
+/// marks and append `+N` whenever additional marks are omitted so urgent
+/// statuses are never silently dropped.
+pub fn format_stub_label(
+    label: Option<&str>,
+    range: &Range<usize>,
+    marks: &[(usize, &str)],
+    max_marks: usize,
+    dir: StubDirection,
+    show_index: bool,
+    zero_based: bool,
+) -> String {
+    let base = if zero_based { 0 } else { 1 };
+    match dir {
+        StubDirection::Header => {
+            let short = shorten_stub_label(label.unwrap_or(""), 12);
+            if short.is_empty() {
+                " \u{25be} ".to_string()
+            } else {
+                format!(" {short} \u{25be} ")
+            }
+        }
+        StubDirection::Left | StubDirection::Right => {
+            let mut parts: Vec<String> = Vec::new();
+            if dir == StubDirection::Left {
+                parts.push("\u{25c0}".to_string());
+                if let Some(lbl) = label.filter(|s| !s.is_empty()) {
+                    parts.push(shorten_stub_label(lbl, 10));
+                }
+            }
+            let shown = marks.len().min(max_marks);
+            let dropped = marks.len().saturating_sub(shown);
+            // When every hidden tab in `range` is already named by a displayed
+            // indexed mark (e.g. a single marked tab `58✓`, or two marked tabs
+            // `58! 59✓`), omit the leading index range so we never repeat `58 58✓`.
+            let all_hidden_named_by_marks = show_index
+                && !range.is_empty()
+                && dropped == 0
+                && shown > 0
+                && range
+                    .clone()
+                    .all(|idx| marks[..shown].iter().any(|&(m, _)| m == idx));
+            if !all_hidden_named_by_marks {
+                if show_index && !range.is_empty() {
+                    let first = range.start + base;
+                    let last = range.end - 1 + base;
+                    if first == last {
+                        parts.push(format!("{first}"));
+                    } else {
+                        parts.push(format!("{first}\u{2013}{last}"));
+                    }
+                } else if !range.is_empty() {
+                    parts.push(format!("+{}", range.len()));
+                }
+            }
+            for &(tab_idx, glyph) in &marks[..shown] {
+                if show_index {
+                    parts.push(format!("{}{}", tab_idx + base, glyph));
+                } else {
+                    parts.push(glyph.to_string());
+                }
+            }
+            if dropped > 0 {
+                parts.push(format!("+{dropped}"));
+            }
+            if dir == StubDirection::Right {
+                parts.push("\u{25b6}".to_string());
+            }
+            format!(" {} ", parts.join(" "))
+        }
+    }
 }
 
 impl FoldedTabGroup {
@@ -123,22 +366,42 @@ pub fn folded_ranges(groups: &[TabGroupSpec], tab_ids: &[TabId]) -> Vec<(usize, 
 /// The start of a folded group's item, before its label: a space, then the
 /// numbers of the first and last tabs it holds, numbered as the tab bar
 /// numbers tabs. A hint takes its cells (`hinted_title`).
-pub fn tab_group_prefix(tabs: &Range<usize>, show_index: bool, zero_based: bool) -> String {
+fn tab_group_prefix(tabs: &Range<usize>, show_index: bool, zero_based: bool) -> String {
     if show_index {
-        let base = if zero_based { 0 } else { 1 };
-        format!(" {}\u{2013}{}: ", tabs.start + base, tabs.end - 1 + base)
+        format!(
+            " {}\u{2013}{}: ",
+            tab_number(tabs.start, zero_based),
+            tab_number(tabs.end - 1, zero_based)
+        )
     } else {
         " ".to_string()
     }
 }
 
-/// The text of a folded group's item: its prefix, then its label.
-fn tab_group_text(tabs: &Range<usize>, label: &str, show_index: bool, zero_based: bool) -> String {
-    format!(
-        "{}{} ",
-        tab_group_prefix(tabs, show_index, zero_based),
-        label
-    )
+/// The parts of a folded group's text: the numbers of the first and last
+/// tabs it holds, then its label, then its marks, each the number of its tab
+/// and its glyph, all numbered as the tab bar numbers tabs.
+fn group_title(
+    tabs: &Range<usize>,
+    tab_ids: &[TabId],
+    spec: &TabGroupSpec,
+    show_index: bool,
+    zero_based: bool,
+) -> GroupTitle {
+    let marks = spec
+        .marks
+        .iter()
+        .filter_map(|mark| {
+            let idx = tabs.clone().find(|&idx| tab_ids[idx] == mark.tab)?;
+            Some(format!("{}{}", tab_number(idx, zero_based), mark.glyph))
+        })
+        .collect();
+    GroupTitle {
+        prefix: tab_group_prefix(tabs, show_index, zero_based),
+        label: spec.label.clone(),
+        marks,
+        busy: spec.busy.clone(),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -335,12 +598,7 @@ fn compute_tab_title(
                 if config.show_tab_index_in_tab_bar {
                     let index = format!(
                         "{classic_spacing}{}: ",
-                        tab.tab_index
-                            + if config.tab_and_split_indices_are_zero_based {
-                                0
-                            } else {
-                                1
-                            }
+                        tab_number(tab.tab_index, config.tab_and_split_indices_are_zero_based)
                     );
                     len += unicode_column_width(&index, None);
                     items.push(FormatItem::Text(index));
@@ -544,10 +802,17 @@ impl TabBarState {
         pane_info: &[PaneInformation],
         colors: Option<&TabBarColors>,
         config: &ConfigHandle,
-        left_status: &str,
-        right_status: &str,
+        left_status: &[String],
+        right_status: &[String],
         groups: &[TabGroupSpec],
+        command_overlay_shown: bool,
     ) -> Self {
+        // Row 0 is the row the single-row tab bar has always had, and is the
+        // only one the retro tab bar can draw. Any further rows exist only
+        // when the fancy tab bar is showing more than one.
+        let first = |v: &[String]| v.first().cloned().unwrap_or_default();
+        let left_status_first = first(left_status);
+        let right_status_first = first(right_status);
         let colors = colors.cloned().unwrap_or_else(TabBarColors::default);
 
         let active_cell_attrs = colors.active_tab().as_cell_attributes();
@@ -583,14 +848,16 @@ impl TabBarState {
         // menu with tab creation options) and the other three chars
         // are symbols representing minimize, maximize and close.
 
-        let mut active_tab_no = 0;
+        // None when no tab is active, as while a command overlay covers the
+        // tabs.
+        let mut active_tab_no = None;
 
         let tab_titles: Vec<TitleText> = if config.show_tabs_in_tab_bar {
             tab_info
                 .iter()
                 .map(|tab| {
                     if tab.is_active {
-                        active_tab_no = tab.tab_index;
+                        active_tab_no = Some(tab.tab_index);
                     }
                     compute_tab_title(
                         tab,
@@ -608,8 +875,25 @@ impl TabBarState {
         let titles_len: usize = tab_titles.iter().map(|s| s.len).sum();
         let number_of_tabs = tab_titles.len();
 
-        let available_cells =
-            title_width.saturating_sub(number_of_tabs.saturating_sub(1) + new_tab.len());
+        // The command_overlay_tab item: titled as the command palette titles
+        // its command.
+        let overlay_text = config.command_overlay_tab.as_ref().map(|overlay| {
+            let label = overlay
+                .label_for_palette()
+                .unwrap_or_else(|| "Command overlay".to_string());
+            if config.use_fancy_tab_bar {
+                label
+            } else {
+                format!(" {label} ")
+            }
+        });
+        let overlay_width = overlay_text
+            .as_ref()
+            .map(|text| parse_status_text(text, CellAttributes::default()).len())
+            .unwrap_or(0);
+
+        let available_cells = title_width
+            .saturating_sub(number_of_tabs.saturating_sub(1) + new_tab.len() + overlay_width);
         let tab_width_max = if config.use_fancy_tab_bar || available_cells >= titles_len {
             // We can render each title with its full width
             usize::max_value()
@@ -649,16 +933,46 @@ impl TabBarState {
             Self::integrated_title_buttons(mouse_x, &mut x, config, &mut items, &mut line, &colors);
         }
 
-        let left_status_line = parse_status_text(left_status, black_cell.attrs().clone());
+        let left_status_line = parse_status_text(&left_status_first, black_cell.attrs().clone());
         if left_status_line.len() > 0 {
             items.push(TabEntry {
-                item: TabBarItem::LeftStatus,
+                item: TabBarItem::LeftStatus(0),
                 title: left_status_line.clone(),
                 x,
                 width: left_status_line.len(),
             });
             x += left_status_line.len();
             line.append_line(left_status_line, SEQ_ZERO);
+        }
+
+        if let Some(text) = &overlay_text {
+            let width = overlay_width;
+            let hover = !command_overlay_shown && is_tab_hover(mouse_x, x, width);
+            let cell_attrs = if command_overlay_shown {
+                &active_cell_attrs
+            } else if hover {
+                &inactive_hover_attrs
+            } else {
+                &inactive_cell_attrs
+            };
+            let title = parse_status_text(
+                text,
+                if config.use_fancy_tab_bar {
+                    CellAttributes::default()
+                } else {
+                    cell_attrs.clone()
+                },
+            );
+            items.push(TabEntry {
+                item: TabBarItem::CommandOverlay {
+                    active: command_overlay_shown,
+                },
+                title: title.clone(),
+                x,
+                width,
+            });
+            line.append_line(title, SEQ_ZERO);
+            x += width;
         }
 
         let tab_ids: Vec<TabId> = tab_info.iter().map(|tab| tab.tab_id).collect();
@@ -687,14 +1001,16 @@ impl TabBarState {
                         parse_status_text(&esc, CellAttributes::default())
                     })
                     .collect();
-                let text = tab_group_text(
+                let group_text = group_title(
                     &range,
-                    &groups[group_idx].label,
+                    &tab_ids,
+                    &groups[group_idx],
                     config.show_tab_index_in_tab_bar,
                     config.tab_and_split_indices_are_zero_based,
                 );
+                let text = group_text.text();
                 let width_guess = unicode_column_width(&text, None).min(tab_width_max);
-                let active = range.contains(&active_tab_no);
+                let active = active_tab_no.map_or(false, |no| range.contains(&no));
                 let hover = !active && is_tab_hover(mouse_x, x, width_guess);
                 let cell_attrs = if active {
                     &active_cell_attrs
@@ -703,17 +1019,22 @@ impl TabBarState {
                 } else {
                     &inactive_cell_attrs
                 };
-                let mut group_line = parse_status_text(
-                    &text,
-                    if config.use_fancy_tab_bar {
-                        CellAttributes::default()
-                    } else {
-                        cell_attrs.clone()
-                    },
-                );
+                let mut base_attrs = if config.use_fancy_tab_bar {
+                    CellAttributes::default()
+                } else {
+                    cell_attrs.clone()
+                };
+                if let Some(bg) = groups[group_idx].background {
+                    base_attrs.set_background(ColorAttribute::TrueColorWithDefaultFallback(bg));
+                }
+                let mut group_line = parse_status_text(&text, base_attrs.clone());
                 let title = group_line.clone();
                 if group_line.len() > tab_width_max {
-                    group_line.resize(tab_width_max, SEQ_ZERO);
+                    // Cut so that the marks go last (`GroupTitle::fit`).
+                    group_line = parse_status_text(&group_text.fit(tab_width_max), base_attrs);
+                    if group_line.len() > tab_width_max {
+                        group_line.resize(tab_width_max, SEQ_ZERO);
+                    }
                 }
                 let width = group_line.len();
                 items.push(TabEntry {
@@ -725,10 +1046,22 @@ impl TabBarState {
                     x,
                     width,
                 });
+                let marks = groups[group_idx]
+                    .marks
+                    .iter()
+                    .filter_map(|mark| {
+                        let idx = range.clone().find(|&idx| tab_ids[idx] == mark.tab)?;
+                        Some((idx, mark.glyph.clone()))
+                    })
+                    .collect();
                 folded.push(FoldedTabGroup {
                     tabs: range.clone(),
                     ids: tab_ids[range.clone()].to_vec(),
                     titles,
+                    text: group_text,
+                    label: groups[group_idx].label.clone(),
+                    marks,
+                    strips: groups[group_idx].strips.clone(),
                 });
                 line.append_line(group_line, SEQ_ZERO);
                 x += width;
@@ -737,7 +1070,7 @@ impl TabBarState {
             }
 
             let tab_title_len = tab_title.len.min(tab_width_max);
-            let active = tab_idx == active_tab_no;
+            let active = active_tab_no == Some(tab_idx);
             let hover = !active && is_tab_hover(mouse_x, x, tab_title_len);
 
             // Recompute the title so that it factors in both the hover state
@@ -863,9 +1196,10 @@ impl TabBarState {
 
         let status_space_available = title_width.saturating_sub(x);
 
-        let mut right_status_line = parse_status_text(right_status, black_cell.attrs().clone());
+        let mut right_status_line =
+            parse_status_text(&right_status_first, black_cell.attrs().clone());
         items.push(TabEntry {
-            item: TabBarItem::RightStatus,
+            item: TabBarItem::RightStatus(0),
             title: right_status_line.clone(),
             x,
             width: status_space_available,
@@ -886,6 +1220,32 @@ impl TabBarState {
         {
             x = title_width;
             Self::integrated_title_buttons(mouse_x, &mut x, config, &mut items, &mut line, &colors);
+        }
+
+        // Status for the rows below the first. These have no place in `line`,
+        // which is the single line the retro tab bar draws, so they are carried
+        // as zero-width entries that only the fancy tab bar reads.
+        for (row, status) in left_status.iter().enumerate().skip(1) {
+            if status.is_empty() {
+                continue;
+            }
+            items.push(TabEntry {
+                item: TabBarItem::LeftStatus(row),
+                title: parse_status_text(status, black_cell.attrs().clone()),
+                x: 0,
+                width: 0,
+            });
+        }
+        for (row, status) in right_status.iter().enumerate().skip(1) {
+            if status.is_empty() {
+                continue;
+            }
+            items.push(TabEntry {
+                item: TabBarItem::RightStatus(row),
+                title: parse_status_text(status, black_cell.attrs().clone()),
+                x: 0,
+                width: 0,
+            });
         }
 
         Self {
@@ -1026,7 +1386,93 @@ mod test {
         TabGroupSpec {
             tabs: tabs.to_vec(),
             label: label.to_string(),
+            marks: vec![],
+            busy: None,
+            background: None,
+            strips: vec![],
         }
+    }
+
+    fn title(marks: &[&str], busy: Option<&str>) -> GroupTitle {
+        GroupTitle {
+            prefix: " 5\u{2013}10: ".to_string(),
+            label: "philemon".to_string(),
+            marks: marks.iter().map(|m| m.to_string()).collect(),
+            busy: busy.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_tab_number_counts_from_one_unless_indices_are_zero_based() {
+        assert_eq!(tab_number(4, false), 5);
+        assert_eq!(tab_number(4, true), 4);
+    }
+
+    #[test]
+    fn a_group_title_names_its_marks_after_its_label() {
+        assert_eq!(
+            title(&["7!", "6\u{2713}", "8\u{25c6}"], Some("\u{25cc}")).text(),
+            " 5\u{2013}10: philemon 7! 6\u{2713} 8\u{25c6} \u{25cc} "
+        );
+        assert_eq!(title(&[], None).text(), " 5\u{2013}10: philemon ");
+    }
+
+    #[test]
+    fn a_group_title_that_fits_is_not_cut() {
+        let t = title(&["7!"], None);
+        assert_eq!(t.fit(100), t.text());
+    }
+
+    #[test]
+    fn a_group_title_shortens_its_label_before_any_mark() {
+        let t = title(&["7!", "6\u{2713}"], Some("\u{25cc}"));
+        // prefix 7 cells, " 7! 6✓ ◌ " 9 cells: 16 cells leave 4 for the label.
+        assert_eq!(
+            t.fit(20),
+            " 5\u{2013}10: phi\u{2026} 7! 6\u{2713} \u{25cc} "
+        );
+    }
+
+    #[test]
+    fn a_group_title_drops_busy_then_marks_from_the_end() {
+        let t = title(&["7!", "6\u{2713}", "8\u{25c6}"], Some("\u{25cc}"));
+        assert_eq!(t.fit(19), " 5\u{2013}10: p\u{2026} 7! 6\u{2713} 8\u{25c6} ");
+        // Two marks and "+1" need 19 cells, so 18 keeps one mark.
+        assert_eq!(t.fit(18), " 5\u{2013}10: p\u{2026} 7! +2 ");
+        assert_eq!(t.fit(14), " 5\u{2013}10: p\u{2026} +3 ");
+    }
+
+    #[test]
+    fn a_group_title_never_cuts_its_numbers_or_a_mark() {
+        let t = title(&["7!", "6\u{2713}"], None);
+        let tight = t.fit(3);
+        assert!(tight.starts_with(" 5\u{2013}10: "));
+        assert!(tight.contains(" +2"));
+    }
+
+    #[test]
+    fn a_group_numbers_its_marks_as_the_bar_numbers_tabs() {
+        let mut s = spec(&[11, 12, 13], "p");
+        s.marks = vec![
+            TabGroupMark {
+                tab: 12,
+                glyph: "!".to_string(),
+            },
+            TabGroupMark {
+                tab: 99,
+                glyph: "?".to_string(),
+            },
+        ];
+        let ids = [10, 11, 12, 13];
+        assert_eq!(
+            group_title(&(1..4), &ids, &s, true, false).marks,
+            vec!["3!"]
+        );
+        assert_eq!(group_title(&(1..4), &ids, &s, true, true).marks, vec!["2!"]);
+        assert_eq!(
+            group_title(&(1..4), &ids, &s, true, true).prefix,
+            " 1\u{2013}3: "
+        );
     }
 
     fn tab(tab_id: TabId, tab_index: usize, is_active: bool) -> TabInformation {
@@ -1088,15 +1534,12 @@ mod test {
 
     #[test]
     fn a_group_reads_its_first_and_last_tab_numbers() {
-        assert_eq!(
-            tab_group_text(&(1..4), "work", true, false),
-            " 2\u{2013}4: work "
-        );
-        assert_eq!(
-            tab_group_text(&(1..4), "work", true, true),
-            " 1\u{2013}3: work "
-        );
-        assert_eq!(tab_group_text(&(1..4), "work", false, false), " work ");
+        let s = spec(&[11, 12, 13], "work");
+        let ids = [10, 11, 12, 13];
+        let text = |show, zero| group_title(&(1..4), &ids, &s, show, zero).text();
+        assert_eq!(text(true, false), " 2\u{2013}4: work ");
+        assert_eq!(text(true, true), " 1\u{2013}3: work ");
+        assert_eq!(text(false, false), " work ");
     }
 
     #[test]
@@ -1113,9 +1556,10 @@ mod test {
             &[],
             None,
             &config,
-            "",
-            "",
+            &[],
+            &[],
             &[spec(&[11, 12, 13], "work")],
+            false,
         );
         let kinds: Vec<TabBarItem> = bar
             .items()
@@ -1170,9 +1614,10 @@ mod test {
             &[],
             None,
             &config,
-            "",
-            "",
+            &[],
+            &[],
             &[spec(&[10, 12], "apart")],
+            false,
         );
         let tabs_drawn = bar
             .items()
@@ -1181,5 +1626,342 @@ mod test {
             .count();
         assert_eq!(tabs_drawn, 4);
         assert!(bar.folded().is_empty());
+    }
+
+    #[test]
+    fn a_group_background_paints_every_cell_of_its_title() {
+        config::designate_this_as_the_main_thread();
+        let config = ConfigHandle::default_config();
+        let tabs: Vec<TabInformation> = (0..4).map(|i| tab(10 + i, i as usize, false)).collect();
+        let tint: SrgbaTuple = "#241b3d".parse().unwrap();
+        let mut tinted = spec(&[10, 11], "busy");
+        tinted.background = Some(tint);
+        let plain = spec(&[12, 13], "idle");
+        let bar = TabBarState::new(
+            200,
+            None,
+            &tabs,
+            &[],
+            None,
+            &config,
+            &[],
+            &[],
+            &[tinted, plain],
+            false,
+        );
+        let groups: Vec<&TabEntry> = bar
+            .items()
+            .iter()
+            .filter(|e| matches!(e.item, TabBarItem::TabGroup { .. }))
+            .collect();
+        assert_eq!(groups.len(), 2);
+        let expected = ColorAttribute::TrueColorWithDefaultFallback(tint);
+        assert!(groups[0]
+            .title
+            .visible_cells()
+            .all(|cell| cell.attrs().background() == expected));
+        assert!(groups[1]
+            .title
+            .visible_cells()
+            .all(|cell| cell.attrs().background() == ColorAttribute::Default));
+    }
+
+    #[test]
+    fn a_group_strips_are_carried_onto_its_folded_group() {
+        config::designate_this_as_the_main_thread();
+        let config = ConfigHandle::default_config();
+        let tabs: Vec<TabInformation> = (0..4).map(|i| tab(10 + i, i as usize, false)).collect();
+        let green: SrgbaTuple = "#289171".parse().unwrap();
+        let purple: SrgbaTuple = "#8552D6".parse().unwrap();
+        let mut mixed = spec(&[10, 11], "club");
+        mixed.strips = vec![green, purple];
+        let idle = spec(&[12, 13], "idle");
+        let bar = TabBarState::new(
+            200,
+            None,
+            &tabs,
+            &[],
+            None,
+            &config,
+            &[],
+            &[],
+            &[mixed, idle],
+            false,
+        );
+        assert_eq!(bar.folded().len(), 2);
+        assert_eq!(bar.folded()[0].strips, vec![green, purple]);
+        assert!(bar.folded()[1].strips.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod command_overlay_test {
+    use super::*;
+    use config::keyassignment::SpawnCommand;
+    use config::Config;
+
+    fn tabs(active: Option<usize>) -> Vec<TabInformation> {
+        (0..3)
+            .map(|idx| TabInformation {
+                tab_id: idx,
+                tab_index: idx,
+                is_active: Some(idx) == active,
+                is_last_active: false,
+                active_pane: None,
+                window_id: 0,
+                tab_title: format!("tab-{idx}"),
+            })
+            .collect()
+    }
+
+    fn active_tabs(tabs: &[TabInformation]) -> Vec<usize> {
+        let config = ConfigHandle::default_config();
+        TabBarState::new(200, None, tabs, &[], None, &config, &[], &[], &[], false)
+            .items()
+            .iter()
+            .filter_map(|entry| match entry.item {
+                TabBarItem::Tab {
+                    tab_idx,
+                    active: true,
+                } => Some(tab_idx),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_bar_draws_no_tab_active_when_none_is() {
+        config::designate_this_as_the_main_thread();
+        assert_eq!(active_tabs(&tabs(Some(1))), vec![1]);
+        assert_eq!(active_tabs(&tabs(None)), Vec::<usize>::new());
+    }
+
+    fn bar(config: &ConfigHandle, shown: bool) -> TabBarState {
+        TabBarState::new(
+            200,
+            None,
+            &tabs(Some(1)),
+            &[],
+            None,
+            config,
+            &[],
+            &[],
+            &[],
+            shown,
+        )
+    }
+
+    fn overlay_items(bar: &TabBarState) -> Vec<(usize, bool, String)> {
+        bar.items()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| match entry.item {
+                TabBarItem::CommandOverlay { active } => {
+                    Some((i, active, entry.title.as_str().trim().to_string()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn command_overlay_tab_is_one_item_before_the_tabs_and_lit_while_shown() {
+        config::designate_this_as_the_main_thread();
+        let mut with_tab = Config::default_config();
+        with_tab.command_overlay_tab = Some(SpawnCommand {
+            label: Some("\u{d8}".to_string()),
+            args: Some(vec!["top".to_string()]),
+            ..Default::default()
+        });
+        let config = ConfigHandle::from_config(with_tab);
+
+        let hidden = bar(&config, false);
+        let first_tab = hidden
+            .items()
+            .iter()
+            .position(|entry| matches!(entry.item, TabBarItem::Tab { .. }))
+            .unwrap();
+        assert_eq!(
+            overlay_items(&hidden),
+            vec![(first_tab - 1, false, "\u{d8}".to_string())]
+        );
+
+        let shown = bar(&config, true);
+        assert_eq!(overlay_items(&shown).len(), 1);
+        assert!(overlay_items(&shown)[0].1);
+
+        let without = bar(&ConfigHandle::default_config(), false);
+        assert!(overlay_items(&without).is_empty());
+    }
+    #[test]
+    fn command_overlay_tab_without_a_label_is_titled_by_its_args() {
+        config::designate_this_as_the_main_thread();
+        let mut with_tab = Config::default_config();
+        with_tab.command_overlay_tab = Some(SpawnCommand {
+            args: Some(vec!["htop".to_string(), "-d".to_string(), "5".to_string()]),
+            ..Default::default()
+        });
+        let bar = bar(&ConfigHandle::from_config(with_tab), false);
+        assert_eq!(overlay_items(&bar)[0].2, "htop -d 5");
+    }
+
+    #[test]
+    fn the_retro_bar_leaves_room_for_command_overlay_tab() {
+        config::designate_this_as_the_main_thread();
+        let mut with_tab = Config::default_config();
+        with_tab.use_fancy_tab_bar = false;
+        with_tab.command_overlay_tab = Some(SpawnCommand {
+            // Longer than the slack the bar keeps for tab separators.
+            label: Some("a-long-command-overlay-label".to_string()),
+            ..Default::default()
+        });
+        let config = ConfigHandle::from_config(with_tab);
+        let many: Vec<TabInformation> = (0..8)
+            .map(|idx| TabInformation {
+                tab_id: idx,
+                tab_index: idx,
+                is_active: idx == 0,
+                is_last_active: false,
+                active_pane: None,
+                window_id: 0,
+                tab_title: format!("a-long-tab-title-{idx}"),
+            })
+            .collect();
+        let width = 60;
+        let bar = TabBarState::new(width, None, &many, &[], None, &config, &[], &[], &[], false);
+        let end = bar
+            .items()
+            .iter()
+            .map(|entry| entry.x + entry.width)
+            .max()
+            .unwrap();
+        assert!(end <= width, "items end at {}, past {}", end, width);
+    }
+
+    #[test]
+    fn local_expand_window_centers_and_borrows_slots_at_edges() {
+        assert_eq!(local_expand_window(0, 0, Some(1)), 0..0);
+        assert_eq!(local_expand_window(3, 1, None), 0..3);
+        // Middle of 14-tab group with radius 2 -> 5 centered tabs.
+        assert_eq!(local_expand_window(14, 7, Some(2)), 5..10);
+        // Start edge borrows rightward so 5 tabs still show.
+        assert_eq!(local_expand_window(14, 0, Some(2)), 0..5);
+        assert_eq!(local_expand_window(14, 1, Some(2)), 0..5);
+        // End edge borrows leftward so 5 tabs still show.
+        assert_eq!(local_expand_window(14, 13, Some(2)), 9..14);
+        assert_eq!(local_expand_window(14, 12, Some(2)), 9..14);
+        // Radius 0 shows only the active tab.
+        assert_eq!(local_expand_window(14, 6, Some(0)), 6..7);
+        // Radius larger than group clamps to whole group.
+        assert_eq!(local_expand_window(3, 1, Some(2)), 0..3);
+    }
+
+    #[test]
+    fn format_stub_label_preserves_marks_and_overflow_count() {
+        assert_eq!(
+            format_stub_label(
+                Some("viterm"),
+                &(0..0),
+                &[],
+                2,
+                StubDirection::Header,
+                true,
+                false
+            ),
+            " viterm \u{25be} "
+        );
+        assert_eq!(
+            format_stub_label(
+                Some("glass-bead-game"),
+                &(1..7),
+                &[(4, "!"), (5, "\u{2713}"), (6, "\u{2691}")],
+                2,
+                StubDirection::Left,
+                true,
+                false,
+            ),
+            " \u{25c0} glass-bea\u{2026} 2\u{2013}7 5! 6\u{2713} +1 "
+        );
+        // Single hidden tab renders as one number rather than a redundant range.
+        assert_eq!(
+            format_stub_label(None, &(14..15), &[], 2, StubDirection::Right, true, false),
+            " 15 \u{25b6} "
+        );
+        // Single hidden tab with a displayed indexed mark drops the duplicate bare index.
+        assert_eq!(
+            format_stub_label(
+                None,
+                &(57..58),
+                &[(57, "\u{2713}")],
+                2,
+                StubDirection::Right,
+                true,
+                false,
+            ),
+            " 58\u{2713} \u{25b6} "
+        );
+        assert_eq!(
+            format_stub_label(
+                Some("viterm"),
+                &(55..56),
+                &[(55, "!")],
+                2,
+                StubDirection::Left,
+                true,
+                false,
+            ),
+            " \u{25c0} viterm 56! "
+        );
+        // Two hidden tabs both covered by displayed marks drop the redundant range;
+        // when one tab has no mark, the full range stays so hidden tabs stay accounted for.
+        assert_eq!(
+            format_stub_label(
+                None,
+                &(57..59),
+                &[(57, "!"), (58, "\u{2713}")],
+                2,
+                StubDirection::Right,
+                true,
+                false,
+            ),
+            " 58! 59\u{2713} \u{25b6} "
+        );
+        assert_eq!(
+            format_stub_label(
+                None,
+                &(57..59),
+                &[(57, "!")],
+                2,
+                StubDirection::Right,
+                true,
+                false,
+            ),
+            " 58\u{2013}59 58! \u{25b6} "
+        );
+        // Zero-based indexing and hidden tab numbers.
+        assert_eq!(
+            format_stub_label(
+                None,
+                &(0..3),
+                &[(1, "!")],
+                2,
+                StubDirection::Right,
+                true,
+                true
+            ),
+            " 0\u{2013}2 1! \u{25b6} "
+        );
+        assert_eq!(
+            format_stub_label(
+                None,
+                &(0..3),
+                &[(1, "!")],
+                2,
+                StubDirection::Right,
+                false,
+                false
+            ),
+            " +3 ! \u{25b6} "
+        );
     }
 }

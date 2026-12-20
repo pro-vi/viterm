@@ -75,7 +75,6 @@ fn main() {
 fn run() -> anyhow::Result<()> {
     env_bootstrap::bootstrap();
 
-    //stats::Stats::init()?;
     config::designate_this_as_the_main_thread();
     let _saver = umask::UmaskSaver::new();
 
@@ -184,6 +183,10 @@ fn run() -> anyhow::Result<()> {
             return Err(anyhow::anyhow!("failed to re-exec: {:?}", cmd.exec()));
         }
     }
+
+    // Past the re-exec above, this is the process that serves. Its stats table
+    // prints when the config sets `periodic_stat_logging`.
+    wezterm_stats::Stats::init("mux")?;
 
     // Remove some environment variables that aren't super helpful or
     // that are potentially misleading when we're starting up the

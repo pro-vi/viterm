@@ -248,6 +248,7 @@ impl SessionHandler {
         let start = Instant::now();
         let sender = self.to_write_tx.clone();
         let serial = decoded.serial;
+        let pdu_name = decoded.pdu.pdu_name();
 
         if let Some(client_id) = &self.client_id {
             if decoded.pdu.is_user_input() {
@@ -262,7 +263,9 @@ impl SessionHandler {
                     reason: format!("Error: {err:#}"),
                 }),
             };
-            log::trace!("{} processing time {:?}", serial, start.elapsed());
+            let elapsed = start.elapsed();
+            metrics::histogram!("mux.server.pdu", "pdu" => pdu_name).record(elapsed);
+            log::trace!("{} processing time {:?}", serial, elapsed);
             sender.send(DecodedPdu { pdu, serial }).ok();
         };
 
@@ -288,6 +291,25 @@ impl SessionHandler {
                                 .get_window_mut(window_id)
                                 .ok_or_else(|| anyhow!("window {} is invalid", window_id))?;
                             window.set_workspace(&workspace);
+                            Ok(Pdu::UnitResponse(UnitResponse {}))
+                        },
+                        send_response,
+                    )
+                })
+                .detach();
+            }
+            Pdu::SetWindowTabOrder(SetWindowTabOrder { window_id, tab_ids }) => {
+                spawn_into_main_thread(async move {
+                    catch(
+                        move || {
+                            let mux = Mux::get();
+                            let moved = mux
+                                .get_window_mut(window_id)
+                                .ok_or_else(|| anyhow!("window {} is invalid", window_id))?
+                                .set_tab_order(&tab_ids);
+                            if moved {
+                                mux.notify(MuxNotification::WindowTabOrderChanged(window_id));
+                            }
                             Ok(Pdu::UnitResponse(UnitResponse {}))
                         },
                         send_response,
@@ -436,18 +458,23 @@ impl SessionHandler {
                 let sender = self.to_write_tx.clone();
                 let per_pane = self.per_pane(pane_id);
                 spawn_into_main_thread(async move {
-                    catch(
-                        move || {
-                            let mux = Mux::get();
-                            let pane = mux
-                                .get_pane(pane_id)
-                                .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
-                            pane.writer().write_all(&data)?;
-                            maybe_push_pane_changes(&pane, sender, per_pane)?;
-                            Ok(Pdu::UnitResponse(UnitResponse {}))
-                        },
-                        send_response,
-                    );
+                    let result = async {
+                        let pane = Mux::get()
+                            .get_pane(pane_id)
+                            .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
+                        let (done, written) = smol::channel::bounded(1);
+                        pane.submit_input(
+                            data,
+                            Box::new(move |result| {
+                                let _ = done.try_send(result);
+                            }),
+                        )?;
+                        written.recv().await.context("terminal writer stopped")??;
+                        maybe_push_pane_changes(&pane, sender, per_pane)?;
+                        Ok(Pdu::UnitResponse(UnitResponse {}))
+                    }
+                    .await;
+                    send_response(result);
                 })
                 .detach();
             }
