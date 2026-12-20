@@ -6,6 +6,11 @@ Opens a centered 2D paginated card-grid modal over the window's panes (leaving
 the tab bar visible and interactive), or replaces an already-open card grid in
 place.
 
+An open grid keeps its original Lua callback, pane, card order and filter
+through a configuration reload. Its page follows the selected card when
+the layout changes. The grid skips an action if its opening pane is gone or
+inactive when you trigger it. A delayed paste cannot edit a replacement grid.
+
 `options` is a table with the following fields:
 
 * `action` - required. A callback created with `wezterm.action_callback(function(window, pane, result) ... end)`.

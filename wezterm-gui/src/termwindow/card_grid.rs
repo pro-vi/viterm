@@ -15,12 +15,11 @@ use crate::termwindow::picker::{
     PickerCursorStyle, PickerFooterHint, PickerKeyBinding, PickerModal, PickerShape,
     SEARCH_ICON_POLY, SOLID_RECT_POLY,
 };
-use crate::termwindow::{GuiWin, TermWindow, UIItemType};
+use crate::termwindow::{TermWindow, UIItemType};
 use crate::utilsprites::RenderMetrics;
-use config::keyassignment::{ClipboardPasteSource, KeyAssignment};
+use config::keyassignment::KeyAssignment;
 use config::{Dimension, RgbaColor, TextStyle};
 use luahelper::impl_lua_conversion_dynamic;
-use mux_lua::MuxPane;
 use nucleo_matcher::Utf32Str;
 use std::cell::{Ref, RefCell};
 use std::rc::Rc;
@@ -28,7 +27,7 @@ use wezterm_dynamic::{FromDynamic, ToDynamic};
 use wezterm_font::LoadedFont;
 use wezterm_term::{KeyCode, KeyModifiers, MouseEvent};
 use window::color::LinearRgba;
-use window::{Modifiers, WindowOps};
+use window::Modifiers;
 
 const DOT_POLY: &[Poly] = &[Poly {
     path: &[PolyCommand::Circle {
@@ -290,7 +289,7 @@ struct CachedFonts {
 }
 
 pub struct CardGridModal {
-    event_name: String,
+    pub(super) origin: Option<super::InteractionToken>,
     opts: CardGridOptions,
     query: RefCell<String>,
     filter_active: RefCell<bool>,
@@ -379,8 +378,8 @@ fn compute_card_matches(query: &str, cards: &[CardGridCard]) -> Vec<usize> {
 
 impl CardGridModal {
     pub fn new(opts: CardGridOptions) -> anyhow::Result<Self> {
-        let event_name = match &opts.action {
-            KeyAssignment::EmitEvent(name) => name.clone(),
+        match &opts.action {
+            KeyAssignment::EmitEvent(_) => (),
             _ => {
                 anyhow::bail!(
                     "show_card_grid requires action to be defined by wezterm.action_callback"
@@ -409,7 +408,7 @@ impl CardGridModal {
         let page = initial_sel / per_page;
 
         Ok(Self {
-            event_name,
+            origin: None,
             opts,
             query: RefCell::new(initial_query.clone()),
             filter_active: RefCell::new(filter_active),
@@ -613,31 +612,9 @@ impl CardGridModal {
         keep_open: bool,
         term_window: &mut TermWindow,
     ) {
-        let gui_win = GuiWin::new(term_window);
-        let mux_pane = term_window
-            .get_active_pane_or_overlay()
-            .map(|p| MuxPane(p.pane_id()));
-        let event_name = self.event_name.clone();
-
-        if !keep_open {
-            term_window.cancel_modal();
+        if let Some(origin) = &self.origin {
+            origin.dispatch_panel(term_window, self, &self.opts.action, keep_open, result);
         }
-
-        promise::spawn::spawn(async move {
-            let _ = config::with_lua_config_on_main_thread(move |lua| async move {
-                if let Some(lua) = lua {
-                    let args = lua.pack_multi((gui_win, mux_pane, result))?;
-                    if let Err(err) =
-                        config::lua::emit_event(&lua, (event_name.clone(), args)).await
-                    {
-                        log::error!("while processing card_grid event {}: {:#}", event_name, err);
-                    }
-                }
-                Ok(())
-            })
-            .await;
-        })
-        .detach();
     }
 
     pub(crate) fn handle_key_pure(&self, key: KeyCode, mods: KeyModifiers) -> KeyOutcome {
@@ -4025,29 +4002,7 @@ impl Modal for CardGridModal {
     fn perform_assignment(&self, assignment: &KeyAssignment, term_window: &mut TermWindow) -> bool {
         match assignment {
             KeyAssignment::PasteFrom(source) => {
-                if let Some(window) = term_window.window.clone() {
-                    let clip_kind = match source {
-                        ClipboardPasteSource::Clipboard => ::window::Clipboard::Clipboard,
-                        ClipboardPasteSource::PrimarySelection => {
-                            ::window::Clipboard::PrimarySelection
-                        }
-                    };
-                    let future = window.get_clipboard(clip_kind);
-                    promise::spawn::spawn(async move {
-                        if let Ok(clip) = future.await {
-                            window.notify(crate::termwindow::TermWindowNotif::Apply(Box::new(
-                                move |tw| {
-                                    if let Some(modal) = tw.get_modal() {
-                                        if let Some(grid) = modal.downcast_ref::<CardGridModal>() {
-                                            grid.paste_text(&clip, tw);
-                                        }
-                                    }
-                                },
-                            )));
-                        }
-                    })
-                    .detach();
-                }
+                term_window.paste_into_panel(source, Self::paste_text);
                 true
             }
             KeyAssignment::QuitApplication

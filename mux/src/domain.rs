@@ -488,34 +488,6 @@ impl LocalDomain {
     }
 }
 
-/// Allows sharing the writer between the Pane and the Terminal.
-/// This could potentially be eliminated in the future if we can
-/// teach the Pane impl to reference the writer in the Termninal,
-/// but the Pane trait returns a RefMut and that makes it a bit
-/// awkward at the moment.
-#[derive(Clone)]
-pub(crate) struct WriterWrapper {
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
-}
-
-impl WriterWrapper {
-    pub fn new(writer: Box<dyn Write + Send>) -> Self {
-        Self {
-            writer: Arc::new(Mutex::new(writer)),
-        }
-    }
-}
-
-impl std::io::Write for WriterWrapper {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.writer.lock().write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.writer.lock().flush()
-    }
-}
-
 /// Wraps the underlying pty; we use this as a marker for when
 /// the spawn attempt failed in order to hold the pane open
 pub(crate) struct FailedSpawnPty {
@@ -616,14 +588,12 @@ impl Domain for LocalDomain {
             self.name
         );
         let child_result = pair.slave.spawn_command(cmd);
-        let mut writer = WriterWrapper::new(pair.master.take_writer()?);
-
         let mut terminal = wezterm_term::Terminal::new(
             size,
             std::sync::Arc::new(config::TermConfig::new()),
             "WezTerm",
             config::wezterm_version(),
-            Box::new(writer.clone()),
+            pair.master.take_writer()?,
         );
         if self.is_conpty() {
             terminal.enable_conpty_quirks();
@@ -635,13 +605,12 @@ impl Domain for LocalDomain {
                 terminal,
                 child,
                 pair.master,
-                Box::new(writer),
                 self.id,
                 command_description,
             )),
             Err(err) => {
                 // Show the error to the user in the new pane
-                write!(writer, "{err:#}").ok();
+                write!(terminal.input_writer(), "{err:#}").ok();
 
                 // and return a dummy pane that has exited
                 Arc::new(LocalPane::new(
@@ -651,7 +620,6 @@ impl Domain for LocalDomain {
                     Box::new(FailedSpawnPty {
                         inner: Mutex::new(pair.master),
                     }),
-                    Box::new(writer),
                     self.id,
                     command_description,
                 ))

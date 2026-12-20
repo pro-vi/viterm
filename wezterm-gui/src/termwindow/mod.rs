@@ -6,8 +6,7 @@ use crate::colorease::ColorEase;
 use crate::frontend::{front_end, try_front_end};
 use crate::inputmap::InputMap;
 use crate::overlay::{
-    confirm_close_pane, confirm_close_tab, confirm_close_window, confirm_quit_program, launcher,
-    start_overlay, start_overlay_pane, CopyModeParams, CopyOverlay, LauncherArgs, LauncherFlags,
+    launcher, start_overlay, CopyModeParams, CopyOverlay, LauncherArgs, LauncherFlags,
     QuickSelectOverlay,
 };
 use crate::resize_increment_calculator::ResizeIncrementCalculator;
@@ -74,6 +73,8 @@ pub mod box_model;
 pub mod card_grid;
 pub mod charselect;
 pub mod clipboard;
+pub(crate) mod interaction;
+use interaction::{ActionOwner, BindingOwners, InteractionToken};
 pub mod keyevent;
 pub mod modal;
 mod mouseevent;
@@ -122,6 +123,7 @@ pub enum TermWindowNotif {
     InvalidateShapeCache,
     PerformAssignment {
         pane_id: PaneId,
+        owner: Option<ActionOwner>,
         assignment: KeyAssignment,
         tx: Option<Sender<anyhow::Result<()>>>,
     },
@@ -132,13 +134,13 @@ pub enum TermWindowNotif {
         pane_id: PaneId,
         tx: Sender<String>,
     },
-    GetEffectiveConfig(Sender<ConfigHandle>),
+    GetEffectiveConfig(Sender<(ConfigHandle, ActionOwner)>),
     FinishWindowEvent {
         name: String,
         again: bool,
     },
-    GetConfigOverrides(Sender<wezterm_dynamic::Value>),
-    SetConfigOverrides(wezterm_dynamic::Value),
+    GetConfigOverrides(Sender<(wezterm_dynamic::Value, BindingOwners)>),
+    SetConfigOverrides(wezterm_dynamic::Value, BindingOwners),
     CancelOverlayForPane(PaneId),
     CancelOverlayForTab {
         tab_id: TabId,
@@ -400,6 +402,10 @@ pub struct TermWindow {
     pub render_metrics: RenderMetrics,
     render_state: Option<RenderState>,
     input_map: InputMap,
+    input_owner: ActionOwner,
+    override_owners: BindingOwners,
+    dispatch_owner: Option<ActionOwner>,
+    launcher_request: Option<Arc<()>>,
     /// If is_some, the LEADER modifier is active until the specified instant.
     leader_is_down: Option<std::time::Instant>,
     dead_key_status: DeadKeyStatus,
@@ -460,6 +466,7 @@ pub struct TermWindow {
 
     modal: RefCell<Option<Rc<dyn Modal>>>,
     picker_dismiss_press: Option<MousePress>,
+    pub(crate) modal_revision: std::cell::Cell<u64>,
 
     event_states: HashMap<String, EventState>,
     pub current_event: Option<Value>,
@@ -527,12 +534,7 @@ impl TermWindow {
                     front_end().forget_known_window(window);
                     return;
                 }
-                let window = self.window.clone().unwrap();
-                let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                    confirm_close_window(term, mux_window_id, window, tab_id)
-                });
-                self.assign_overlay(tab.tab_id(), overlay);
-                promise::spawn::spawn(future).detach();
+                self.confirm_close(&tab, crate::overlay::Close::Window);
 
                 // Don't close right now; let the close happen from
                 // the confirmation overlay
@@ -725,6 +727,10 @@ impl TermWindow {
             terminal_size,
             render_state,
             input_map: InputMap::new(&config),
+            input_owner: ActionOwner::default(),
+            override_owners: BindingOwners::default(),
+            dispatch_owner: None,
+            launcher_request: None,
             leader_is_down: None,
             dead_key_status: DeadKeyStatus::None,
             show_tab_bar,
@@ -807,6 +813,7 @@ impl TermWindow {
             key_table_state: KeyTableState::default(),
             modal: RefCell::new(None),
             picker_dismiss_press: None,
+            modal_revision: std::cell::Cell::new(0),
             opengl_info: None,
         };
 
@@ -850,7 +857,11 @@ impl TermWindow {
             },
         )
         .await?;
-        tw.borrow_mut().window.replace(window.clone());
+        {
+            let mut live = tw.borrow_mut();
+            live.window.replace(window.clone());
+            live.input_owner = ActionOwner::for_config(&live.config);
+        }
 
         Self::apply_icon(&window)?;
 
@@ -1139,6 +1150,7 @@ impl TermWindow {
             }
             TermWindowNotif::PerformAssignment {
                 pane_id,
+                owner,
                 assignment,
                 tx,
             } => {
@@ -1159,8 +1171,12 @@ impl TermWindow {
                         mux.get_pane(pane_id)
                             .ok_or_else(|| anyhow!("pane id {} is not valid", pane_id))?
                     };
-                    self.perform_key_assignment(&pane, &assignment)
-                        .context("perform_key_assignment")?;
+                    if let Some(owner) = owner {
+                        self.perform_from(&owner, &pane, &assignment)?;
+                    } else {
+                        self.perform_key_assignment(&pane, &assignment)
+                            .context("perform_key_assignment")?;
+                    }
                     Ok(())
                 }();
                 window.invalidate();
@@ -1190,7 +1206,7 @@ impl TermWindow {
                     .context("send GetDimensions response")?;
             }
             TermWindowNotif::GetEffectiveConfig(tx) => {
-                tx.try_send(self.config.clone())
+                tx.try_send((self.config.clone(), self.input_owner.clone()))
                     .map_err(chan_err)
                     .context("send GetEffectiveConfig response")?;
             }
@@ -1198,13 +1214,14 @@ impl TermWindow {
                 self.finish_window_event(&name, again);
             }
             TermWindowNotif::GetConfigOverrides(tx) => {
-                tx.try_send(self.config_overrides.clone())
+                tx.try_send((self.config_overrides.clone(), self.override_owners.clone()))
                     .map_err(chan_err)
                     .context("send GetConfigOverrides response")?;
             }
-            TermWindowNotif::SetConfigOverrides(value) => {
-                if value != self.config_overrides {
+            TermWindowNotif::SetConfigOverrides(value, owners) => {
+                if value != self.config_overrides || owners != self.override_owners {
                     self.config_overrides = value;
+                    self.override_owners = owners;
                     self.config_was_reloaded();
                 }
             }
@@ -1748,17 +1765,20 @@ impl TermWindow {
         );
         self.key_table_state.clear_stack();
         self.connection_name = Connection::get().unwrap().name();
-        let config = match config::overridden_config(&self.config_overrides) {
-            Ok(config) => config,
-            Err(err) => {
-                log::error!(
-                    "Failed to apply config overrides to window: {:#}: {:?}",
-                    err,
-                    self.config_overrides
-                );
-                configuration()
-            }
-        };
+        let (config, lua) =
+            match config::overridden_config(&self.config_overrides, &self.override_owners) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    log::error!(
+                        "Failed to apply config overrides to window: {:#}: {:?}",
+                        err,
+                        self.config_overrides
+                    );
+                    let config = configuration();
+                    let owner = config::lua_for_config(&config);
+                    (config, owner)
+                }
+            };
         self.config = config.clone();
         self.palette.take();
 
@@ -1810,6 +1830,7 @@ impl TermWindow {
         self.invalidate_fancy_tab_bar();
         self.invalidate_modal();
         self.input_map = InputMap::new(&config);
+        self.input_owner = lua.map(ActionOwner::pin).unwrap_or_default();
         self.leader_is_down = None;
         self.render_state.as_mut().map(|rs| rs.config_changed());
         let dimensions = self.dimensions;
@@ -1869,6 +1890,8 @@ impl TermWindow {
     }
 
     pub fn cancel_modal(&self) {
+        self.modal_revision
+            .set(self.modal_revision.get().wrapping_add(1));
         self.modal.borrow_mut().take();
         if let Some(window) = self.window.as_ref() {
             window.invalidate();
@@ -1876,13 +1899,15 @@ impl TermWindow {
     }
 
     pub fn set_modal(&self, modal: Rc<dyn Modal>) {
+        self.modal_revision
+            .set(self.modal_revision.get().wrapping_add(1));
         self.modal.borrow_mut().replace(modal);
         if let Some(window) = self.window.as_ref() {
             window.invalidate();
         }
     }
 
-    fn get_modal(&self) -> Option<Rc<dyn Modal>> {
+    pub(crate) fn get_modal(&self) -> Option<Rc<dyn Modal>> {
         self.modal.borrow().as_ref().map(|m| Rc::clone(&m))
     }
 
@@ -1898,9 +1923,10 @@ impl TermWindow {
             .unwrap_or(false)
     }
 
-    pub fn show_picker(&mut self, opts: picker::PickerOptions) {
+    pub(crate) fn show_picker(&mut self, opts: picker::PickerOptions, token: InteractionToken) {
         match picker::PickerModal::new(opts) {
-            Ok(modal) => {
+            Ok(mut modal) => {
+                modal.origin = Some(token);
                 self.set_modal(Rc::new(modal));
             }
             Err(err) => {
@@ -1925,9 +1951,14 @@ impl TermWindow {
             .unwrap_or(false)
     }
 
-    pub fn show_card_grid(&mut self, opts: card_grid::CardGridOptions) {
+    pub(crate) fn show_card_grid(
+        &mut self,
+        opts: card_grid::CardGridOptions,
+        token: InteractionToken,
+    ) {
         match card_grid::CardGridModal::new(opts) {
-            Ok(modal) => {
+            Ok(mut modal) => {
+                modal.origin = Some(token);
                 self.set_modal(Rc::new(modal));
             }
             Err(err) => {
@@ -2352,77 +2383,69 @@ impl TermWindow {
     }
 
     fn show_input_selector(&mut self, args: &config::keyassignment::InputSelector) {
-        let mux = Mux::get();
-        let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
-            Some(tab) => tab,
-            None => return,
+        let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) else {
+            return;
         };
-
-        // Ignore any current overlay: we're going to cancel it out below
-        // and we don't want this new one to reference that cancelled pane
-        let pane = match self.get_active_pane_no_overlay() {
-            Some(pane) => pane,
-            None => return,
+        let Some(source) = self.get_active_pane_or_overlay() else {
+            return;
         };
-
         let args = args.clone();
-
-        let gui_win = GuiWin::new(self);
-        let pane = MuxPane(pane.pane_id());
-
-        let (overlay, future) = start_overlay(self, &tab, move |_tab_id, term| {
-            crate::overlay::selector::selector(term, args, gui_win, pane)
-        });
-        self.assign_overlay(tab.tab_id(), overlay);
-        promise::spawn::spawn(future).detach();
+        let action = args.action.clone();
+        self.show_dialog(
+            &tab,
+            InteractionToken::new(self, &source),
+            move |term| crate::overlay::selector::selector(term, args),
+            move |term, token, entry| {
+                let (name, window, pane) = token.callback(term, &action)?;
+                let id = entry.as_ref().map(|e| e.id.clone());
+                let label = entry.as_ref().map(|e| e.label.to_string());
+                token.owner.emit(name, (window, pane, id, label))
+            },
+        );
     }
 
     fn show_prompt_input_line(&mut self, args: &PromptInputLine) {
-        let mux = Mux::get();
-        let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
-            Some(tab) => tab,
-            None => return,
+        let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) else {
+            return;
         };
-
-        let pane = match self.get_active_pane_or_overlay() {
-            Some(pane) => pane,
-            None => return,
+        let Some(source) = self.get_active_pane_or_overlay() else {
+            return;
         };
-
         let args = args.clone();
-
-        let gui_win = GuiWin::new(self);
-        let pane = MuxPane(pane.pane_id());
-
-        let (overlay, future) = start_overlay(self, &tab, move |_tab_id, term| {
-            crate::overlay::prompt::show_line_prompt_overlay(term, args, gui_win, pane)
-        });
-        self.assign_overlay(tab.tab_id(), overlay);
-        promise::spawn::spawn(future).detach();
+        let action = args.action.clone();
+        self.show_dialog(
+            &tab,
+            InteractionToken::new(self, &source),
+            move |term| crate::overlay::prompt::show_line_prompt_overlay(term, args),
+            move |term, token, line| {
+                let (name, window, pane) = token.callback(term, &action)?;
+                token.owner.emit(name, (window, pane, line))
+            },
+        );
     }
 
     fn show_confirmation(&mut self, args: &Confirmation) {
-        let mux = Mux::get();
-        let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
-            Some(tab) => tab,
-            None => return,
+        let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) else {
+            return;
         };
-
-        let pane = match self.get_active_pane_or_overlay() {
-            Some(pane) => pane,
-            None => return,
+        let Some(source) = self.get_active_pane_or_overlay() else {
+            return;
         };
-
-        let args = args.clone();
-
-        let gui_win = GuiWin::new(self);
-        let pane = MuxPane(pane.pane_id());
-
-        let (overlay, future) = start_overlay(self, &tab, move |_tab_id, term| {
-            crate::overlay::confirm::show_confirmation_overlay(term, args, gui_win, pane)
-        });
-        self.assign_overlay(tab.tab_id(), overlay);
-        promise::spawn::spawn(future).detach();
+        let message = args.message.clone();
+        let action = args.action.clone();
+        let cancel = args.cancel.clone();
+        self.show_dialog(
+            &tab,
+            InteractionToken::new(self, &source),
+            move |mut term| crate::overlay::confirm::run_confirmation(&message, &mut term),
+            move |term, token, accepted| {
+                let Some(choice) = (if accepted { Some(action) } else { cancel }) else {
+                    return Ok(());
+                };
+                let (name, window, pane) = token.callback(term, &choice)?;
+                token.owner.emit(name, (window, pane))
+            },
+        );
     }
 
     fn show_debug_overlay(&mut self) {
@@ -2496,7 +2519,9 @@ impl TermWindow {
             .get_active_pane()
             .expect("tab has no panes!")
             .domain_id();
-        let pane_id = pane.pane_id();
+        let token = InteractionToken::for_bindings(self, &pane);
+        let request = Arc::new(());
+        self.launcher_request = Some(request.clone());
         let tab_id = tab.tab_id();
         let title = args.title.unwrap();
         let flags = args.flags;
@@ -2509,35 +2534,55 @@ impl TermWindow {
             .fuzzy_help_text
             .unwrap_or("Fuzzy matching: ".to_string());
 
-        let config = &self.config;
+        let config = self.config.clone();
         let alphabet = args.alphabet.unwrap_or(config.launcher_alphabet.clone());
 
         promise::spawn::spawn(async move {
-            let args = LauncherArgs::new(
+            let Some(args) = LauncherArgs::new(
                 &title,
                 flags,
                 mux_window_id,
-                pane_id,
                 domain_id_of_current_pane,
                 &help_text,
                 &fuzzy_help_text,
                 &alphabet,
             )
-            .await;
+            .await
+            else {
+                return;
+            };
 
             let win = window.clone();
             win.notify(TermWindowNotif::Apply(Box::new(move |term_window| {
-                let mux = Mux::get();
-                if let Some(tab) = mux.get_tab(tab_id) {
-                    let window = window.clone();
-                    let (overlay, future) =
-                        start_overlay(term_window, &tab, move |_tab_id, term| {
-                            launcher(args, term, window, initial_choice_idx)
-                        });
-
-                    term_window.assign_overlay(tab_id, overlay);
-                    promise::spawn::spawn(future).detach();
+                if !term_window
+                    .launcher_request
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &request))
+                {
+                    return;
                 }
+                term_window.launcher_request.take();
+                if token.source(term_window).is_none() {
+                    return;
+                }
+                let Some(tab) = Mux::get()
+                    .get_active_tab_for_window(mux_window_id)
+                    .filter(|tab| tab.tab_id() == tab_id)
+                else {
+                    return;
+                };
+                term_window.show_dialog(
+                    &tab,
+                    token,
+                    move |term| launcher(args, term, config, initial_choice_idx),
+                    move |term, token, choice| {
+                        if let Some(entry) = choice {
+                            let action = entry.resolve(mux_window_id)?;
+                            token.perform(term, &action)?;
+                        }
+                        Ok(())
+                    },
+                );
             })));
         })
         .detach();
@@ -2886,12 +2931,7 @@ impl TermWindow {
                             None => anyhow::bail!("no active tab!?"),
                         };
 
-                        let window = self.window.clone().unwrap();
-                        let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                            confirm_quit_program(term, window, tab_id)
-                        });
-                        self.assign_overlay(tab.tab_id(), overlay);
-                        promise::spawn::spawn(future).detach();
+                        self.confirm_close(&tab, crate::overlay::Close::Quit);
                     }
                 }
             }
@@ -2909,7 +2949,10 @@ impl TermWindow {
                 self.do_open_link_at_mouse_cursor(pane);
             }
             EmitEvent(name) => {
-                self.emit_window_event(name, None);
+                self.action_owner().emit(
+                    name.clone(),
+                    (GuiWin::for_action(self), MuxPane(pane.pane_id())),
+                )?;
             }
             CompleteSelectionOrOpenLinkAtMouseCursor(dest) => {
                 let text = self.selection_text(pane);
@@ -3300,12 +3343,7 @@ impl TermWindow {
 
         let pane_id = pane.pane_id();
         if confirm && !pane.can_close_without_prompting(CloseReason::Pane) {
-            let window = self.window.clone().unwrap();
-            let (overlay, future) = start_overlay_pane(self, &pane, move |pane_id, term| {
-                confirm_close_pane(pane_id, term, mux_window_id, window)
-            });
-            self.assign_overlay_for_pane(pane_id, overlay);
-            promise::spawn::spawn(future).detach();
+            self.confirm_close_pane(&pane, &tab);
         } else {
             mux.remove_pane(pane_id);
         }
@@ -3331,12 +3369,7 @@ impl TermWindow {
                 return;
             }
 
-            let window = self.window.clone().unwrap();
-            let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                confirm_close_tab(tab_id, term, mux_window_id, window)
-            });
-            self.assign_overlay(tab_id, overlay);
-            promise::spawn::spawn(future).detach();
+            self.confirm_close(&tab, crate::overlay::Close::Tab);
         } else {
             mux.remove_tab(tab_id);
         }
@@ -3349,14 +3382,8 @@ impl TermWindow {
             None => return,
         };
         let tab_id = tab.tab_id();
-        let mux_window_id = self.mux_window_id;
         if confirm && !tab.can_close_without_prompting(CloseReason::Tab) {
-            let window = self.window.clone().unwrap();
-            let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                confirm_close_tab(tab_id, term, mux_window_id, window)
-            });
-            self.assign_overlay(tab_id, overlay);
-            promise::spawn::spawn(future).detach();
+            self.confirm_close(&tab, crate::overlay::Close::Tab);
         } else {
             mux.remove_tab(tab_id);
         }
@@ -3639,7 +3666,7 @@ impl TermWindow {
         window.notify(TermWindowNotif::CancelOverlayForTab { tab_id, pane_id });
     }
 
-    fn cancel_overlay_for_pane(&mut self, pane_id: PaneId) {
+    pub(crate) fn cancel_overlay_for_pane(&mut self, pane_id: PaneId) {
         if let Some(overlay) = self.pane_state(pane_id).overlay.take() {
             // Ungh, when I built the CopyOverlay, its pane doesn't get
             // added to the mux and instead it reports the overlaid
@@ -3668,6 +3695,7 @@ impl TermWindow {
     }
 
     pub fn assign_overlay(&mut self, tab_id: TabId, overlay: Arc<dyn Pane>) {
+        self.launcher_request.take();
         self.cancel_overlay_for_tab(tab_id, None);
         self.tab_state(tab_id).overlay.replace(OverlayState {
             pane: overlay,

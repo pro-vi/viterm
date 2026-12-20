@@ -455,18 +455,23 @@ impl SessionHandler {
                 let sender = self.to_write_tx.clone();
                 let per_pane = self.per_pane(pane_id);
                 spawn_into_main_thread(async move {
-                    catch(
-                        move || {
-                            let mux = Mux::get();
-                            let pane = mux
-                                .get_pane(pane_id)
-                                .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
-                            pane.writer().write_all(&data)?;
-                            maybe_push_pane_changes(&pane, sender, per_pane)?;
-                            Ok(Pdu::UnitResponse(UnitResponse {}))
-                        },
-                        send_response,
-                    );
+                    let result = async {
+                        let pane = Mux::get()
+                            .get_pane(pane_id)
+                            .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
+                        let (done, written) = smol::channel::bounded(1);
+                        pane.submit_input(
+                            data,
+                            Box::new(move |result| {
+                                let _ = done.try_send(result);
+                            }),
+                        )?;
+                        written.recv().await.context("terminal writer stopped")??;
+                        maybe_push_pane_changes(&pane, sender, per_pane)?;
+                        Ok(Pdu::UnitResponse(UnitResponse {}))
+                    }
+                    .await;
+                    send_response(result);
                 })
                 .detach();
             }

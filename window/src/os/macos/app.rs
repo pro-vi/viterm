@@ -98,6 +98,7 @@ extern "C" fn wezterm_perform_key_assignment(
     _sel: Sel,
     menu_item: *mut Object,
 ) {
+    let _dispatch = super::input_state::Dispatch::enter();
     let menu_item = crate::os::macos::menu::MenuItem::with_menu_item(menu_item);
     // Safe because weztermPerformKeyAssignment: is only used with KeyAssignment
     let action = menu_item.get_represented_item();

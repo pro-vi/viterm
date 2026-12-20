@@ -172,8 +172,8 @@ pub fn build_default_schemes() -> HashMap<String, Palette> {
 }
 
 struct LuaPipe {
-    sender: Sender<mlua::Lua>,
-    receiver: Receiver<mlua::Lua>,
+    sender: Sender<(usize, mlua::Lua)>,
+    receiver: Receiver<(usize, mlua::Lua)>,
 }
 impl LuaPipe {
     pub fn new() -> Self {
@@ -202,8 +202,12 @@ impl LuaPipe {
 ///
 /// The main thread pops the loaded configs to obtain the latest one
 /// and updates LuaConfigState
+#[derive(Default)]
 struct LuaConfigState {
     lua: Option<Rc<mlua::Lua>>,
+    // In-flight events can call back into the window even after a reload.
+    // This directory never keeps an obsolete interpreter alive by itself.
+    live: Vec<(Option<usize>, std::rc::Weak<mlua::Lua>)>,
 }
 
 impl LuaConfigState {
@@ -211,9 +215,39 @@ impl LuaConfigState {
     /// config loader until we end up with the most
     /// recent one being referenced by LUA_CONFIG.
     fn update_to_latest(&mut self) {
-        while let Ok(lua) = LUA_PIPE.receiver.try_recv() {
-            self.lua.replace(Rc::new(lua));
+        while let Ok((generation, lua)) = LUA_PIPE.receiver.try_recv() {
+            self.install(generation, lua);
         }
+    }
+
+    fn install(&mut self, generation: usize, lua: mlua::Lua) {
+        self.lua = Some(self.track(Some(generation), lua));
+    }
+
+    // A window override can evaluate the file in another interpreter
+    // during the same global generation. Track its callers without
+    // replacing either the global config or its callback registry.
+    fn track(&mut self, generation: Option<usize>, lua: mlua::Lua) -> Rc<mlua::Lua> {
+        let lua = Rc::new(lua);
+        self.live.retain(|(_, state)| state.strong_count() > 0);
+        self.live.push((generation, Rc::downgrade(&lua)));
+        lua
+    }
+
+    fn owner(&self, key: &mlua::RegistryKey) -> Option<Rc<mlua::Lua>> {
+        self.live
+            .iter()
+            .rev()
+            .filter_map(|(_, state)| state.upgrade())
+            .find(|state| state.owns_registry_value(key))
+    }
+
+    fn generation(&self, id: usize) -> Option<Rc<mlua::Lua>> {
+        self.live
+            .iter()
+            .rev()
+            .find(|(n, _)| *n == Some(id))
+            .and_then(|(_, state)| state.upgrade())
     }
 
     /// Take a reference on the latest generation of the lua context
@@ -222,11 +256,60 @@ impl LuaConfigState {
     }
 }
 
+/// Resolve the Lua state that supplied this input map. During reload an
+/// older map must never resolve callback names in the newer state.
+pub fn lua_for_config(config: &ConfigHandle) -> Option<Rc<mlua::Lua>> {
+    LUA_CONFIG.with(|slot| {
+        let mut state = slot.borrow_mut();
+        let state = state.as_mut()?;
+        state.update_to_latest();
+        state.generation(config.generation())
+    })
+}
+
+/// Pin the actual interpreter used to enter a window method. A nil registry
+/// key identifies the interpreter without storing a value or a callback.
+pub fn lua_for_caller(lua: &mlua::Lua) -> mlua::Result<Option<Rc<mlua::Lua>>> {
+    let key = lua.create_registry_value(mlua::Value::Nil)?;
+    Ok(LUA_CONFIG.with(|slot| slot.borrow().as_ref().and_then(|state| state.owner(&key))))
+}
+
+#[test]
+fn overrides_keep_private_registries_in_the_same_global_generation() {
+    let mut state = LuaConfigState::default();
+    state.install(1, mlua::Lua::new());
+    let original = state.generation(1).unwrap();
+    let first = state.track(None, mlua::Lua::new());
+    let second = state.track(None, mlua::Lua::new());
+    let key = first.create_registry_value(mlua::Value::Nil).unwrap();
+    assert!(Rc::ptr_eq(&original, &state.generation(1).unwrap()));
+    assert!(Rc::ptr_eq(&original, &state.get_lua().unwrap()));
+    assert!(Rc::ptr_eq(&first, &state.owner(&key).unwrap()));
+    assert!(!second.owns_registry_value(&key));
+    drop(first);
+    assert!(state.owner(&key).is_none());
+}
+
+#[test]
+fn queued_actions_keep_their_original_lua_registry() {
+    let mut state = LuaConfigState::default();
+    state.install(1, mlua::Lua::new());
+    let first = state.get_lua().unwrap();
+    let key = first.create_registry_value(mlua::Value::Nil).unwrap();
+    state.install(2, mlua::Lua::new());
+    assert!(Rc::ptr_eq(&first, &state.owner(&key).unwrap()));
+    assert!(Rc::ptr_eq(&first, &state.generation(1).unwrap()));
+    assert!(!state.get_lua().unwrap().owns_registry_value(&key));
+    drop(first);
+    assert!(state.owner(&key).is_none());
+    assert!(state.generation(1).is_none());
+}
+
 pub fn designate_this_as_the_main_thread() {
     LUA_CONFIG.with(|lc| {
         let mut lc = lc.borrow_mut();
         if lc.is_none() {
-            lc.replace(LuaConfigState { lua: None });
+            lc.replace(LuaConfigState::default());
         }
     });
 }
@@ -442,10 +525,25 @@ pub fn configuration() -> ConfigHandle {
     CONFIG.get()
 }
 
-/// Returns a version of the config (loaded from the config file)
-/// with some field overridden based on the supplied overrides object.
-pub fn overridden_config(overrides: &wezterm_dynamic::Value) -> Result<ConfigHandle, Error> {
-    CONFIG.overridden(overrides)
+/// Return the effective window config and the interpreter that created
+/// its input bindings. Only the GUI thread retains the interpreter.
+pub fn overridden_config(
+    overrides: &wezterm_dynamic::Value,
+    bindings: &lua::BindingOwners,
+) -> Result<(ConfigHandle, Option<Rc<mlua::Lua>>), Error> {
+    use wezterm_dynamic::Value;
+    // An explicit empty table clears the last override and reevaluates
+    // the file just like any other override change.
+    if matches!(overrides, Value::Null) {
+        let config = configuration();
+        let owner = lua_for_config(&config);
+        return Ok((config, owner));
+    }
+    let (mut config, lua) = CONFIG.overridden(overrides)?;
+    bindings.apply(&mut config)?;
+    let owner = lua
+        .and_then(|lua| LUA_CONFIG.with(|slot| Some(slot.borrow_mut().as_mut()?.track(None, lua))));
+    Ok((config, owner))
 }
 
 pub fn reload() {
@@ -618,7 +716,7 @@ impl ConfigInner {
                 // even though we are (probably) resolving this from a background
                 // reloading thread.
                 if let Some(lua) = lua {
-                    LUA_PIPE.sender.try_send(lua).ok();
+                    LUA_PIPE.sender.try_send((self.generation, lua)).ok();
                 }
                 log::debug!("Reloaded configuration! generation={}", self.generation);
             }
@@ -653,14 +751,6 @@ impl ConfigInner {
         self.config = Arc::new(cfg);
         self.error.take();
         self.generation += 1;
-    }
-
-    fn overridden(&mut self, overrides: &wezterm_dynamic::Value) -> Result<ConfigHandle, Error> {
-        let config = Config::load_with_overrides(overrides);
-        Ok(ConfigHandle {
-            config: Arc::new(config.config?),
-            generation: self.generation,
-        })
     }
 
     fn use_test(&mut self) {
@@ -730,9 +820,19 @@ impl Configuration {
         inner.use_this_config(cfg);
     }
 
-    fn overridden(&self, overrides: &wezterm_dynamic::Value) -> Result<ConfigHandle, Error> {
-        let mut inner = self.inner.lock().unwrap();
-        inner.overridden(overrides)
+    fn overridden(
+        &self,
+        overrides: &wezterm_dynamic::Value,
+    ) -> Result<(ConfigHandle, Option<mlua::Lua>), Error> {
+        let inner = self.inner.lock().unwrap();
+        let loaded = Config::load_with_overrides(overrides);
+        Ok((
+            ConfigHandle {
+                config: Arc::new(loaded.config?),
+                generation: inner.generation,
+            },
+            loaded.lua,
+        ))
     }
 
     /// Use a config that doesn't depend on the user's

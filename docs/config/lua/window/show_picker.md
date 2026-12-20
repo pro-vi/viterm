@@ -5,6 +5,12 @@
 Opens a centered floating modal picker over the window's panes (leaving the tab
 bar visible and interactive), or replaces an already-open picker in place.
 
+The picker keeps its opening pane, choices and Lua callback through a
+configuration reload. Redrawing an open picker keeps the selected sub-item.
+If the opening pane is gone or inactive when you choose an item or press a
+bound key, the picker skips the callback. A delayed paste cannot edit a
+replacement picker.
+
 `options` is a table with the following fields:
 
 * `action` - required. A callback created with `wezterm.action_callback(function(window, pane, result) ... end)`.

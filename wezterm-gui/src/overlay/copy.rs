@@ -80,11 +80,45 @@ struct CopyRenderable {
     editing_search: bool,
     result_pos: Option<usize>,
     tab_id: TabId,
-    /// Used to debounce queries while the user is typing
-    typing_cookie: usize,
+    search: super::Search,
+    anchor: Option<MatchAnchor>,
     searching: Option<Searching>,
     pending_jump: Option<PendingJump>,
     last_jump: Option<Jump>,
+}
+
+#[derive(Clone, Copy)]
+enum MatchAnchor {
+    Restoring(SearchResult),
+    // Keep the position across later refreshes without reselecting a
+    // match that happens to occupy the same cells.
+    Removed(SearchResult),
+}
+
+impl MatchAnchor {
+    fn neighbor(self, results: &[SearchResult], older: bool) -> Option<usize> {
+        let Self::Removed(target) = self else {
+            return None;
+        };
+        let last = results.len().checked_sub(1)?;
+        // Chunks are appended from the bottom of the scrollback up.
+        let start = |item: &SearchResult| (item.start_y, item.start_x);
+        if older {
+            Some(
+                results
+                    .iter()
+                    .position(|r| start(r) < start(&target))
+                    .unwrap_or(0),
+            )
+        } else {
+            Some(
+                results
+                    .iter()
+                    .rposition(|r| start(r) > start(&target))
+                    .unwrap_or(last),
+            )
+        }
+    }
 }
 
 struct Searching {
@@ -110,6 +144,10 @@ pub struct CopyModeParams {
 }
 
 impl CopyOverlay {
+    pub(super) fn search(&self) -> super::Search {
+        self.render.lock().search.clone()
+    }
+
     pub fn with_pane(
         term_window: &TermWindow,
         pane: &Arc<dyn Pane>,
@@ -158,7 +196,8 @@ impl CopyOverlay {
             editing_search: params.editing_search,
             result_pos: None,
             selection_mode: SelectionMode::Cell,
-            typing_cookie: 0,
+            search: Default::default(),
+            anchor: None,
             searching: None,
             pending_jump: None,
             last_jump: None,
@@ -233,9 +272,7 @@ impl CopyRenderable {
         self.width = dims.cols;
         self.height = dims.viewport_rows;
 
-        let pos = self.result_pos;
-        self.update_search();
-        self.result_pos = pos;
+        self.refresh_search();
     }
 
     fn incrementally_recompute_results(&mut self, mut results: Vec<SearchResult>) {
@@ -273,8 +310,12 @@ impl CopyRenderable {
     }
 
     fn schedule_update_search(&mut self) {
-        self.typing_cookie += 1;
-        let cookie = self.typing_cookie;
+        self.search.renew();
+        // A refresh during the debounce interval cannot resolve an
+        // occurrence from the old expression against the edited one.
+        self.result_pos.take();
+        self.anchor = None;
+        let search = self.search.clone();
 
         let window = self.window.clone();
         let pane_id = self.delegate.pane_id();
@@ -286,7 +327,7 @@ impl CopyRenderable {
                 if let Some(overlay) = state.overlay.as_ref() {
                     if let Some(copy_overlay) = overlay.pane.downcast_ref::<CopyOverlay>() {
                         let mut r = copy_overlay.render.lock();
-                        if cookie == r.typing_cookie {
+                        if r.search.accepts(&search) {
                             r.update_search();
                         }
                     }
@@ -297,7 +338,27 @@ impl CopyRenderable {
         .detach();
     }
 
+    fn refresh_search(&mut self) {
+        if self.get_pattern().is_empty() {
+            // Output elsewhere must not clear a manual copy-mode selection.
+            self.last_result_seqno = self.delegate.get_current_seqno();
+            return;
+        }
+        let selected = self
+            .result_pos
+            .and_then(|n| self.results.get(n))
+            .copied()
+            .map(MatchAnchor::Restoring)
+            .or(self.anchor);
+        self.update_search();
+        if self.searching.is_some() {
+            self.anchor = selected;
+        }
+    }
+
     fn update_search(&mut self) {
+        self.search.renew();
+        self.anchor = None;
         for idx in self.by_line.keys() {
             self.dirty_results.add(*idx);
         }
@@ -317,39 +378,9 @@ impl CopyRenderable {
 
         let pattern = self.get_pattern();
         if !pattern.is_empty() {
-            let pane: Arc<dyn Pane> = self.delegate.clone();
-            let window = self.window.clone();
-            let dims = pane.get_dimensions();
-
+            let dims = self.delegate.get_dimensions();
             let end = dims.scrollback_top + dims.scrollback_rows as StableRowIndex;
-            let range = end
-                .saturating_sub(SEARCH_CHUNK_SIZE)
-                .max(dims.scrollback_top)..end;
-
-            self.searching.replace(Searching {
-                remain: range.start - dims.scrollback_top,
-            });
-
-            promise::spawn::spawn(async move {
-                let limit = None;
-                log::trace!("Searching for {pattern:?} in {range:?}");
-                let results = pane.search(pattern.clone(), range.clone(), limit).await?;
-
-                let pane_id = pane.pane_id();
-                let mut results = Some(results);
-                window.notify(TermWindowNotif::Apply(Box::new(move |term_window| {
-                    let state = term_window.pane_state(pane_id);
-                    if let Some(overlay) = state.overlay.as_ref() {
-                        if let Some(copy_overlay) = overlay.pane.downcast_ref::<CopyOverlay>() {
-                            let mut r = copy_overlay.render.lock();
-                            r.processed_search_chunk(pattern, results.take().unwrap(), range);
-                        }
-                    }
-                })));
-
-                anyhow::Result::<()>::Ok(())
-            })
-            .detach();
+            self.start_chunk(pattern, dims.scrollback_top, end);
         } else {
             self.searching.take();
             self.clear_selection();
@@ -363,14 +394,21 @@ impl CopyRenderable {
         results: Vec<SearchResult>,
         range: Range<StableRowIndex>,
     ) {
-        self.window.invalidate();
         if pattern != self.get_pattern() {
             return;
         }
+        self.window.invalidate();
         let is_first = self.results.is_empty();
         self.incrementally_recompute_results(results);
 
-        if is_first {
+        if let Some(MatchAnchor::Restoring(target)) = self.anchor {
+            // Leave the viewport and selection alone while older chunks
+            // are still outstanding. Position zero is a real match.
+            if let Some(position) = super::occurrence(&self.results, &target) {
+                self.result_pos = Some(position);
+                self.anchor = None;
+            }
+        } else if is_first && self.anchor.is_none() {
             if !self.results.is_empty() {
                 self.activate_match_number(0);
             } else {
@@ -380,40 +418,42 @@ impl CopyRenderable {
         }
 
         let dims = self.delegate.get_dimensions();
-        if range.start == dims.scrollback_top {
+        if range.start <= dims.scrollback_top {
+            if let Some(MatchAnchor::Restoring(target)) = self.anchor {
+                self.anchor = Some(MatchAnchor::Removed(target));
+                self.clear_selection_mode();
+            }
             self.searching.take();
             return;
         }
 
-        // Search next chunk
-        let pane: Arc<dyn Pane> = self.delegate.clone();
+        self.start_chunk(pattern, dims.scrollback_top, range.start);
+    }
+
+    fn start_chunk(&mut self, pattern: Pattern, first: StableRowIndex, end: StableRowIndex) {
+        let pane = self.delegate.clone();
         let window = self.window.clone();
-        let end = range.start;
-        let range = end
-            .saturating_sub(SEARCH_CHUNK_SIZE)
-            .max(dims.scrollback_top)..end;
-
+        let search = self.search.clone();
+        let range = end.saturating_sub(SEARCH_CHUNK_SIZE).max(first)..end;
         self.searching.replace(Searching {
-            remain: range.start - dims.scrollback_top,
+            remain: range.start - first,
         });
-
         promise::spawn::spawn(async move {
-            let limit = None;
-            log::trace!("Searching for {pattern:?} in {range:?}");
-            let results = pane.search(pattern.clone(), range.clone(), limit).await?;
-
+            let results = pane.search(pattern.clone(), range.clone(), None).await?;
             let pane_id = pane.pane_id();
-            let mut results = Some(results);
-            window.notify(TermWindowNotif::Apply(Box::new(move |term_window| {
-                let state = term_window.pane_state(pane_id);
-                if let Some(overlay) = state.overlay.as_ref() {
-                    if let Some(copy_overlay) = overlay.pane.downcast_ref::<CopyOverlay>() {
-                        let mut r = copy_overlay.render.lock();
-                        r.processed_search_chunk(pattern, results.take().unwrap(), range);
+            window.notify(TermWindowNotif::Apply(Box::new(move |term| {
+                let state = term.pane_state(pane_id);
+                if let Some(copy) = state
+                    .overlay
+                    .as_ref()
+                    .and_then(|o| o.pane.downcast_ref::<CopyOverlay>())
+                {
+                    let mut render = copy.render.lock();
+                    if render.search.accepts(&search) {
+                        render.processed_search_chunk(pattern, results, range);
                     }
                 }
             })));
-
             anyhow::Result::<()>::Ok(())
         })
         .detach();
@@ -421,15 +461,16 @@ impl CopyRenderable {
 
     fn clear_selection(&mut self) {
         let pane_id = self.delegate.pane_id();
-        self.window
-            .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+        self.search
+            .notify(&self.window, pane_id, move |term_window| {
                 let mut selection = term_window.selection(pane_id);
                 selection.origin.take();
                 selection.range.take();
-            })));
+            });
     }
 
     fn activate_match_number(&mut self, n: usize) {
+        self.anchor = None;
         self.result_pos.replace(n);
         let result = self.results[n].clone();
         self.cursor.y = result.end_y;
@@ -512,14 +553,14 @@ impl CopyRenderable {
         let pane_id = self.delegate.pane_id();
         let window = self.window.clone();
         let mode = self.selection_mode;
-        self.window
-            .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+        self.search
+            .notify(&self.window, pane_id, move |term_window| {
                 let mut selection = term_window.selection(pane_id);
                 selection.origin = Some(start);
                 selection.range = Some(range);
                 selection.rectangular = mode == SelectionMode::Block;
                 window.invalidate();
-            })));
+            });
         self.adjust_viewport_for_cursor_position();
     }
 
@@ -564,14 +605,14 @@ impl CopyRenderable {
     fn set_viewport(&self, row: Option<StableRowIndex>) {
         let dims = self.delegate.get_dimensions();
         let pane_id = self.delegate.pane_id();
-        self.window
-            .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+        self.search
+            .notify(&self.window, pane_id, move |term_window| {
                 term_window.set_viewport(pane_id, row, dims);
-            })));
+            });
     }
 
     fn close(&self) {
-        TermWindow::schedule_cancel_overlay_for_pane(self.window.clone(), self.delegate.pane_id());
+        self.search.close(&self.window, self.delegate.pane_id());
     }
 
     fn move_by_page(&mut self, amount: f64) {
@@ -590,6 +631,8 @@ impl CopyRenderable {
                 self.results.len() - 1
             };
             self.activate_match_number(prior);
+        } else if let Some(pos) = self.anchor.and_then(|a| a.neighbor(&self.results, false)) {
+            self.activate_match_number(pos);
         }
     }
 
@@ -602,6 +645,8 @@ impl CopyRenderable {
                 *cur + 1
             };
             self.activate_match_number(next);
+        } else if let Some(pos) = self.anchor.and_then(|a| a.neighbor(&self.results, true)) {
+            self.activate_match_number(pos);
         }
     }
 
@@ -621,6 +666,8 @@ impl CopyRenderable {
             } else {
                 self.activate_match_number(cur.saturating_sub(1));
             }
+        } else {
+            self.next_match();
         }
     }
 
@@ -637,6 +684,8 @@ impl CopyRenderable {
                 let len = self.results.len().saturating_sub(1);
                 self.activate_match_number(cur.min(len));
             }
+        } else {
+            self.prior_match();
         }
     }
 
@@ -666,6 +715,7 @@ impl CopyRenderable {
     }
 
     fn update_key_table(&mut self) {
+        let search = self.search.clone();
         let window = self.window.clone();
         let pane_id = self.delegate.pane_id();
 
@@ -673,7 +723,12 @@ impl CopyRenderable {
             let mut state = term_window.pane_state(pane_id);
             if let Some(overlay) = state.overlay.as_mut() {
                 if let Some(copy_overlay) = overlay.pane.downcast_ref::<CopyOverlay>() {
-                    let editing_search = copy_overlay.render.lock().editing_search;
+                    let render = copy_overlay.render.lock();
+                    if !render.search.same_overlay(&search) {
+                        return;
+                    }
+                    let editing_search = render.editing_search;
+                    drop(render);
 
                     overlay.key_table_state.activate(KeyTableArgs {
                         name: if editing_search {
@@ -1391,7 +1446,7 @@ impl Pane for CopyOverlay {
         // lock erro!
         let mut renderer = self.render.lock();
         if self.delegate.get_current_seqno() > renderer.last_result_seqno {
-            renderer.update_search();
+            renderer.refresh_search();
         }
         renderer.check_for_resize();
         let dims = self.get_dimensions();
@@ -1511,7 +1566,7 @@ impl Pane for CopyOverlay {
     fn get_lines(&self, lines: Range<StableRowIndex>) -> (StableRowIndex, Vec<Line>) {
         let mut renderer = self.render.lock();
         if self.delegate.get_current_seqno() > renderer.last_result_seqno {
-            renderer.update_search();
+            renderer.refresh_search();
         }
 
         renderer.check_for_resize();
@@ -2024,4 +2079,32 @@ pub fn copy_key_table() -> KeyTable {
         table.insert((key, mods), KeyTableEntry { action });
     }
     table
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigate_after_losing_an_occurrence() {
+        let at = |y, x| SearchResult {
+            start_y: y,
+            start_x: x,
+            end_y: y,
+            end_x: x + 1,
+            match_id: 0,
+        };
+        let results = [at(12, 4), at(10, 9), at(10, 3), at(8, 5)];
+        let target = at(10, 6);
+        let anchor = MatchAnchor::Removed(target);
+        assert_eq!(
+            MatchAnchor::Restoring(target).neighbor(&results, true),
+            None
+        );
+        assert_eq!(anchor.neighbor(&[], true), None);
+        assert_eq!(anchor.neighbor(&results, true), Some(2));
+        assert_eq!(anchor.neighbor(&results, false), Some(1));
+        assert_eq!(anchor.neighbor(&results[..2], true), Some(0));
+        assert_eq!(anchor.neighbor(&results[2..], false), Some(1));
+    }
 }

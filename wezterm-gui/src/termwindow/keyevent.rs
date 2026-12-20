@@ -294,7 +294,7 @@ impl super::TermWindow {
                 if self.config.debug_key_events {
                     log::info!(
                         "{}{:?} {:?} -> perform {:?}",
-                        match table_name {
+                        match &table_name {
                             Some(name) => format!("table:{} ", name),
                             None => String::new(),
                         },

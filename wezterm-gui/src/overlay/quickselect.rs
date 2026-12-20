@@ -266,6 +266,9 @@ struct MatchResult {
 }
 
 struct QuickSelectRenderable {
+    search: super::Search,
+    restore_match: Option<SearchResult>,
+    origin: crate::termwindow::interaction::ActionOwner,
     delegate: Arc<dyn Pane>,
     /// The text that the user entered
     pattern: Pattern,
@@ -291,6 +294,10 @@ struct QuickSelectRenderable {
 }
 
 impl QuickSelectOverlay {
+    pub(super) fn search(&self) -> super::Search {
+        self.renderer.lock().search.clone()
+    }
+
     pub fn with_pane(
         term_window: &TermWindow,
         pane: &Arc<dyn Pane>,
@@ -336,6 +343,9 @@ impl QuickSelectOverlay {
 
         let window = term_window.window.clone().unwrap();
         let mut renderer = QuickSelectRenderable {
+            search: Default::default(),
+            restore_match: None,
+            origin: term_window.action_owner().clone(),
             delegate: Arc::clone(pane),
             pattern,
             selection: "".to_string(),
@@ -807,16 +817,16 @@ impl QuickSelectRenderable {
     }
 
     fn close(&self) {
-        TermWindow::schedule_cancel_overlay_for_pane(self.window.clone(), self.delegate.pane_id());
+        self.search.close(&self.window, self.delegate.pane_id());
     }
 
     fn set_viewport(&self, row: Option<StableRowIndex>) {
         let dims = self.delegate.get_dimensions();
         let pane_id = self.delegate.pane_id();
-        self.window
-            .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+        self.search
+            .notify(&self.window, pane_id, move |term_window| {
                 term_window.set_viewport(pane_id, row, dims);
-            })));
+            });
     }
 
     fn check_for_resize(&mut self) {
@@ -828,9 +838,7 @@ impl QuickSelectRenderable {
         self.width = dims.cols;
         self.height = dims.viewport_rows;
 
-        let pos = self.result_pos;
         self.update_search(false);
-        self.result_pos = pos;
     }
 
     fn recompute_results(&mut self) {
@@ -912,6 +920,11 @@ impl QuickSelectRenderable {
     }
 
     fn update_search(&mut self, is_initial_run: bool) {
+        if let Some(current) = self.result_pos.and_then(|n| self.results.get(n)).copied() {
+            self.restore_match = Some(current);
+        }
+        self.search.renew();
+        let search = self.search.clone();
         for idx in self.by_line.keys() {
             self.dirty_results.add(*idx);
         }
@@ -920,6 +933,7 @@ impl QuickSelectRenderable {
         }
 
         self.results.clear();
+        self.by_label.clear();
         self.by_line.clear();
         self.result_pos.take();
 
@@ -951,11 +965,16 @@ impl QuickSelectRenderable {
                             overlay.pane.downcast_ref::<QuickSelectOverlay>()
                         {
                             let mut r = search_overlay.renderer.lock();
+                            if !r.search.accepts(&search) {
+                                return;
+                            }
                             r.results = results.take().unwrap();
                             r.recompute_results();
                             let num_results = r.results.len();
 
-                            if !r.results.is_empty() {
+                            if let Some(target) = r.restore_match.take() {
+                                r.result_pos = super::occurrence(&r.results, &target);
+                            } else if !r.results.is_empty() {
                                 match &r.viewport {
                                     Some(y) if is_initial_run => {
                                         r.result_pos = r
@@ -989,12 +1008,12 @@ impl QuickSelectRenderable {
 
     fn clear_selection(&mut self) {
         let pane_id = self.delegate.pane_id();
-        self.window
-            .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+        self.search
+            .notify(&self.window, pane_id, move |term_window| {
                 let mut selection = term_window.selection(pane_id);
                 selection.origin.take();
                 selection.range.take();
-            })));
+            });
     }
 
     fn select_and_copy_match_number(&mut self, n: usize, paste: bool) {
@@ -1002,11 +1021,18 @@ impl QuickSelectRenderable {
 
         let pane_id = self.delegate.pane_id();
         let action = self.args.action.clone();
+        let origin = self.origin.clone();
+        let source = Arc::downgrade(&self.delegate);
+        let pending = wezterm_client::pane::begin_input();
         let skip_action_on_paste = self.args.skip_action_on_paste;
         self.window
             .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+                let _pending = pending;
                 let mux = mux::Mux::get();
-                if let Some(pane) = mux.get_pane(pane_id) {
+                if let Some(pane) = mux
+                    .get_pane(pane_id)
+                    .filter(|p| std::sync::Weak::ptr_eq(&Arc::downgrade(p), &source))
+                {
                     {
                         let mut selection = term_window.selection(pane_id);
                         let start = SelectionCoordinate::x_y(result.start_x, result.start_y);
@@ -1032,7 +1058,7 @@ impl QuickSelectRenderable {
                         }
                         if let Some(action) = action {
                             if !paste || !skip_action_on_paste {
-                                let _ = term_window.perform_key_assignment(&pane, &action);
+                                let _ = term_window.perform_from(&origin, &pane, &action);
                             }
                         } else {
                             term_window.copy_to_clipboard(

@@ -1,8 +1,6 @@
 use chrono::prelude::*;
-use config::lua::mlua::{self, Lua, MetaMethod, UserData, UserDataMethods, UserDataRef};
-use config::lua::{
-    emit_event, get_or_create_module, get_or_create_sub_module, is_event_emission, wrap_callback,
-};
+use config::lua::mlua::{self, Lua, MetaMethod, UserData, UserDataMethods};
+use config::lua::{emit_timer, get_or_create_module, get_or_create_sub_module, is_event_emission};
 use config::ConfigSubscription;
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -17,12 +15,10 @@ lazy_static::lazy_static! {
 /// by the user via `wezterm.time.call_after`.
 fn schedule_all(lua: Option<Rc<mlua::Lua>>) -> mlua::Result<()> {
     if let Some(lua) = lua {
-        let scheduled_events: Vec<UserDataRef<ScheduledEvent>> =
-            lua.named_registry_value(SCHEDULED_EVENTS)?;
-        lua.set_named_registry_value(SCHEDULED_EVENTS, Vec::<ScheduledEvent>::new())?;
-        let generation = config::configuration().generation();
-        for event in scheduled_events {
-            event.clone().schedule(generation);
+        let scheduled: mlua::Table = lua.named_registry_value(SCHEDULED_EVENTS)?;
+        lua.set_named_registry_value(SCHEDULED_EVENTS, lua.create_table()?)?;
+        for event in scheduled.sequence_values::<mlua::AnyUserData>() {
+            event?.take::<ScheduledEvent>()?.schedule(lua.clone());
         }
     }
     Ok(())
@@ -55,54 +51,26 @@ pub fn config_was_reloaded() -> bool {
     true
 }
 
-/// Keeps track of `call_after` state
-#[derive(Debug, Clone)]
 struct ScheduledEvent {
-    /// The name of the registry entry that will resolve to
-    /// their callback function
-    user_event_id: String,
-    /// The delay after which to run their callback
-    interval_seconds: f64,
+    callback: mlua::RegistryKey,
+    interval: std::time::Duration,
 }
 
 impl ScheduledEvent {
-    /// Schedule a task with the scheduler runtime.
-    /// Note that this will extend the lifetime of the lua context
-    /// until their timeout completes and their function is called.
-    /// That can lead to exponential growth in callbacks on each
-    /// config reload, which is undesirable!
-    /// To address that, we pass in the current configuration generation
-    /// at the time that we called schedule.
-    /// Later, after our interval has elapsed, if the generation
-    /// doesn't match the then-current generation we skip performing
-    /// the actual callback.
-    /// That means that for large intervals we may keep more memory
-    /// occupied, but we won't run the callback twice for the first
-    /// reload, or 4 times for the second and so on.
-    fn schedule(self, generation: usize) {
-        let event = self;
+    fn schedule(self, lua: Rc<Lua>) {
+        // An open dialog can schedule a timer after its configuration
+        // was replaced. Carry the interpreter that scheduled it. A further
+        // reload still cancels pending timers as usual.
+        let generation = config::configuration().generation();
         promise::spawn::spawn(async move {
-            config::with_lua_config_on_main_thread(move |lua| async move {
-                if let Some(lua) = lua {
-                    event.run(&lua, generation).await?;
-                }
-                Ok(())
-            })
-            .await
+            smol::Timer::after(self.interval).await;
+            if config::configuration().generation() == generation {
+                emit_timer(&lua, self.callback).await
+            } else {
+                lua.remove_registry_value(self.callback)
+            }
         })
         .detach();
-    }
-
-    async fn run(self, lua: &Lua, generation: usize) -> mlua::Result<()> {
-        let duration = std::time::Duration::from_secs_f64(self.interval_seconds);
-        smol::Timer::after(duration).await;
-        // Skip doing anything of consequence if the generation has
-        // changed.
-        if config::configuration().generation() == generation {
-            let args = lua.pack_multi(())?;
-            emit_event(&lua, (self.user_event_id, args)).await?;
-        }
-        Ok(())
     }
 }
 
@@ -119,7 +87,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
             sub.replace(config::subscribe_to_config_reload(config_was_reloaded));
         }
     }
-    lua.set_named_registry_value(SCHEDULED_EVENTS, Vec::<ScheduledEvent>::new())?;
+    lua.set_named_registry_value(SCHEDULED_EVENTS, lua.create_table()?)?;
     let time_mod = get_or_create_sub_module(lua, "time")?;
 
     time_mod.set(
@@ -150,23 +118,20 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
     time_mod.set(
         "call_after",
         lua.create_function(|lua, (interval_seconds, func): (f64, mlua::Function)| {
-            let user_event_id = wrap_callback(lua, func)?;
-
+            let interval = std::time::Duration::try_from_secs_f64(interval_seconds)
+                .map_err(mlua::Error::external)?;
             let event = ScheduledEvent {
-                user_event_id,
-                interval_seconds,
+                interval,
+                callback: lua.create_registry_value(func)?,
             };
-
             if is_event_emission(lua)? {
-                let generation = config::configuration().generation();
-                event.schedule(generation);
+                let owner = config::lua_for_caller(lua)?.ok_or_else(|| {
+                    mlua::Error::external("timer called outside a registered event context")
+                })?;
+                event.schedule(owner);
             } else {
-                let scheduled_events: Vec<UserDataRef<ScheduledEvent>> =
-                    lua.named_registry_value(SCHEDULED_EVENTS)?;
-                let mut scheduled_events: Vec<ScheduledEvent> =
-                    scheduled_events.into_iter().map(|e| e.clone()).collect();
-                scheduled_events.push(event);
-                lua.set_named_registry_value(SCHEDULED_EVENTS, scheduled_events)?;
+                let scheduled: mlua::Table = lua.named_registry_value(SCHEDULED_EVENTS)?;
+                scheduled.raw_push(event)?;
             }
             Ok(())
         })?,

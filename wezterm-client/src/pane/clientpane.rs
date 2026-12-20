@@ -60,15 +60,15 @@ impl ClientPane {
         title: &str,
     ) -> Self {
         let local_pane_id = alloc_pane_id();
-        let writer = PaneWriter {
-            client: Arc::clone(client),
-            remote_pane_id,
-        };
-
         let mouse = Arc::new(Mutex::new(MouseState::new(
             remote_pane_id,
             client.client.clone(),
         )));
+        let writer = PaneWriter {
+            client: Arc::clone(client),
+            remote_pane_id,
+            mouse: Arc::clone(&mouse),
+        };
 
         let fetch_limiter =
             RateLimiter::new(|config| config.ratelimit_mux_line_prefetches_per_second);
@@ -336,14 +336,15 @@ impl Pane for ClientPane {
             .predict_from_paste(text);
 
         let data = text.to_owned();
+        let pending = super::begin_input();
+        MouseState::before_write(&self.mouse);
+        let reply = client.client.enqueue_send_paste(SendPaste {
+            pane_id: remote_pane_id,
+            data,
+        })?;
         promise::spawn::spawn(async move {
-            client
-                .client
-                .send_paste(SendPaste {
-                    pane_id: remote_pane_id,
-                    data,
-                })
-                .await
+            let _pending = pending;
+            reply.await
         })
         .detach();
         self.renderable.lock().inner.borrow_mut().update_last_send();
@@ -352,6 +353,18 @@ impl Pane for ClientPane {
 
     fn reader(&self) -> anyhow::Result<Option<Box<dyn std::io::Read + Send>>> {
         Ok(None)
+    }
+
+    fn submit_input(
+        &self,
+        data: Vec<u8>,
+        done: wezterm_term::InputCompletion,
+    ) -> std::io::Result<()> {
+        // Command clients need the remote PTY result even when the GUI
+        // socket is relaying input to a pane on another server.
+        self.writer
+            .lock()
+            .submit(data, done, Some(&self.client.relay_bytes))
     }
 
     fn writer(&self) -> MappedMutexGuard<'_, dyn std::io::Write> {
@@ -455,18 +468,19 @@ impl Pane for ClientPane {
         }
         let client = Arc::clone(&self.client);
         let remote_pane_id = self.remote_pane_id;
+        let pending = super::begin_input();
+        MouseState::before_write(&self.mouse);
+        let reply = client.client.enqueue_key_down(SendKeyDown {
+            pane_id: remote_pane_id,
+            event: KeyEvent {
+                key,
+                modifiers: mods,
+            },
+            input_serial,
+        })?;
         promise::spawn::spawn(async move {
-            client
-                .client
-                .key_down(SendKeyDown {
-                    pane_id: remote_pane_id,
-                    event: KeyEvent {
-                        key,
-                        modifiers: mods,
-                    },
-                    input_serial,
-                })
-                .await
+            let _pending = pending;
+            reply.await
         })
         .detach();
         self.renderable.lock().inner.borrow_mut().update_last_send();
@@ -519,7 +533,7 @@ impl Pane for ClientPane {
     }
 
     fn mouse_event(&self, event: MouseEvent) -> anyhow::Result<()> {
-        self.mouse.lock().append(event);
+        self.mouse.lock().append(event)?;
         if MouseState::next(Arc::clone(&self.mouse)) {
             self.renderable.lock().inner.borrow_mut().update_last_send();
         }
@@ -639,21 +653,71 @@ impl Pane for ClientPane {
 }
 
 struct PaneWriter {
+    mouse: Arc<Mutex<MouseState>>,
     client: Arc<ClientInner>,
     remote_pane_id: TabId,
 }
 
+impl PaneWriter {
+    fn request(
+        &self,
+        data: Vec<u8>,
+        relay: Option<&Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> std::io::Result<impl std::future::Future<Output = std::io::Result<()>> + 'static> {
+        MouseState::before_write(&self.mouse);
+        let failed =
+            |err: anyhow::Error| std::io::Error::new(std::io::ErrorKind::Other, format!("{err:#}"));
+        let reply = self
+            .client
+            .client
+            .enqueue_gui_write(
+                WriteToPane {
+                    pane_id: self.remote_pane_id,
+                    data,
+                },
+                relay,
+            )
+            .map_err(failed)?;
+        Ok(async move { reply.await.map(|_| ()).map_err(failed) })
+    }
+
+    fn submit(
+        &self,
+        data: Vec<u8>,
+        done: wezterm_term::InputCompletion,
+        relay: Option<&Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> std::io::Result<()> {
+        let pending = super::begin_input();
+        let reply = self.request(data, relay)?;
+        promise::spawn::spawn(async move {
+            let _pending = pending;
+            done(reply.await);
+        })
+        .detach();
+        Ok(())
+    }
+}
+
 impl std::io::Write for PaneWriter {
-    fn write(&mut self, data: &[u8]) -> Result<usize, std::io::Error> {
-        promise::spawn::block_on(self.client.client.write_to_pane(WriteToPane {
-            pane_id: self.remote_pane_id,
-            data: data.to_vec(),
-        }))
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{}", e)))?;
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if cfg!(target_os = "macos") && Mux::try_get().is_some_and(|mux| mux.is_main_thread()) {
+            self.submit(
+                data.to_vec(),
+                Box::new(|result| {
+                    if result.is_err() {
+                        log::warn!("No acknowledgement for a queued terminal write");
+                    }
+                }),
+                None,
+            )?;
+        } else {
+            let _pending = super::begin_input();
+            promise::spawn::block_on(self.request(data.to_vec(), None)?)?;
+        }
         Ok(data.len())
     }
 
-    fn flush(&mut self) -> Result<(), std::io::Error> {
+    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }

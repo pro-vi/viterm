@@ -351,6 +351,8 @@ impl GuiFrontEnd {
             .map(|(window, &mux_window_id)| GuiWin {
                 mux_window_id,
                 window: window.clone(),
+                modal_revision: None,
+                triggering_event: None,
             })
             .collect();
         windows.sort_by(|a, b| a.window.cmp(&b.window));
@@ -497,6 +499,8 @@ impl GuiFrontEnd {
                 return Some(GuiWin {
                     mux_window_id,
                     window: window.clone(),
+                    modal_revision: None,
+                    triggering_event: None,
                 });
             }
         }

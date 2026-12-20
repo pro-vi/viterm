@@ -29,6 +29,9 @@ struct KnownRemoteIds {
 
 pub struct ClientInner {
     pub client: Client,
+    // All panes relaying raw commands on this connection share one
+    // allowance, independent of keyboard and mouse admission.
+    pub(crate) relay_bytes: Arc<std::sync::atomic::AtomicUsize>,
     pub local_domain_id: DomainId,
     pub local_echo_threshold_ms: Option<u64>,
     pub overlay_lag_indicator: bool,
@@ -464,6 +467,7 @@ impl ClientInner {
     ) -> Self {
         Self {
             client,
+            relay_bytes: Default::default(),
             local_domain_id,
             local_echo_threshold_ms,
             overlay_lag_indicator,
@@ -1984,8 +1988,7 @@ mod test {
         f.inner.set_tab_order_support(TabOrderSupport::Yes);
         f.resync(pane_list(&[(1, &[10]), (2, &[20])]));
         let inner = Arc::clone(&f.inner);
-        promise::spawn::spawn(async move { ClientDomain::sync_with_server(inner).await })
-            .detach();
+        promise::spawn::spawn(async move { ClientDomain::sync_with_server(inner).await }).detach();
         f.run_queued();
 
         domain.perform_detach();

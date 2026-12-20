@@ -447,6 +447,30 @@ fn set_window_position(window: *mut Object, coords: ScreenPoint) {
 }
 
 impl Window {
+    /// True only on the main thread with a live, borrowable view and no
+    /// unfinished IME operation. A nested AppKit dispatch is not a boundary.
+    pub fn input_is_settled(&self) -> bool {
+        let Some(conn) = Connection::get() else {
+            return false;
+        };
+        let Ok(windows) = conn.windows.try_borrow() else {
+            return false;
+        };
+        let Some(w) = windows.get(&self.id) else {
+            return false;
+        };
+        let Ok(inner) = w.try_borrow() else {
+            return false;
+        };
+        let Some(view) = WindowView::get_this(unsafe { &**inner.view }) else {
+            return false;
+        };
+        let Ok(state) = view.inner.try_borrow() else {
+            return false;
+        };
+        state.ime_text.is_empty() && state.dead_pending.is_none() && !state.live_resizing
+    }
+
     pub async fn new_window<F>(
         _class_name: &str,
         name: &str,
@@ -2068,6 +2092,7 @@ impl WindowView {
         astring: id,
         replacement_range: NSRange,
     ) {
+        let _dispatch = super::input_state::Dispatch::enter();
         let s = unsafe { nsstring_to_str(astring) };
         log::trace!(
             "insert_text_replacement_range {} {:?}",
@@ -2107,6 +2132,7 @@ impl WindowView {
         selected_range: NSRange,
         replacement_range: NSRange,
     ) {
+        let _dispatch = super::input_state::Dispatch::enter();
         let s = unsafe { nsstring_to_str(astring) };
         log::trace!(
             "set_marked_text_selected_range_replacement_range {} {:?} {:?}",
@@ -2134,6 +2160,7 @@ impl WindowView {
     }
 
     extern "C" fn unmark_text(this: &mut Object, _sel: Sel) {
+        let _dispatch = super::input_state::Dispatch::enter();
         log::trace!("unmarkText");
         if let Some(myself) = Self::get_this(this) {
             let mut inner = myself.inner.borrow_mut();
@@ -2357,6 +2384,7 @@ impl WindowView {
         _sel: Sel,
         menu_item: *mut Object,
     ) {
+        let _dispatch = super::input_state::Dispatch::enter();
         let menu_item = MenuItem::with_menu_item(menu_item);
         // Safe because weztermPerformKeyAssignment: is only used with KeyAssignment
         let action = menu_item.get_represented_item();
@@ -2389,6 +2417,7 @@ impl WindowView {
     }
 
     fn mouse_common(this: &mut Object, nsevent: id, kind: MouseEventKind) {
+        let _dispatch = super::input_state::Dispatch::enter();
         let view = this as id;
         let coords;
         let mouse_buttons;
@@ -2546,6 +2575,7 @@ impl WindowView {
     }
 
     fn key_common(this: &mut Object, nsevent: id, key_is_down: bool) {
+        let _dispatch = super::input_state::Dispatch::enter();
         let is_a_repeat = from_yes_no(unsafe { nsevent.isARepeat() });
         let chars = unsafe { nsstring_to_str(nsevent.characters()) };
         let unmod = unsafe { nsstring_to_str(nsevent.charactersIgnoringModifiers()) };
@@ -2933,6 +2963,7 @@ impl WindowView {
     }
 
     extern "C" fn flags_changed(this: &mut Object, _sel: Sel, nsevent: id) {
+        let _dispatch = super::input_state::Dispatch::enter();
         let modifier_flags = unsafe { nsevent.modifierFlags() };
         let modifiers = key_modifiers(modifier_flags);
         let leds = if modifier_flags.bits() & (1 << 16) != 0 {

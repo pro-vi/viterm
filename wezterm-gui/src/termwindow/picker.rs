@@ -13,12 +13,11 @@ use crate::termwindow::render::corners::{
     BOTTOM_LEFT_ROUNDED_CORNER, BOTTOM_RIGHT_ROUNDED_CORNER, TOP_LEFT_ROUNDED_CORNER,
     TOP_RIGHT_ROUNDED_CORNER,
 };
-use crate::termwindow::{DimensionContext, GuiWin, TermWindow, UIItemType};
+use crate::termwindow::{DimensionContext, TermWindow, UIItemType};
 use crate::utilsprites::RenderMetrics;
-use config::keyassignment::{ClipboardPasteSource, KeyAssignment};
+use config::keyassignment::KeyAssignment;
 use config::{DeferredKeyCode, Dimension, KeyMapPreference, RgbaColor, TextStyle};
 use luahelper::impl_lua_conversion_dynamic;
-use mux_lua::MuxPane;
 use nucleo_matcher::Utf32Str;
 use std::cell::{Ref, RefCell};
 use std::rc::Rc;
@@ -27,7 +26,7 @@ use wezterm_dynamic::{FromDynamic, ToDynamic};
 use wezterm_font::LoadedFont;
 use wezterm_term::{KeyCode, KeyModifiers, MouseEvent};
 use window::color::LinearRgba;
-use window::{Modifiers, WindowOps};
+use window::Modifiers;
 
 const SLANT_TOP_LEFT: &[Poly] = &[Poly {
     path: &[
@@ -337,7 +336,7 @@ struct CachedFonts {
 }
 
 pub struct PickerModal {
-    event_name: String,
+    pub(super) origin: Option<super::InteractionToken>,
     opts: PickerOptions,
     query: RefCell<String>,
     matches: RefCell<Option<MatchState>>,
@@ -937,8 +936,8 @@ fn corners_for_shape(
 
 impl PickerModal {
     pub fn new(opts: PickerOptions) -> anyhow::Result<Self> {
-        let event_name = match &opts.action {
-            KeyAssignment::EmitEvent(name) => name.clone(),
+        match &opts.action {
+            KeyAssignment::EmitEvent(_) => (),
             _ => {
                 anyhow::bail!(
                     "show_picker requires action to be defined by wezterm.action_callback"
@@ -965,7 +964,7 @@ impl PickerModal {
         };
 
         Ok(Self {
-            event_name,
+            origin: None,
             opts,
             query: RefCell::new(initial_query.clone()),
             matches: RefCell::new(Some(MatchState {
@@ -1128,31 +1127,9 @@ impl PickerModal {
             }
         };
 
-        let gui_win = GuiWin::new(term_window);
-        let mux_pane = term_window
-            .get_active_pane_or_overlay()
-            .map(|p| MuxPane(p.pane_id()));
-        let event_name = self.event_name.clone();
-
-        if !keep_open {
-            term_window.cancel_modal();
+        if let Some(origin) = &self.origin {
+            origin.dispatch_panel(term_window, self, &self.opts.action, keep_open, result);
         }
-
-        promise::spawn::spawn(async move {
-            let _ = config::with_lua_config_on_main_thread(move |lua| async move {
-                if let Some(lua) = lua {
-                    let args = lua.pack_multi((gui_win, mux_pane, result))?;
-                    if let Err(err) =
-                        config::lua::emit_event(&lua, (event_name.clone(), args)).await
-                    {
-                        log::error!("while processing picker event {}: {:#}", event_name, err);
-                    }
-                }
-                Ok(())
-            })
-            .await;
-        })
-        .detach();
     }
 
     pub(super) fn compute_rect_element(
@@ -2941,29 +2918,7 @@ impl Modal for PickerModal {
     fn perform_assignment(&self, assignment: &KeyAssignment, term_window: &mut TermWindow) -> bool {
         match assignment {
             KeyAssignment::PasteFrom(source) => {
-                if let Some(window) = term_window.window.clone() {
-                    let clip_kind = match source {
-                        ClipboardPasteSource::Clipboard => ::window::Clipboard::Clipboard,
-                        ClipboardPasteSource::PrimarySelection => {
-                            ::window::Clipboard::PrimarySelection
-                        }
-                    };
-                    let future = window.get_clipboard(clip_kind);
-                    promise::spawn::spawn(async move {
-                        if let Ok(clip) = future.await {
-                            window.notify(crate::termwindow::TermWindowNotif::Apply(Box::new(
-                                move |tw| {
-                                    if let Some(modal) = tw.get_modal() {
-                                        if let Some(picker) = modal.downcast_ref::<PickerModal>() {
-                                            picker.paste_text(&clip, tw);
-                                        }
-                                    }
-                                },
-                            )));
-                        }
-                    })
-                    .detach();
-                }
+                term_window.paste_into_panel(source, Self::paste_text);
                 true
             }
             // Allow global app lifecycle shortcuts; swallow all pane/tab-mutating
