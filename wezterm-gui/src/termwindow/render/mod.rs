@@ -858,19 +858,36 @@ impl crate::TermWindow {
                     Some(f) => Rc::clone(f),
                     None => self.fonts.resolve_font(style)?,
                 };
-                let window = self.window.as_ref().unwrap().clone();
+                let window = self.window.clone();
 
                 let presentation_width = PresentationWidth::with_cluster(&cluster);
 
-                match font.shape(
-                    &cluster.text,
-                    move || window.notify(TermWindowNotif::InvalidateShapeCache),
-                    BlockKey::filter_out_synthetic,
-                    Some(cluster.presentation),
-                    cluster.direction,
-                    None, // FIXME: need more paragraph context
-                    Some(&presentation_width),
-                ) {
+                // An offscreen painter cannot schedule a second paint on a
+                // window. Resolve fallback fonts before submitting this frame.
+                let shaped = if window.is_none() {
+                    font.blocking_shape(
+                        &cluster.text,
+                        Some(cluster.presentation),
+                        cluster.direction,
+                        None,
+                        Some(&presentation_width),
+                    )
+                } else {
+                    font.shape(
+                        &cluster.text,
+                        move || {
+                            if let Some(window) = &window {
+                                window.notify(TermWindowNotif::InvalidateShapeCache);
+                            }
+                        },
+                        BlockKey::filter_out_synthetic,
+                        Some(cluster.presentation),
+                        cluster.direction,
+                        None, // FIXME: need more paragraph context
+                        Some(&presentation_width),
+                    )
+                };
+                match shaped {
                     Ok(info) => {
                         let glyphs = self.glyph_infos_to_glyphs(
                             &style,

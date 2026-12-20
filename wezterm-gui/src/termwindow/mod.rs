@@ -88,6 +88,8 @@ pub mod picker;
 mod prevcursor;
 pub mod render;
 pub mod resize;
+#[cfg(target_os = "macos")]
+pub(crate) mod scene;
 mod selection;
 pub mod shadertoy;
 pub mod spawn;
@@ -107,6 +109,26 @@ lazy_static::lazy_static! {
 
 pub const ICON_DATA: &'static [u8] = include_bytes!("../../../assets/icon/terminal.png");
 
+// A search editor occupies the last row of the displayed viewport.
+// Its delegate can be scrolled far beyond that row.
+fn caret_row(
+    cursor: wezterm_term::StableRowIndex,
+    first: wezterm_term::StableRowIndex,
+    rows: usize,
+) -> isize {
+    cursor
+        .saturating_sub(first)
+        .clamp(0, rows.saturating_sub(1) as isize)
+}
+
+#[test]
+fn search_caret_uses_the_displayed_row_before_adding_the_split_offset() {
+    assert_eq!(caret_row(123, 100, 24), 23);
+    assert_eq!(caret_row(200, 100, 24), 23);
+    assert_eq!(caret_row(90, 100, 24), 0);
+    assert_eq!(caret_row(-4, -11, 24), 7);
+}
+
 pub fn set_window_position(pos: GuiPosition) {
     POSITION.lock().unwrap().replace(pos);
 }
@@ -119,10 +141,10 @@ pub fn get_window_class() -> String {
     WINDOW_CLASS.lock().unwrap().clone()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum MouseCapture {
     UI,
-    TerminalPane(PaneId),
+    TerminalPane { owner: std::sync::Weak<dyn Pane> },
 }
 
 /// Type used together with Window::notify to do something in the
@@ -184,6 +206,7 @@ pub enum TermWindowNotif {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 pub enum UIItemType {
     TabBar(TabBarItem),
     /// A tab group's popup: an entry with the index of the tab it activates,
@@ -196,18 +219,19 @@ pub enum UIItemType {
     Split(PositionedSplit),
     PickerScrim,
     PickerModal,
-    PickerRow(usize),
+    PickerRow(picker::PickerHit),
     CardGridScrim,
     CardGridModal,
     CardGridFilter,
-    CardGridCard(usize),
-    CardGridCardAction(usize),
+    CardGridCard(card_grid::CardHit),
+    CardGridCardAction(card_grid::CardHit),
     CardGridHeaderAction(usize),
     CardGridDockItem(usize),
     CardGridPageNav(isize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 pub struct UIItem {
     pub x: usize,
     pub y: usize,
@@ -446,7 +470,9 @@ pub struct TermWindow {
     show_tab_bar: bool,
     show_scroll_bar: bool,
     tab_bar: TabBarState,
+    pub(crate) displayed_tab_ids: Arc<[TabId]>,
     fancy_tab_bar: Option<box_model::ComputedElement>,
+    place_tabs: render::fancy_tab_bar::TabPlacement,
     /// How the last fancy tab bar build fitted the tabs into its rows; None
     /// unless tab_min_width is set.
     pub tab_bar_fit: Option<render::fancy_tab_bar::TabBarFit>,
@@ -492,6 +518,10 @@ pub struct TermWindow {
     event_timing: event_timing::EventTiming,
     current_mouse_buttons: Vec<MousePress>,
     current_mouse_capture: Option<MouseCapture>,
+    // AppKit can end UI capture on a focus change or another button up.
+    // The terminal that received each press still needs its own release.
+    #[cfg(target_os = "macos")]
+    reported_buttons: Vec<(std::sync::Weak<dyn Pane>, wezterm_term::MouseEvent)>,
 
     opengl_info: Option<String>,
 
@@ -528,6 +558,7 @@ pub struct TermWindow {
     modal: RefCell<Option<Rc<dyn Modal>>>,
     picker_dismiss_press: Option<MousePress>,
     pub(crate) modal_revision: std::cell::Cell<u64>,
+    displayed_hints: Option<Rc<tabgrouppopup::DisplayedHints>>,
 
     event_states: HashMap<String, EventState>,
     pub current_event: Option<Value>,
@@ -680,6 +711,161 @@ impl TermWindow {
 }
 
 impl TermWindow {
+    fn with_dimensions(
+        mux_window_id: MuxWindowId,
+        config: ConfigHandle,
+        dimensions: Dimensions,
+        terminal_size: TerminalSize,
+        render_metrics: RenderMetrics,
+        fontconfig: Rc<FontConfiguration>,
+        window_background: Vec<LoadedBackgroundLayer>,
+        show_tab_bar: bool,
+        connection_name: String,
+    ) -> Self {
+        Self {
+            created: Instant::now(),
+            connection_name,
+            last_fps_check_time: Instant::now(),
+            num_frames: 0,
+            last_frame_duration: Duration::ZERO,
+            key_to_paint: key_to_paint::KeyToPaint::default(),
+            fps: 0.,
+            config_subscription: None,
+            os_parameters: None,
+            gl: None,
+            webgpu: None,
+            window: None,
+            window_background,
+            config: config.clone(),
+            config_overrides: wezterm_dynamic::Value::default(),
+            palette: None,
+            focused: None,
+            mux_window_id,
+            mux_window_id_for_subscriptions: Arc::new(Mutex::new(mux_window_id)),
+            mux_subscription_dead: Arc::new(AtomicBool::new(false)),
+            fonts: Rc::clone(&fontconfig),
+            render_metrics,
+            dimensions,
+            window_state: WindowState::default(),
+            resizes_pending: 0,
+            is_repaint_pending: false,
+            pending_scale_changes: LinkedList::new(),
+            terminal_size,
+            render_state: None,
+            input_map: InputMap::new(&config),
+            input_owner: ActionOwner::default(),
+            override_owners: BindingOwners::default(),
+            dispatch_owner: None,
+            launcher_request: None,
+            leader_is_down: None,
+            dead_key_status: DeadKeyStatus::None,
+            show_tab_bar,
+            show_scroll_bar: config.enable_scroll_bar,
+            tab_bar: TabBarState::default(),
+            displayed_tab_ids: Default::default(),
+            fancy_tab_bar: None,
+            place_tabs: render::fancy_tab_bar::place_tabs,
+            tab_bar_fit: None,
+            fancy_tab_bar_hinted: false,
+            tab_bar_rows_override: HashMap::new(),
+            right_status: vec![String::new()],
+            left_status: vec![String::new()],
+            tab_groups: HashMap::new(),
+            tab_last_active: HashMap::new(),
+            tab_activation_seq: 0,
+            last_observed_active_tab: None,
+            popup_dismiss_press: None,
+            last_mouse_coords: (0, -1),
+            window_drag_position: None,
+            current_mouse_event: None,
+            hover: Default::default(),
+            current_modifier_and_leds: Default::default(),
+            event_timing: Default::default(),
+            prev_cursor: PrevCursorPos::new(),
+            last_scroll_info: RenderableDimensions::default(),
+            tab_state: RefCell::new(HashMap::new()),
+            command_overlay: Default::default(),
+            pane_state: RefCell::new(HashMap::new()),
+            current_mouse_buttons: vec![],
+            current_mouse_capture: None,
+            #[cfg(target_os = "macos")]
+            reported_buttons: Vec::new(),
+            last_mouse_click: None,
+            current_highlight: None,
+            quad_generation: 0,
+            shape_generation: 0,
+            shape_cache: RefCell::new(LfuCache::new(
+                "shape_cache.hit.rate",
+                "shape_cache.miss.rate",
+                |config| config.shape_cache_size,
+                &config,
+            )),
+            line_state_cache: RefCell::new(LfuCacheU64::new(
+                "line_state_cache.hit.rate",
+                "line_state_cache.miss.rate",
+                |config| config.line_state_cache_size,
+                &config,
+            )),
+            next_line_state_id: 0,
+            line_quad_cache: RefCell::new(LfuCache::new(
+                "line_quad_cache.hit.rate",
+                "line_quad_cache.miss.rate",
+                |config| config.line_quad_cache_size,
+                &config,
+            )),
+            line_to_ele_shape_cache: RefCell::new(LfuCache::new(
+                "line_to_ele_shape_cache.hit.rate",
+                "line_to_ele_shape_cache.miss.rate",
+                |config| config.line_to_ele_shape_cache_size,
+                &config,
+            )),
+            last_status_call: Instant::now(),
+            status_timer_generation: Arc::new(AtomicU64::new(0)),
+            pending_title_update: None,
+            cursor_blink_state: RefCell::new(ColorEase::new(
+                config.cursor_blink_rate,
+                config.cursor_blink_ease_in,
+                config.cursor_blink_rate,
+                config.cursor_blink_ease_out,
+                None,
+            )),
+            blink_state: RefCell::new(ColorEase::new(
+                config.text_blink_rate,
+                config.text_blink_ease_in,
+                config.text_blink_rate,
+                config.text_blink_ease_out,
+                None,
+            )),
+            rapid_blink_state: RefCell::new(ColorEase::new(
+                config.text_blink_rate_rapid,
+                config.text_blink_rapid_ease_in,
+                config.text_blink_rate_rapid,
+                config.text_blink_rapid_ease_out,
+                None,
+            )),
+            event_states: HashMap::new(),
+            current_event: None,
+            has_animation: RefCell::new(None),
+            scheduled_animation: RefCell::new(None),
+            shader_panes: RefCell::new(vec![]),
+            shader_inputs: RefCell::new(shadertoy::ShadertoyInputs::new(Instant::now())),
+            allow_images: AllowImage::Yes,
+            semantic_zones: HashMap::new(),
+            ui_items: vec![],
+            dragging: None,
+            last_ui_item: None,
+            is_click_to_focus_window: false,
+            key_table_state: KeyTableState::default(),
+            key_assignment_log: None,
+            modal: RefCell::new(None),
+            picker_dismiss_press: None,
+            modal_revision: std::cell::Cell::new(0),
+            displayed_hints: None,
+            opengl_info: None,
+
+        }
+    }
+
     pub async fn new_window(mux_window_id: MuxWindowId) -> anyhow::Result<()> {
         let config = configuration();
         let dpi = config.dpi.unwrap_or_else(|| ::window::default_dpi()) as usize;
@@ -771,146 +957,17 @@ impl TermWindow {
             dimensions
         );
 
-        let render_state = None;
-
-        let connection_name = Connection::get().unwrap().name();
-
-        let myself = Self {
-            created: Instant::now(),
-            connection_name,
-            last_fps_check_time: Instant::now(),
-            num_frames: 0,
-            last_frame_duration: Duration::ZERO,
-            key_to_paint: key_to_paint::KeyToPaint::default(),
-            fps: 0.,
-            config_subscription: None,
-            os_parameters: None,
-            gl: None,
-            webgpu: None,
-            window: None,
-            window_background,
-            config: config.clone(),
-            config_overrides: wezterm_dynamic::Value::default(),
-            palette: None,
-            focused: None,
+        let myself = Self::with_dimensions(
             mux_window_id,
-            mux_window_id_for_subscriptions: Arc::new(Mutex::new(mux_window_id)),
-            mux_subscription_dead: Arc::new(AtomicBool::new(false)),
-            fonts: Rc::clone(&fontconfig),
-            render_metrics,
+            config.clone(),
             dimensions,
-            window_state: WindowState::default(),
-            resizes_pending: 0,
-            is_repaint_pending: false,
-            pending_scale_changes: LinkedList::new(),
             terminal_size,
-            render_state,
-            input_map: InputMap::new(&config),
-            input_owner: ActionOwner::default(),
-            override_owners: BindingOwners::default(),
-            dispatch_owner: None,
-            launcher_request: None,
-            leader_is_down: None,
-            dead_key_status: DeadKeyStatus::None,
+            render_metrics,
+            fontconfig.clone(),
+            window_background,
             show_tab_bar,
-            show_scroll_bar: config.enable_scroll_bar,
-            tab_bar: TabBarState::default(),
-            fancy_tab_bar: None,
-            tab_bar_fit: None,
-            fancy_tab_bar_hinted: false,
-            tab_bar_rows_override: HashMap::new(),
-            right_status: vec![String::new()],
-            left_status: vec![String::new()],
-            tab_groups: HashMap::new(),
-            tab_last_active: HashMap::new(),
-            tab_activation_seq: 0,
-            last_observed_active_tab: None,
-            popup_dismiss_press: None,
-            last_mouse_coords: (0, -1),
-            window_drag_position: None,
-            current_mouse_event: None,
-            hover: Default::default(),
-            current_modifier_and_leds: Default::default(),
-            event_timing: Default::default(),
-            prev_cursor: PrevCursorPos::new(),
-            last_scroll_info: RenderableDimensions::default(),
-            tab_state: RefCell::new(HashMap::new()),
-            command_overlay: Default::default(),
-            pane_state: RefCell::new(HashMap::new()),
-            current_mouse_buttons: vec![],
-            current_mouse_capture: None,
-            last_mouse_click: None,
-            current_highlight: None,
-            quad_generation: 0,
-            shape_generation: 0,
-            shape_cache: RefCell::new(LfuCache::new(
-                "shape_cache.hit.rate",
-                "shape_cache.miss.rate",
-                |config| config.shape_cache_size,
-                &config,
-            )),
-            line_state_cache: RefCell::new(LfuCacheU64::new(
-                "line_state_cache.hit.rate",
-                "line_state_cache.miss.rate",
-                |config| config.line_state_cache_size,
-                &config,
-            )),
-            next_line_state_id: 0,
-            line_quad_cache: RefCell::new(LfuCache::new(
-                "line_quad_cache.hit.rate",
-                "line_quad_cache.miss.rate",
-                |config| config.line_quad_cache_size,
-                &config,
-            )),
-            line_to_ele_shape_cache: RefCell::new(LfuCache::new(
-                "line_to_ele_shape_cache.hit.rate",
-                "line_to_ele_shape_cache.miss.rate",
-                |config| config.line_to_ele_shape_cache_size,
-                &config,
-            )),
-            last_status_call: Instant::now(),
-            status_timer_generation: Arc::new(AtomicU64::new(0)),
-            pending_title_update: None,
-            cursor_blink_state: RefCell::new(ColorEase::new(
-                config.cursor_blink_rate,
-                config.cursor_blink_ease_in,
-                config.cursor_blink_rate,
-                config.cursor_blink_ease_out,
-                None,
-            )),
-            blink_state: RefCell::new(ColorEase::new(
-                config.text_blink_rate,
-                config.text_blink_ease_in,
-                config.text_blink_rate,
-                config.text_blink_ease_out,
-                None,
-            )),
-            rapid_blink_state: RefCell::new(ColorEase::new(
-                config.text_blink_rate_rapid,
-                config.text_blink_rapid_ease_in,
-                config.text_blink_rate_rapid,
-                config.text_blink_rapid_ease_out,
-                None,
-            )),
-            event_states: HashMap::new(),
-            current_event: None,
-            has_animation: RefCell::new(None),
-            scheduled_animation: RefCell::new(None),
-            shader_panes: RefCell::new(vec![]),
-            shader_inputs: RefCell::new(shadertoy::ShadertoyInputs::new(Instant::now())),
-            allow_images: AllowImage::Yes,
-            semantic_zones: HashMap::new(),
-            ui_items: vec![],
-            dragging: None,
-            last_ui_item: None,
-            is_click_to_focus_window: false,
-            key_table_state: KeyTableState::default(),
-            key_assignment_log: None,
-            modal: RefCell::new(None),
-            picker_dismiss_press: None,
-            modal_revision: std::cell::Cell::new(0),
-            opengl_info: None,
-        };
+            Connection::get().unwrap().name(),
+        );
 
         let tw = Rc::new(RefCell::new(myself));
         let tw_event = Rc::clone(&tw);
@@ -1017,9 +1074,16 @@ impl TermWindow {
         }
 
         crate::update::start_update_checker();
+        #[cfg(target_os = "macos")]
+        crate::window_host::register(&window, &tw);
         front_end().record_known_window(window, mux_window_id);
 
         Ok(())
+    }
+
+    pub(crate) fn deliver_mouse_event(&mut self, event: MouseEvent, window: &Window) {
+        self.mouse_event_impl(event, window);
+        self.hover_motion();
     }
 
     fn dispatch_window_event(
@@ -1042,6 +1106,8 @@ impl TermWindow {
         match event {
             WindowEvent::Destroyed => {
                 self.hover.cancel();
+                #[cfg(target_os = "macos")]
+                crate::window_host::forget(window);
                 // Ensure that we cancel any overlays we had running, so
                 // that the mux can empty out, otherwise the mux keeps
                 // the TermWindow alive via the frontend even though
@@ -1073,7 +1139,7 @@ impl TermWindow {
             }
             WindowEvent::PerformKeyAssignment(action, key) => {
                 if let Some(pane) = self.get_active_pane_or_overlay() {
-                    self.perform_key_assignment(&pane, &action)?;
+                    self.perform_shortcut(&pane, &action)?;
                     if let Some((key, mods, repeat)) = key {
                         self.log_key_assignment(&key, mods, None, &action, repeat);
                     }
@@ -1086,8 +1152,11 @@ impl TermWindow {
                 Ok(true)
             }
             WindowEvent::MouseEvent(event) => {
-                self.mouse_event_impl(event, window);
-                self.hover_motion();
+                #[cfg(target_os = "macos")]
+                if crate::window_host::defer_pointer(window, self, &event) {
+                    return Ok(true);
+                }
+                self.deliver_mouse_event(event, window);
                 Ok(true)
             }
             WindowEvent::MouseLeave => {
@@ -1264,6 +1333,11 @@ impl TermWindow {
 
     fn do_paint_webgpu_impl(&mut self) -> anyhow::Result<bool> {
         #[cfg(target_os = "macos")]
+        if self.window.as_ref().is_some_and(crate::window_host::redraw) {
+            self.prepare_live_paint();
+            return Ok(true);
+        }
+        #[cfg(target_os = "macos")]
         if self
             .pane_state
             .borrow()
@@ -1293,6 +1367,8 @@ impl TermWindow {
             }
         }
         self.paint_impl(&mut RenderFrame::WebGpu);
+        #[cfg(target_os = "macos")]
+        crate::window_host::painted_directly(self);
         Ok(true)
     }
 
@@ -1602,6 +1678,8 @@ impl TermWindow {
             }
             TermWindowNotif::SwitchToMuxWindow(mux_window_id) => {
                 let prev_rows = self.effective_tab_bar_rows();
+                #[cfg(target_os = "macos")]
+                crate::window_host::rebind(window, mux_window_id);
                 self.mux_window_id = mux_window_id;
                 *self.mux_window_id_for_subscriptions.lock().unwrap() = mux_window_id;
 
@@ -2967,29 +3045,46 @@ impl TermWindow {
         }
     }
 
+    fn cursor_rect(
+        &self,
+        cursor: mux::renderable::StableCursorPosition,
+        top: wezterm_term::StableRowIndex,
+        pane_left: usize,
+        pane_top: usize,
+        rows: usize,
+    ) -> anyhow::Result<Rect> {
+        let tab_bar_height = if self.show_tab_bar && !self.config.tab_bar_at_bottom {
+            self.tab_bar_pixel_height()?
+        } else {
+            0.0
+        };
+        let (padding_left, padding_top) = self.padding_left_top();
+
+        let r = Rect::new(
+            Point::new(
+                (((cursor.x + pane_left) as isize).max(0) * self.render_metrics.cell_size.width)
+                    .add(padding_left as isize),
+                ((pane_top as isize + caret_row(cursor.y, top, rows))
+                    * self.render_metrics.cell_size.height)
+                    .add(tab_bar_height as isize)
+                    .add(padding_top as isize),
+            ),
+            self.render_metrics.cell_size,
+        );
+        Ok(r)
+    }
     fn update_text_cursor(&mut self, pos: &PositionedPane) {
         if let Some(win) = self.window.as_ref() {
-            let cursor = pos.pane.get_cursor_position();
-            let top = pos.pane.get_dimensions().physical_top;
-            let tab_bar_height = if self.show_tab_bar && !self.config.tab_bar_at_bottom {
-                self.tab_bar_pixel_height().unwrap()
-            } else {
-                0.0
-            };
-            let (padding_left, padding_top) = self.padding_left_top();
-
-            let r = Rect::new(
-                Point::new(
-                    (((cursor.x + pos.left) as isize).max(0) * self.render_metrics.cell_size.width)
-                        .add(padding_left as isize),
-                    ((cursor.y + pos.top as isize - top).max(0)
-                        * self.render_metrics.cell_size.height)
-                        .add(tab_bar_height as isize)
-                        .add(padding_top as isize),
-                ),
-                self.render_metrics.cell_size,
-            );
-            win.set_text_cursor_position(r);
+            if let Ok(rect) = self.cursor_rect(
+                pos.pane.get_cursor_position(),
+                self.get_viewport(pos.pane.pane_id())
+                    .unwrap_or_else(|| pos.pane.get_dimensions().physical_top),
+                pos.left,
+                pos.top,
+                pos.height,
+            ) {
+                win.set_text_cursor_position(rect);
+            }
         }
     }
 
@@ -3467,10 +3562,31 @@ impl TermWindow {
         self.move_tab(tab)
     }
 
+    // Only native bindings follow an unresolved split press. An explicit
+    // target passed to window:perform_action must keep its own identity.
+    fn perform_shortcut(
+        &mut self,
+        pane: &Arc<dyn Pane>,
+        assignment: &KeyAssignment,
+    ) -> anyhow::Result<PerformAssignmentResult> {
+        // Nested Multiple actions share the pane of this one native command.
+        let mut queued = false;
+        self.dispatch_assignment(pane, assignment, Some(&mut queued))
+    }
+
     pub fn perform_key_assignment(
         &mut self,
         pane: &Arc<dyn Pane>,
         assignment: &KeyAssignment,
+    ) -> anyhow::Result<PerformAssignmentResult> {
+        self.dispatch_assignment(pane, assignment, None)
+    }
+
+    fn dispatch_assignment(
+        &mut self,
+        pane: &Arc<dyn Pane>,
+        assignment: &KeyAssignment,
+        mut shortcut: Option<&mut bool>,
     ) -> anyhow::Result<PerformAssignmentResult> {
         use KeyAssignment::*;
 
@@ -3483,6 +3599,13 @@ impl TermWindow {
         match pane.perform_assignment(assignment) {
             PerformAssignmentResult::Unhandled => {}
             result => return Ok(result),
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(queued) = shortcut.as_deref_mut() {
+            if crate::window_host::defer_shortcut(self, assignment, queued) {
+                return Ok(PerformAssignmentResult::Handled);
+            }
         }
 
         let window = self.window.as_ref().map(|w| w.clone());
@@ -3521,7 +3644,7 @@ impl TermWindow {
             }
             Multiple(actions) => {
                 for a in actions {
-                    self.perform_key_assignment(pane, a)?;
+                    self.dispatch_assignment(pane, a, shortcut.as_deref_mut())?;
                 }
             }
             SpawnTab(spawn_where) => {
@@ -4246,7 +4369,7 @@ impl TermWindow {
         self.window.as_ref().unwrap().invalidate();
     }
 
-    fn maybe_scroll_to_bottom_for_input(&mut self, pane: &Arc<dyn Pane>) {
+    pub(crate) fn maybe_scroll_to_bottom_for_input(&mut self, pane: &Arc<dyn Pane>) {
         if self.config.scroll_to_bottom_on_input {
             self.scroll_to_bottom(pane);
         }
@@ -4417,7 +4540,7 @@ impl TermWindow {
         }
     }
 
-    fn get_panes_to_render(&self) -> Vec<PositionedPane> {
+    pub(crate) fn get_panes_to_render(&self) -> Vec<PositionedPane> {
         if let Some(pane) = self.command_overlay_on_top() {
             let size = self.terminal_size;
             return vec![PositionedPane {

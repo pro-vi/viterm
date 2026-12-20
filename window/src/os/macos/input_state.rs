@@ -39,6 +39,25 @@ impl Presses {
     fn observe(&mut self, event: id) {
         self.revision = self.revision.wrapping_add(1);
         unsafe {
+            // Record dispatch time before shortcut and input-method handling.
+            // No key codes, characters, selection data or pointer coordinates.
+            if log::log_enabled!(target:"window::input_timing",log::Level::Trace) {
+                extern "C" {
+                    fn mach_absolute_time() -> u64;
+                }
+                let now = mach_absolute_time();
+                let kind = match event.eventType() {
+                    NSKeyDown if event.isARepeat() => "repeat",
+                    NSKeyDown => "down",
+                    NSKeyUp => "up",
+                    NSLeftMouseDown | NSRightMouseDown | NSOtherMouseDown => "press",
+                    NSLeftMouseDragged | NSRightMouseDragged | NSOtherMouseDragged => "drag",
+                    NSLeftMouseUp | NSRightMouseUp | NSOtherMouseUp => "release",
+                    NSScrollWheel => "scroll",
+                    _ => "modifiers",
+                };
+                log::trace!(target: "window::input_timing", "native-input {} {} {}", self.revision, kind, now);
+            }
             self.modifiers = event.modifierFlags().intersects(
                 Flags::NSShiftKeyMask
                     | Flags::NSControlKeyMask
@@ -117,9 +136,24 @@ impl InputMonitor {
     }
 
     /// A release observed in a nested event loop doesn't close its parent.
-    pub fn idle_revision(&self) -> Option<u64> {
-        let state = self.presses.try_borrow().ok()?;
-        (DEPTH.with(|d| d.get() == 0) && state.idle()).then_some(state.revision)
+    pub fn idle_revision(&self) -> Result<u64, &'static str> {
+        let state = self
+            .presses
+            .try_borrow()
+            .map_err(|_| "input observation in progress")?;
+        if DEPTH.with(|d| d.get() != 0) {
+            return Err("native dispatch in progress");
+        }
+        if state.idle() {
+            return Ok(state.revision);
+        }
+        if !state.keys.is_empty() {
+            return Err("waiting for a key release");
+        }
+        if !state.buttons.is_empty() {
+            return Err("waiting for a mouse release");
+        }
+        Err("waiting for modifier release")
     }
 }
 

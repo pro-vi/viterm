@@ -16,7 +16,6 @@ use mux::renderable::{RenderableDimensions, StableCursorPosition};
 use mux::tab::PositionedPane;
 use ordered_float::NotNan;
 use std::time::Instant;
-use wezterm_dynamic::Value;
 use wezterm_term::color::{ColorAttribute, ColorPalette};
 use wezterm_term::{Line, StableRowIndex};
 use window::color::LinearRgba;
@@ -290,17 +289,7 @@ impl crate::TermWindow {
             .context("filled_rectangle")?;
         }
 
-        // The preview highlight is paint only. It never changes the selection or clipboard.
-        let (selrange, rectangular, target) = {
-            let sel = self.selection(pos.pane.pane_id());
-            (
-                sel.range,
-                sel.rectangular,
-                self.hover
-                    .highlight_on(&*pos.pane)
-                    .or_else(|| sel.target.clone()),
-            )
-        };
+        let (selrange, rectangular, target) = self.paint_selection(&*pos.pane);
 
         let start = Instant::now();
         let selection_fg = palette.selection_fg.to_linear();
@@ -417,20 +406,8 @@ impl crate::TermWindow {
                                 }
                                 _ => None,
                             },
-                            if self.term_window.config.detect_password_input {
-                                match self.pos.pane.get_metadata() {
-                                    Value::Object(obj) => {
-                                        match obj.get(&Value::String("password_input".to_string()))
-                                        {
-                                            Some(Value::Bool(b)) => *b,
-                                            _ => false,
-                                        }
-                                    }
-                                    _ => false,
-                                }
-                            } else {
-                                false
-                            },
+                            self.term_window.config.detect_password_input
+                                && self.pos.pane.password_input() == Some(true),
                         )
                     } else {
                         (None, None, false)

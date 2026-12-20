@@ -64,7 +64,7 @@ pub struct PaneShader {
 pub struct WebGpuState {
     pub adapter_info: wgpu::AdapterInfo,
     pub downlevel_caps: wgpu::DownlevelCapabilities,
-    pub surface: wgpu::Surface<'static>,
+    pub surface: Option<wgpu::Surface<'static>>,
     pub device: wgpu::Device,
     pub queue: Arc<wgpu::Queue>,
     pub config: RefCell<wgpu::SurfaceConfiguration>,
@@ -74,7 +74,7 @@ pub struct WebGpuState {
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
     pub texture_nearest_sampler: wgpu::Sampler,
     pub texture_linear_sampler: wgpu::Sampler,
-    pub handle: RawHandlePair,
+    pub handle: Option<RawHandlePair>,
     // Post-processing support
     pub postprocess_pipeline: RefCell<Option<wgpu::RenderPipeline>>,
     pub postprocess_bind_group_layout: RefCell<Option<wgpu::BindGroupLayout>>,
@@ -256,6 +256,44 @@ fn compute_compatibility_list(
         .collect()
 }
 
+// Only a successfully installed shader is visible. A failed reload leaves
+// that source in place, even if the file has already been replaced on disk.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) enum Effect {
+    Window(String),
+    Pane(String),
+}
+
+#[cfg(target_os = "macos")]
+impl Effect {
+    pub(super) fn active(state: &WebGpuState) -> anyhow::Result<Option<Self>> {
+        if !state.has_postprocess() {
+            return Ok(None);
+        }
+        let loaded = state.postprocess_source.borrow();
+        let (_, source) = loaded
+            .as_ref()
+            .ok_or_else(|| anyhow!("missing active shader"))?;
+        Ok(Some(if state.pane_shader.borrow().is_some() {
+            Self::Pane(source.clone())
+        } else {
+            Self::Window(source.clone())
+        }))
+    }
+
+    pub(super) fn load(&self, state: &WebGpuState) -> anyhow::Result<()> {
+        match self {
+            Self::Window(source) => state.load_postprocess_shader(source),
+            Self::Pane(source) => {
+                let module = super::shadertoy::parse("pane.glsl", source)
+                    .map_err(|_| anyhow!("invalid pane shader"))?;
+                state.load_pane_shader(module)
+            }
+        }
+    }
+}
+
 impl WebGpuState {
     pub async fn new(
         window: &Window,
@@ -430,7 +468,57 @@ impl WebGpuState {
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
+        Self::pipelines(
+            Some(handle),
+            Some(surface),
+            adapter_info,
+            downlevel_caps,
+            device,
+            queue,
+            config,
+            dimensions,
+        )
+    }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn offscreen(
+        adapter: &wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        dimensions: Dimensions,
+    ) -> anyhow::Result<Self> {
+        let config = wgpu::SurfaceConfiguration {
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            width: dimensions.pixel_width as u32,
+            height: dimensions.pixel_height as u32,
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        Self::pipelines(
+            None,
+            None,
+            adapter.get_info(),
+            adapter.get_downlevel_capabilities(),
+            device,
+            Arc::new(queue),
+            config,
+            dimensions,
+        )
+    }
+
+    fn pipelines(
+        handle: Option<RawHandlePair>,
+        surface: Option<wgpu::Surface<'static>>,
+        adapter_info: wgpu::AdapterInfo,
+        downlevel_caps: wgpu::DownlevelCapabilities,
+        device: wgpu::Device,
+        queue: Arc<wgpu::Queue>,
+        config: wgpu::SurfaceConfiguration,
+        dimensions: Dimensions,
+    ) -> anyhow::Result<Self> {
         let shader = device.create_shader_module(wgpu::include_wgsl!("../shader.wgsl"));
 
         let shader_uniform_bind_group_layout =
@@ -602,7 +690,9 @@ impl WebGpuState {
             });
 
         let intermediate_texture = self.postprocess_intermediate_texture.borrow();
-        let texture = intermediate_texture.as_ref().expect("intermediate texture must exist");
+        let texture = intermediate_texture
+            .as_ref()
+            .expect("intermediate texture must exist");
         let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let bind_group_layout = self.postprocess_bind_group_layout.borrow();
@@ -663,9 +753,9 @@ impl WebGpuState {
         // lagging behind the true client size. We have to take the very latest value
         // from the window or else the underlying driver will raise an error about
         // the mismatch, so we need to sneakily read through the handle
-        match self.handle.window {
+        match self.handle.as_ref().map(|h| h.window) {
             #[cfg(windows)]
-            RawWindowHandle::Win32(h) => {
+            Some(RawWindowHandle::Win32(h)) => {
                 let mut rect = unsafe { std::mem::zeroed() };
                 unsafe { winapi::um::winuser::GetClientRect(h.hwnd.get() as _, &mut rect) };
                 dims.pixel_width = (rect.right - rect.left) as usize;
@@ -685,7 +775,9 @@ impl WebGpuState {
             // Avoid reconfiguring with a 0 sized surface, as webgpu will
             // panic in that case
             // <https://github.com/wezterm/wezterm/issues/2881>
-            self.surface.configure(&self.device, &config);
+            if let Some(surface) = &self.surface {
+                surface.configure(&self.device, &config);
+            }
         }
     }
 
@@ -694,10 +786,11 @@ impl WebGpuState {
         // wgpu will validate and log any shader errors
         // Using catch_unwind to prevent panics from crashing the terminal
         let shader_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("Custom PostProcess Shader"),
-                source: wgpu::ShaderSource::Wgsl(shader_source.into()),
-            })
+            self.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("Custom PostProcess Shader"),
+                    source: wgpu::ShaderSource::Wgsl(shader_source.into()),
+                })
         }));
 
         let shader = match shader_result {
@@ -716,86 +809,92 @@ impl WebGpuState {
         };
 
         // Create bind group layout for post-processing
-        let bind_group_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("PostProcess Bind Group Layout"),
-            entries: &[
-                // Uniform buffer
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                // Input texture
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
-                },
-                // Sampler
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+        let bind_group_layout =
+            self.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("PostProcess Bind Group Layout"),
+                    entries: &[
+                        // Uniform buffer
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        // Input texture
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                multisampled: false,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            },
+                            count: None,
+                        },
+                        // Sampler
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
+                });
 
-        let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("PostProcess Pipeline Layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("PostProcess Pipeline Layout"),
+                bind_group_layouts: &[&bind_group_layout],
+                push_constant_ranges: &[],
+            });
 
         let format = self.config.borrow().format;
 
-        let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("PostProcess Pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[], // Full-screen triangle doesn't need vertex buffers
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState {
-                count: 1,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview: None,
-            cache: None,
-        });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("PostProcess Pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[], // Full-screen triangle doesn't need vertex buffers
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState {
+                    count: 1,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview: None,
+                cache: None,
+            });
 
         *self.postprocess_bind_group_layout.borrow_mut() = Some(bind_group_layout);
         *self.postprocess_pipeline.borrow_mut() = Some(pipeline);

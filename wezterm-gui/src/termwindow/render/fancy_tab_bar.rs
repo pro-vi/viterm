@@ -1434,6 +1434,7 @@ const FIT_ROWS_LIMIT: usize = 8;
 /// How the fancy tab bar fitted its tabs into its rows, when `tab_min_width`
 /// is set. Lua reads it with `window:tab_bar_fit()`.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 pub struct TabBarFit {
     /// The rows the tab bar has now.
     pub rows: usize,
@@ -1509,6 +1510,14 @@ fn cut_title(item: &TabEntry, cells: usize, folded: &[FoldedTabGroup]) -> TabEnt
         );
     }
     item
+}
+
+// The renderer can place the measured tabs differently without moving
+// ownership of live tabs or the row-count policy out of the window.
+pub(crate) type TabPlacement = fn(&[f32], &[f32], usize) -> Vec<Range<usize>>;
+
+pub(crate) fn place_tabs(widths: &[f32], caps: &[f32], rows: usize) -> Vec<Range<usize>> {
+    fill_rows(widths, caps, rows).0
 }
 
 /// Puts the widths into rows in order, each row taking items while they fit
@@ -1713,10 +1722,20 @@ impl crate::TermWindow {
         let Some(fit) = self.tab_bar_fit.as_ref() else {
             return false;
         };
-        if fit.rows != self.effective_tab_bar_rows() {
+        self.accepts_tab_bar_fit(fit)
+    }
+
+    pub(crate) fn accepts_tab_bar_fit(&self, fit: &TabBarFit) -> bool {
+        if fit.rows != self.effective_tab_bar_rows() || fit.tabs_per_row.len() != fit.rows {
             return false;
         }
-        let fit_items: usize = fit.tabs_per_row.iter().sum();
+        let Some(fit_items) = fit
+            .tabs_per_row
+            .iter()
+            .try_fold(0usize, |sum, &n| sum.checked_add(n))
+        else {
+            return false;
+        };
         let bar_items = self
             .tab_bar
             .items()
@@ -2032,9 +2051,7 @@ impl crate::TermWindow {
         }
 
         let stack_layers = stack_layer_colors(&colors, bar_bg);
-        let active_tab_idx = mux::Mux::get()
-            .get_window(self.mux_window_id)
-            .map(|window| window.get_active_tab_idx());
+        let active_tab_idx = self.tab_bar.active_member_index;
         let tab_elem = |item: &TabEntry, tab_idx: usize, active: bool, max_width: f32| {
             let is_group = matches!(item.item, TabBarItem::TabGroup { .. });
             let retitled = match item.item {
@@ -2799,7 +2816,7 @@ impl crate::TermWindow {
                         expanded_slot = Some((expand_idx, capsule));
                     }
                 }
-                let (ranges, _) = fill_rows(&widths, &caps, rows);
+                let ranges = (self.place_tabs)(&widths, &caps, rows);
 
                 let new_tab_row = match &new_tab_ele {
                     Some(ele) => {
@@ -2867,7 +2884,7 @@ impl crate::TermWindow {
                         widths[slot] = actual_w;
                     }
                 }
-                let (ranges, _) = fill_rows(&widths, &caps, rows);
+                let ranges = (self.place_tabs)(&widths, &caps, rows);
                 let mut eles = eles.into_iter();
                 for range in ranges {
                     row_tabs.push(eles.by_ref().take(range.len()).collect());

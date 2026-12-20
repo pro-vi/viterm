@@ -45,6 +45,29 @@ enum LineEntry {
     TextOnly(Line),
 }
 
+fn current_rows(
+    cache: &LruCache<StableRowIndex, LineEntry>,
+    range: Range<StableRowIndex>,
+    seqno: SequenceNo,
+    images: mux::pane::ImageRequirement,
+) -> bool {
+    // changed_since treats sequence zero as requiring a repaint, including a
+    // real empty line. The cache entry distinguishes it from a placeholder.
+    !range.is_empty()
+        && range.into_iter().all(|row| {
+            let line = match cache.peek(&row) {
+                Some(LineEntry::Line(line)) => line,
+                Some(LineEntry::TextOnly(line))
+                    if images == mux::pane::ImageRequirement::Available =>
+                {
+                    line
+                }
+                _ => return false,
+            };
+            line.current_seqno() <= seqno
+        })
+}
+
 impl LineEntry {
     fn kind(&self) -> (&'static str, Option<Instant>) {
         match self {
@@ -773,7 +796,7 @@ fn restore_images(
             continue;
         };
         cell.attrs_mut()
-            .attach_image(Box::new(ImageCell::with_z_index(
+            .restore_image(Box::new(ImageCell::with_z_index(
                 im.top_left,
                 im.bottom_right,
                 Arc::clone(data),
@@ -823,6 +846,16 @@ fn prefetch_previous(
 impl RenderableState {
     pub fn get_cursor_position(&self) -> StableCursorPosition {
         self.inner.borrow().cursor_position
+    }
+
+    pub(crate) fn has_current_lines(
+        &self,
+        lines: Range<StableRowIndex>,
+        seqno: SequenceNo,
+        images: mux::pane::ImageRequirement,
+    ) -> bool {
+        let inner = self.inner.borrow();
+        !inner.dead && inner.seqno == seqno && current_rows(&inner.lines, lines, seqno, images)
     }
 
     pub(crate) fn prepare_scrollback(&self, lines: Range<StableRowIndex>) -> bool {
@@ -1259,6 +1292,34 @@ mod test {
         (rows, cells, data)
     }
     #[test]
+    fn image_stacking_survives_a_fetched_row() {
+        let (rows, mut cells, data) = row_with_image();
+        let first = cells.pop().unwrap();
+        let mut ready = HashMap::new();
+        let order = [(0, 92), (1, 35), (1, 84), (1, 20), (2, 32)];
+        for (z_index, id) in order {
+            let mut cell = first.clone();
+            cell.image_id = Some(id);
+            cell.z_index = z_index;
+            ready.insert((data.hash(), Some(id)), Arc::clone(&data));
+            cells.push(cell);
+        }
+        let (rows, retry) = restore_images(rows, cells, &ready);
+        assert!(retry.is_empty());
+        let row = &rows.iter().find(|(idx, _)| *idx == 11).unwrap().1;
+        let actual = row
+            .get_cell(1)
+            .unwrap()
+            .attrs()
+            .images()
+            .unwrap()
+            .into_iter()
+            .map(|im| (im.z_index(), im.image_id().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, order);
+    }
+
+    #[test]
     fn image_rows_are_pending_before_later_output_can_arrive() {
         let (_, _, pixels) = row_with_image();
         let mut image = test_line("tile");
@@ -1563,5 +1624,57 @@ mod test {
         assert!(!viewport_covered(&hydrated_rows, 0, 2));
         assert!(cache.get(&0).is_none());
         assert!(matches!(cache.get(&1), Some(LineEntry::Stale(_))));
+    }
+}
+
+#[cfg(test)]
+mod row_coverage {
+    use super::*;
+    use mux::pane::ImageRequirement::{Available, Complete};
+
+    #[test]
+    fn unaddressable_images_allow_live_text_but_never_a_replacement() {
+        let mut cache = LruCache::unbounded();
+        let mut line = Line::from_text("visible", &Default::default(), 9, None);
+        line.update_last_change_seqno(9);
+        cache.put(1, LineEntry::Line(line.clone()));
+        cache.put(2, LineEntry::TextOnly(line.clone()));
+        assert!(current_rows(&cache, 1..3, 9, Available));
+        assert!(!current_rows(&cache, 1..3, 9, Complete));
+        assert!(!current_rows(&cache, 2..3, 8, Available));
+        assert!(!current_rows(&cache, 1..4, 9, Available));
+        for entry in [
+            LineEntry::Fetching(Instant::now()),
+            LineEntry::LineAndFetching(line.clone(), Instant::now()),
+            LineEntry::Stale(line.clone()),
+        ] {
+            cache.put(2, entry);
+            assert!(!current_rows(&cache, 1..3, 9, Available));
+        }
+        cache.put(2, LineEntry::Line(line));
+        assert!(current_rows(&cache, 1..3, 9, Complete));
+    }
+
+    #[test]
+    fn only_current_cache_entries_count_even_if_the_requested_row_was_blank() {
+        let mut cache = LruCache::unbounded();
+        let now = Instant::now();
+        let blank = Line::with_width(8, 0);
+        cache.put(9, LineEntry::Line(blank.clone()));
+        cache.put(10, LineEntry::Line(blank.clone()));
+        assert!(current_rows(&cache, 9..11, 0, Complete));
+        assert!(!current_rows(&cache, 8..10, 0, Complete));
+        for state in [
+            LineEntry::Fetching(now),
+            LineEntry::LineAndFetching(blank.clone(), now),
+            LineEntry::Stale(blank.clone()),
+            LineEntry::Line(Line::with_width(8, 1)),
+        ] {
+            cache.put(10, state);
+            assert!(!current_rows(&cache, 9..11, 0, Complete));
+            assert!(current_rows(&cache, 9..10, 0, Complete));
+        }
+        cache.put(10, LineEntry::Line(blank));
+        assert!(current_rows(&cache, 9..11, 0, Complete));
     }
 }

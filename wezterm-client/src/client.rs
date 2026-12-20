@@ -67,8 +67,59 @@ enum ReaderMessage {
     },
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// Reconnection reuses a Client and its local pane map. Only the transport
+/// loop knows when that map can no longer identify a live attachment.
+#[derive(Clone)]
+struct ConnectionEpoch(Arc<AtomicU64>);
+
+impl ConnectionEpoch {
+    fn allocate(ready: bool) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(2);
+        NEXT.fetch_add(2, Ordering::Relaxed) | u64::from(ready)
+    }
+
+    fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(Self::allocate(true))))
+    }
+
+    fn disconnected(&self) -> u64 {
+        let syncing = Self::allocate(false);
+        self.0.store(syncing, Ordering::Release);
+        syncing
+    }
+
+    fn synchronized(&self, syncing: u64) {
+        // The transport may already have failed again while list_panes
+        // was running. Its reply cannot revive a newer connection.
+        let _ = self
+            .0
+            .compare_exchange(syncing, syncing | 1, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    fn current(&self) -> Option<u64> {
+        let value = self.0.load(Ordering::Acquire);
+        (value & 1 != 0).then_some(value)
+    }
+}
+
+#[test]
+fn a_delayed_resync_cannot_reopen_a_disconnected_transport() {
+    let state = ConnectionEpoch::new();
+    let first = state.current().unwrap();
+    let stale = state.disconnected();
+    let next = state.disconnected();
+    state.synchronized(stale);
+    assert!(state.current().is_none());
+    state.synchronized(next);
+    assert_ne!(state.current().unwrap(), first);
+}
+
 #[derive(Clone)]
 pub struct Client {
+    connection_epoch: ConnectionEpoch,
     sender: Sender<ReaderMessage>,
     input_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     local_domain_id: Option<DomainId>,
@@ -1346,6 +1397,7 @@ impl Client {
     pub(crate) fn dummy() -> (Self, SentRequests) {
         let (sender, receiver) = unbounded();
         let client = Self {
+            connection_epoch: ConnectionEpoch::new(),
             sender,
             input_bytes: Default::default(),
             local_domain_id: None,
@@ -1357,12 +1409,20 @@ impl Client {
         (client, SentRequests(receiver))
     }
 
+    /// A non-reused identifier, absent while the connection is down or
+    /// resynchronizing. Scope it to this client process.
+    pub fn connection_epoch(&self) -> Option<u64> {
+        self.connection_epoch.current()
+    }
+
     fn new(local_domain_id: Option<DomainId>, mut reconnectable: Reconnectable) -> Self {
         let client_domain_config = reconnectable.config.clone();
         let is_reconnectable = reconnectable.reconnectable();
         let is_local = reconnectable.is_local();
         let (sender, mut receiver) = unbounded();
         let client_id = ClientId::new();
+        let connection_epoch = ConnectionEpoch::new();
+        let epoch = connection_epoch.clone();
 
         thread::spawn(move || {
             const BASE_INTERVAL: Duration = Duration::from_secs(1);
@@ -1370,7 +1430,9 @@ impl Client {
 
             let mut backoff = BASE_INTERVAL;
             loop {
-                if let Err(e) = client_thread(&mut reconnectable, local_domain_id, &mut receiver) {
+                let result = client_thread(&mut reconnectable, local_domain_id, &mut receiver);
+                let syncing = epoch.disconnected();
+                if let Err(e) = result {
                     if !reconnectable.reconnectable() || local_domain_id.is_none() {
                         log::debug!("client thread ended: {}", e);
                         break;
@@ -1406,8 +1468,11 @@ impl Client {
                             Ok(_) => {
                                 backoff = BASE_INTERVAL;
                                 log::error!("Reconnected!");
+                                let epoch = epoch.clone();
                                 promise::spawn::spawn_into_main_thread(async move {
-                                    ClientDomain::reattach(local_domain_id, ui).await.ok();
+                                    if ClientDomain::reattach(local_domain_id, ui).await.is_ok() {
+                                        epoch.synchronized(syncing);
+                                    }
                                 })
                                 .detach();
                                 break;
@@ -1453,6 +1518,7 @@ impl Client {
         });
 
         Self {
+            connection_epoch,
             sender,
             input_bytes: Default::default(),
             local_domain_id,
@@ -1858,6 +1924,7 @@ fn reads_and_sibling_input_can_pass_a_stalled_write() {
 fn a_raw_command_preserves_the_server_write_error() {
     let (sender, rx) = unbounded();
     let client = Client {
+        connection_epoch: ConnectionEpoch::new(),
         sender,
         input_bytes: Default::default(),
         local_domain_id: None,
@@ -2046,6 +2113,7 @@ fn a_button_cannot_take_the_last_slot_without_its_release() {
     use wezterm_term::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     let (sender, _rx) = unbounded();
     let client = Client {
+        connection_epoch: ConnectionEpoch::new(),
         sender,
         input_bytes: Default::default(),
         local_domain_id: None,

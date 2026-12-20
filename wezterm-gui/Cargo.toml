@@ -29,8 +29,20 @@ dhat-ad-hoc = ["dhat"]  # if you are doing ad hoc profiling
 [build-dependencies]
 anyhow.workspace = true
 
-[target.'cfg(windows)'.build-dependencies]
+[target.'cfg(target_os="macos")'.dependencies]
+foreign-types = "0.5"
+metal = "0.31"
+ciborium = "0.2"
+sha2.workspace = true
+wezterm-version.workspace = true
+
+[target.'cfg(target_os="macos")'.build-dependencies]
+sha2.workspace = true
+
+[target.'cfg(any(windows, target_os="macos"))'.build-dependencies]
 cc.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
 embed-resource.workspace = true
 
 [dependencies]

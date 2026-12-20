@@ -260,6 +260,57 @@ struct DecodedFrame {
     height: usize,
 }
 
+/// The window and the offscreen renderer decode the same set of formats.
+pub(crate) fn image_frames<R: std::io::BufRead + Seek + Send + Sync + 'static>(
+    mut reader: image::ImageReader<R>,
+    format: ImageFormat,
+    limits: Limits,
+) -> anyhow::Result<Frames<'static>> {
+    reader.limits(limits.clone());
+    Ok(match format {
+        ImageFormat::Gif => {
+            let mut reader = reader.into_inner();
+            reader.rewind().context("rewinding reader for gif")?;
+            let mut decoder =
+                image::codecs::gif::GifDecoder::new(reader).context("GifDecoder::new")?;
+            decoder
+                .set_limits(limits)
+                .context("GifDecoder::set_limits")?;
+            decoder.into_frames()
+        }
+        ImageFormat::Png => {
+            let mut reader = reader.into_inner();
+            reader.rewind().context("rewinding reader for png")?;
+            let decoder = image::codecs::png::PngDecoder::with_limits(reader, limits.clone())
+                .context("PngDecoder::with_limits")?;
+            if decoder.is_apng().unwrap_or(false) {
+                decoder.apng()?.into_frames()
+            } else {
+                let buf = DynamicImage::from_decoder(decoder)?.into_rgba8();
+                let delay = image::Delay::from_numer_denom_ms(u32::MAX, 1);
+                let frame = Frame::from_parts(buf, 0, 0, delay);
+                Frames::new(Box::new(std::iter::once(ImageResult::Ok(frame))))
+            }
+        }
+        ImageFormat::WebP => {
+            let mut reader = reader.into_inner();
+            reader.rewind().context("rewinding reader for WebP")?;
+            let mut decoder =
+                image::codecs::webp::WebPDecoder::new(reader).context("WebPDecoder")?;
+            decoder
+                .set_limits(limits)
+                .context("WebPDecoder::set_limits")?;
+            decoder.into_frames()
+        }
+        _ => {
+            let buf = reader.decode().context("decode image")?;
+            let delay = image::Delay::from_numer_denom_ms(u32::MAX, 1);
+            let frame = Frame::from_parts(buf.into_rgba8(), 0, 0, delay);
+            Frames::new(Box::new(std::iter::once(ImageResult::Ok(frame))))
+        }
+    })
+}
+
 struct FrameDecoder {}
 
 impl FrameDecoder {
@@ -294,49 +345,7 @@ impl FrameDecoder {
         tx: SyncSender<DecodedFrame>,
     ) -> anyhow::Result<()> {
         let start = Instant::now();
-        let limits = Limits::default();
-        let mut frames = match format {
-            ImageFormat::Gif => {
-                let mut reader = reader.into_inner();
-                reader.rewind().context("rewinding reader for gif")?;
-                let mut decoder =
-                    image::codecs::gif::GifDecoder::new(reader).context("GifDecoder::new")?;
-                decoder
-                    .set_limits(limits)
-                    .context("GifDecoder::set_limits")?;
-                decoder.into_frames()
-            }
-            ImageFormat::Png => {
-                let mut reader = reader.into_inner();
-                reader.rewind().context("rewinding reader for png")?;
-                let decoder = image::codecs::png::PngDecoder::with_limits(reader, limits.clone())
-                    .context("PngDecoder::with_limits")?;
-                if decoder.is_apng().unwrap_or(false) {
-                    decoder.apng()?.into_frames()
-                } else {
-                    let buf = DynamicImage::from_decoder(decoder)?.into_rgba8();
-                    let delay = image::Delay::from_numer_denom_ms(u32::MAX, 1);
-                    let frame = Frame::from_parts(buf, 0, 0, delay);
-                    Frames::new(Box::new(std::iter::once(ImageResult::Ok(frame))))
-                }
-            }
-            ImageFormat::WebP => {
-                let mut reader = reader.into_inner();
-                reader.rewind().context("rewinding reader for WebP")?;
-                let mut decoder =
-                    image::codecs::webp::WebPDecoder::new(reader).context("WebPDecoder")?;
-                decoder
-                    .set_limits(limits)
-                    .context("WebPDecoder::set_limits")?;
-                decoder.into_frames()
-            }
-            _ => {
-                let buf = reader.decode().context("decode image")?;
-                let delay = image::Delay::from_numer_denom_ms(u32::MAX, 1);
-                let frame = Frame::from_parts(buf.into_rgba8(), 0, 0, delay);
-                Frames::new(Box::new(std::iter::once(ImageResult::Ok(frame))))
-            }
-        };
+        let mut frames = image_frames(reader, format, Limits::default())?;
 
         let frame = frames
             .next()

@@ -24,10 +24,140 @@ use window::color::LinearRgba;
 /// Which scroll position a scrollable tab group popup opens at before the user
 /// scrolls it manually.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 pub enum PopupInitialScroll {
     Top,
     Bottom,
     Active,
+}
+
+// A tab can move or disappear after the image was made. Keep the ids and
+// alphabet of the displayed choices until the next accepted layout.
+#[derive(Clone, PartialEq)]
+pub(crate) struct DisplayedHints {
+    revision: u64,
+    pub alphabet: String,
+    pub groups: Vec<(usize, Vec<TabId>)>,
+}
+
+impl DisplayedHints {
+    fn capture(window: &TermWindow) -> Self {
+        Self {
+            revision: window.modal_revision.get(),
+            alphabet: window.config.quick_select_alphabet.clone(),
+            groups: window
+                .tab_bar
+                .group_members()
+                .map(|(start, ids)| (start, ids.to_vec()))
+                .collect(),
+        }
+    }
+
+    fn matches<'a>(&'a self, current: impl IntoIterator<Item = (usize, &'a [TabId])>) -> bool {
+        current.into_iter().eq(self
+            .groups
+            .iter()
+            .map(|(start, ids)| (*start, ids.as_slice())))
+    }
+
+    fn member(&self, owner: TabId, index: usize) -> Option<TabId> {
+        self.groups
+            .iter()
+            .find(|(_, ids)| ids.contains(&owner))
+            .and_then(|(start, ids)| ids.get(index.checked_sub(*start)?))
+            .copied()
+    }
+}
+
+impl TermWindow {
+    pub(super) fn remember_group_hints(&mut self) {
+        if self.tab_bar.folded().is_empty() {
+            self.displayed_hints = None;
+        } else if !self.displayed_hints.as_ref().is_some_and(|old| {
+            old.revision == self.modal_revision.get()
+                && old.alphabet == self.config.quick_select_alphabet
+                && old.matches(self.tab_bar.group_members())
+        }) {
+            self.displayed_hints = Some(std::rc::Rc::new(DisplayedHints::capture(self)));
+        }
+    }
+
+    // The index on a folded item can acquire different members without
+    // changing the order of the tabs in the window.
+    pub(super) fn displayed_groups_match(&self) -> bool {
+        match &self.displayed_hints {
+            Some(keys) => keys.matches(self.tab_bar.group_members()),
+            None => self.tab_bar.folded().is_empty(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn group_hit(
+        &self,
+        hit: Option<&super::UIItem>,
+    ) -> Option<std::rc::Rc<DisplayedHints>> {
+        match &hit?.item_type {
+            UIItemType::TabBar(_) => self.displayed_hints.clone(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn group_keys(&self) -> std::borrow::Cow<'_, DisplayedHints> {
+        match &self.displayed_hints {
+            Some(keys) if keys.revision == self.modal_revision.get() => {
+                std::borrow::Cow::Borrowed(keys.as_ref())
+            }
+            _ => std::borrow::Cow::Owned(DisplayedHints::capture(self)),
+        }
+    }
+
+    fn popup_member(&self, index: usize) -> Option<TabId> {
+        self.open_popup_tab()
+            .and_then(|open| self.group_keys().member(open, index))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn popup_hit(&self, hit: Option<&super::UIItem>) -> Option<TabId> {
+        match &hit?.item_type {
+            UIItemType::TabGroupPopup(Some(index)) => self.popup_member(*index),
+            _ => None,
+        }
+    }
+
+    pub(super) fn pick_group_member(&mut self, index: usize) {
+        let current = self.popup_member(index).and_then(|tab| {
+            mux::Mux::get()
+                .get_window(self.mux_window_id)
+                .and_then(|w| w.get_tab_idx_for_id(tab))
+        });
+        if let Some(idx) = current {
+            self.activate_tab(idx as isize).ok();
+        } else {
+            log::warn!("The displayed tab is no longer in this window");
+        }
+        self.close_tab_group_popup();
+    }
+}
+
+#[test]
+fn group_keys_refer_to_the_displayed_member() {
+    let keys = DisplayedHints {
+        revision: 1,
+        alphabet: "qa".into(),
+        groups: vec![(2, vec![7, 4]), (4, vec![6, 9])],
+    };
+    assert_eq!(keys.member(7, 3), Some(4));
+    assert_eq!(keys.member(7, 4), None);
+    assert_eq!(keys.member(6, 3), None);
+    assert_eq!(keys.member(10, 3), None);
+    let mut reordered = keys.clone();
+    reordered.groups[0].1.reverse();
+    assert_ne!(keys.member(7, 3), reordered.member(7, 3));
+    let tabs = [7, 4, 6, 9];
+    assert!(keys.matches([(2, &tabs[..2]), (4, &tabs[2..])]));
+    assert!(!keys.matches([(2, &tabs[..3]), (5, &tabs[3..])]));
+    assert!(!keys.matches([(2, &tabs[..2])]));
+    assert!(!keys.matches([(2, &tabs[..2]), (5, &tabs[2..])]));
 }
 
 pub struct TabGroupPopup {
@@ -57,7 +187,103 @@ pub struct TabGroupPopup {
     elements: RefCell<Vec<ComputedElement>>,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct PopupView {
+    tab_id: TabId,
+    marked: Option<TabId>,
+    opened_on: Option<TabId>,
+    unfocus_pane: bool,
+    initial_scroll: PopupInitialScroll,
+    scroll: Option<usize>,
+}
+
+/// Scroll bounds change when the new layout wraps at a different width.
+/// They become input state only when that layout is accepted.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(super) struct PopupLayout {
+    tab_id: TabId,
+    top: usize,
+    max: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl PopupLayout {
+    pub(super) fn measured(view: &TermWindow) -> Option<Self> {
+        let modal = view.get_modal()?;
+        let popup = modal.downcast_ref::<TabGroupPopup>()?;
+        Some(Self {
+            tab_id: popup.tab_id,
+            top: popup.scroll_row(),
+            max: popup.max_scroll_row.get(),
+        })
+    }
+
+    pub(super) fn matches(&self, model: &PopupView, tabs: &crate::tabbar::TabBarState) -> bool {
+        self.tab_id == model.tab_id
+            && self.top <= self.max
+            && tabs
+                .folded_group_of(self.tab_id)
+                .is_some_and(|index| self.max < tabs.folded()[index].ids.len())
+            && model.scroll.is_none_or(|top| self.top == top.min(self.max))
+    }
+
+    pub(super) fn apply(self, term: &TermWindow) {
+        if let Some(modal) = term.get_modal() {
+            if let Some(p) = modal
+                .downcast_ref::<TabGroupPopup>()
+                .filter(|p| p.tab_id == self.tab_id)
+            {
+                p.scroll_row.set(self.top);
+                p.max_scroll_row.set(self.max);
+                p.scroll_initialized.set(true);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl PopupView {
+    pub(super) fn install(&self, view: &mut TermWindow) {
+        if view.get_modal().is_some_and(|m| {
+            m.downcast_ref::<TabGroupPopup>()
+                .is_some_and(|p| p.presentation() == *self)
+        }) {
+            return;
+        }
+        let popup = TabGroupPopup::new(self.tab_id, self.marked, self.opened_on)
+            .with_unfocused_pane(self.unfocus_pane)
+            .with_initial_scroll(self.initial_scroll);
+        if let Some(row) = self.scroll {
+            popup.scroll_row.set(row);
+            popup.scroll_initialized.set(true);
+        }
+        view.set_modal(std::rc::Rc::new(popup));
+        view.invalidate_fancy_tab_bar();
+    }
+
+    pub(super) fn is_drawn(&self, view: &TermWindow) -> bool {
+        view.get_modal().is_some_and(|m| {
+            m.downcast_ref::<TabGroupPopup>()
+                .is_some_and(|p| p.tab_id == self.tab_id && !p.elements.borrow().is_empty())
+        })
+    }
+}
+
 impl TabGroupPopup {
+    #[cfg(target_os = "macos")]
+    pub(super) fn presentation(&self) -> PopupView {
+        PopupView {
+            tab_id: self.tab_id,
+            marked: self.marked,
+            opened_on: self.opened_on,
+            unfocus_pane: self.unfocus_pane,
+            initial_scroll: self.initial_scroll,
+            scroll: self.scroll_initialized.get().then(|| self.scroll_row()),
+        }
+    }
+
     pub fn new(tab_id: TabId, marked: Option<TabId>, opened_on: Option<TabId>) -> Self {
         Self {
             tab_id,
@@ -329,24 +555,25 @@ impl Modal for TabGroupPopup {
             self.scroll_by(delta, term_window);
             return Ok(true);
         }
-        let tabs = term_window
-            .tab_bar
-            .folded_group_of(self.tab_id)
-            .map(|group_idx| term_window.tab_bar.folded()[group_idx].tabs.clone());
-        let count = tabs.as_ref().map_or(0, |tabs| tabs.len());
-        let hints = hints(&term_window.config.quick_select_alphabet, count);
+        let keys = term_window.group_keys();
+        let tabs = keys
+            .groups
+            .iter()
+            .find(|(_, ids)| ids.contains(&self.tab_id));
+        let count = tabs.map_or(0, |(_, ids)| ids.len());
+        let first = tabs.map_or(0, |(first, _)| *first);
+        let hints = hints(&keys.alphabet, count);
+        drop(keys);
         match key_on_hints(&key, mods, &hints) {
             HintKey::Pick(k) => {
-                if let Some(tabs) = tabs {
-                    term_window.activate_tab((tabs.start + k) as isize).ok();
-                }
-                term_window.close_tab_group_popup();
+                term_window.pick_group_member(first + k);
                 Ok(true)
             }
             HintKey::Close => {
                 term_window.close_tab_group_popup();
                 Ok(true)
             }
+            HintKey::Leave if self.unfocus_pane => Ok(true),
             HintKey::Leave => {
                 if self.unfocus_pane {
                     Ok(true)

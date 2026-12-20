@@ -78,6 +78,13 @@ impl GuiFrontEnd {
                     .detach();
                 }
                 MuxNotification::PaneFocused(pane_id) => {
+                    // During synchronous delivery the window has just applied
+                    // this focus. Replaying it in a later task would undo a
+                    // subsequent tab switch in the same batch.
+                    #[cfg(target_os = "macos")]
+                    if crate::window_host::dispatching_input() {
+                        return true;
+                    }
                     // Skip panes the mux has already destroyed (e.g. backlog
                     // draining after a domain detach), so we don't flood the UI
                     // thread with no-op reconciliation tasks.
