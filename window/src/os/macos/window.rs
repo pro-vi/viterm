@@ -1126,19 +1126,35 @@ impl WindowInner {
                         .fullscreen
                         .replace(saved_rect);
 
-                    let main_screen = NSScreen::mainScreen(nil);
-                    let screen_rect = NSScreen::frame(main_screen);
+                    let screen = NSWindow::screen(*self.window);
+                    let screen_rect = NSScreen::frame(if screen == nil {
+                        NSScreen::mainScreen(nil)
+                    } else {
+                        screen
+                    });
 
-                    self.window.orderOut_(nil);
+                    // Keep a background window in the same stacking order.
+                    let key: BOOL = msg_send![*self.window, isKeyWindow];
+                    if key == YES {
+                        self.window.orderOut_(nil);
+                    }
                     self.window
                         .setStyleMask_(NSWindowStyleMask::NSBorderlessWindowMask);
                     self.window.setFrame_display_(screen_rect, YES);
-                    self.window.makeKeyAndOrderFront_(nil);
+                    if key == YES {
+                        self.window.makeKeyAndOrderFront_(nil);
+                    }
                     self.window.setOpaque_(YES);
                     current_app.setPresentationOptions_(
                         NSApplicationPresentationOptions:: NSApplicationPresentationAutoHideMenuBar
                             | NSApplicationPresentationOptions::NSApplicationPresentationAutoHideDock
                     );
+                    // AppKit can restore the old lower left corner when the
+                    // window becomes key or its presentation options change.
+                    let origin = NSWindow::frame(*self.window).origin;
+                    if origin.x != screen_rect.origin.x || origin.y != screen_rect.origin.y {
+                        NSWindow::setFrameOrigin_(*self.window, screen_rect.origin);
+                    }
                 },
             }
         }
@@ -3125,15 +3141,16 @@ impl WindowView {
             let mut inner = this.inner.borrow_mut();
 
             if inner.screen_changed {
-                // If the screen resolution changed (which can also
-                // happen if the window was dragged to another monitor
-                // with different dpi), then we treat this as a resize
-                // event that will in turn trigger an invalidation
-                // and a repaint.
+                // Refresh the scale before painting. A screen notification
+                // can report unchanged dimensions, in which case resize
+                // won't request a new draw for the pending damage.
                 inner.screen_changed = false;
                 drop(inner);
                 Self::did_resize(view, sel, nil);
-                return;
+                let Some(this) = Self::get_this(view) else {
+                    return;
+                };
+                inner = this.inner.borrow_mut();
             }
 
             if inner.paint_throttled {
