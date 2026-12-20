@@ -36,6 +36,46 @@ lazy_static::lazy_static! {
     static ref SAVED_PATTERN: Mutex<HashMap<TabId, Pattern>> = Mutex::new(HashMap::new());
 }
 
+// Command overlays have a pane but no tab. Keep their history on the
+// command itself, so neither a covered tab nor a later command inherits it.
+pub(crate) type CommandSearch = Arc<Mutex<Option<Pattern>>>;
+
+enum SearchHistory {
+    Tab(TabId),
+    Command(CommandSearch),
+}
+
+impl SearchHistory {
+    fn get(&self) -> Option<Pattern> {
+        match self {
+            Self::Tab(id) => SAVED_PATTERN.lock().get(id).cloned(),
+            Self::Command(last) => last.lock().clone(),
+        }
+    }
+
+    fn set(&self, pattern: Pattern) {
+        match self {
+            Self::Tab(id) => {
+                SAVED_PATTERN.lock().insert(*id, pattern);
+            }
+            Self::Command(last) => *last.lock() = Some(pattern),
+        }
+    }
+}
+
+#[test]
+fn command_search_belongs_to_one_command_lifetime() {
+    let history = CommandSearch::default();
+    let shown = SearchHistory::Command(Arc::clone(&history));
+    let shown_again = SearchHistory::Command(history);
+    let replacement = SearchHistory::Command(CommandSearch::default());
+    shown.set(Pattern::Regex("first".into()));
+    assert!(matches!(shown_again.get(), Some(Pattern::Regex(s)) if s=="first"));
+    replacement.set(Pattern::CaseSensitiveString("new".into()));
+    shown.set(Pattern::Regex("late".into()));
+    assert!(matches!(replacement.get(), Some(Pattern::CaseSensitiveString(s)) if s=="new"));
+}
+
 const SEARCH_CHUNK_SIZE: StableRowIndex = 1000;
 
 pub struct CopyOverlay {
@@ -79,7 +119,7 @@ struct CopyRenderable {
     height: usize,
     editing_search: bool,
     result_pos: Option<usize>,
-    tab_id: TabId,
+    history: SearchHistory,
     /// Used to debounce queries while the user is typing
     typing_cookie: usize,
     searching: Option<Searching>,
@@ -119,9 +159,15 @@ impl CopyOverlay {
         cursor.shape = termwiz::surface::CursorShape::SteadyBlock;
         cursor.visibility = CursorVisibility::Visible;
 
-        let (_domain, _window, tab_id) = mux::Mux::get()
-            .resolve_pane_id(pane.pane_id())
-            .ok_or_else(|| anyhow::anyhow!("no tab contains the current pane"))?;
+        let history = match term_window.command_search_history(pane) {
+            Some(last) => SearchHistory::Command(last),
+            None => {
+                let (_, _, id) = mux::Mux::get()
+                    .resolve_pane_id(pane.pane_id())
+                    .ok_or_else(|| anyhow::anyhow!("no tab contains the current pane"))?;
+                SearchHistory::Tab(id)
+            }
+        };
 
         let window = term_window
             .window
@@ -129,11 +175,7 @@ impl CopyOverlay {
             .ok_or_else(|| anyhow::anyhow!("failed to clone window handle"))?;
         let dims = pane.get_dimensions();
         let pattern = if params.pattern.is_empty() {
-            SAVED_PATTERN
-                .lock()
-                .get(&tab_id)
-                .map(|p| p.clone())
-                .unwrap_or(params.pattern)
+            history.get().unwrap_or(params.pattern)
         } else {
             params.pattern
         };
@@ -152,7 +194,7 @@ impl CopyOverlay {
             height: dims.viewport_rows,
             last_result_seqno: SEQ_ZERO,
             last_bar_pos: None,
-            tab_id,
+            history,
             pattern_type: PatternType::from(&pattern),
             search_line,
             editing_search: params.editing_search,
@@ -309,7 +351,7 @@ impl CopyRenderable {
         self.by_line.clear();
         self.result_pos.take();
 
-        SAVED_PATTERN.lock().insert(self.tab_id, self.get_pattern());
+        self.history.set(self.get_pattern());
 
         let bar_pos = self.compute_search_row();
         self.dirty_results.add(bar_pos);

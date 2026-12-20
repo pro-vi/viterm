@@ -33,6 +33,7 @@ pub struct CommandOverlayState {
     shown_on_tab: Option<TabId>,
     /// The command is being started; a toggle meanwhile does nothing.
     starting: bool,
+    search: crate::overlay::copy::CommandSearch,
 }
 
 impl CommandOverlayState {
@@ -77,6 +78,14 @@ impl TermWindow {
         } else {
             None
         }
+    }
+
+    pub(crate) fn command_search_history(
+        &self,
+        pane: &Arc<dyn Pane>,
+    ) -> Option<crate::overlay::copy::CommandSearch> {
+        let command = self.command_overlay.pane()?;
+        Arc::ptr_eq(command, pane).then(|| Arc::clone(&self.command_overlay.search))
     }
 
     pub fn is_command_overlay_shown(&self) -> bool {
@@ -187,6 +196,7 @@ impl TermWindow {
     /// Drop the window's state for the overlay's pane, including a copy
     /// mode or search overlay on it and the key table that came with it.
     fn forget_command_overlay_pane(&mut self, pane_id: PaneId) {
+        self.command_overlay.search = Default::default();
         self.cancel_overlay_for_pane(pane_id);
         self.pane_state.borrow_mut().remove(&pane_id);
     }
