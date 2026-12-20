@@ -539,6 +539,31 @@ impl Element {
     }
 }
 
+// Nearest sampling must land inside a texel. On Metal, a half-pixel
+// origin can choose a different source row after the atlas is repacked.
+// Round relative to the viewport edge, which can itself be fractional
+// in the centered coordinate system used by the vertex buffer.
+fn pixel_aligned_origin(position: f32, edge: f32) -> f32 {
+    (position - edge).round() + edge
+}
+
+#[test]
+fn bitmap_edges_align_in_even_and_odd_viewports() {
+    for extent in [900., 901.] {
+        let edge = -extent / 2.;
+        for y in [0., 30.25, 811.5, 816.5, 863.75] {
+            let vertex = pixel_aligned_origin(edge + y, edge);
+            assert_eq!(vertex - edge, y.round());
+            // The first screen sample lands at the center of the first
+            // texture row regardless of the bitmap's atlas placement.
+            let sample = (vertex - edge).floor() + 0.5;
+            for atlas_row in [16., 97., 118.] {
+                assert_eq!(atlas_row + (sample - (vertex - edge)), atlas_row + 0.5);
+            }
+        }
+    }
+}
+
 impl super::TermWindow {
     pub fn compute_element<'a>(
         &self,
@@ -902,13 +927,26 @@ impl super::TermWindow {
                                 let pos_x = pos_x + (glyph.x_offset + glyph.bearing_x).get() as f32;
                                 let width = texture.coords.size.width as f32 * glyph.scale as f32;
                                 let height = texture.coords.size.height as f32 * glyph.scale as f32;
+                                // Keep the shaped pen and advance fractional. Snap
+                                // only the bitmap, before deriving its other edge.
+                                let (bitmap_x, bitmap_y) = if cfg!(target_os = "macos")
+                                    && self.webgpu.is_some()
+                                    && glyph.scale == 1.
+                                {
+                                    (
+                                        pixel_aligned_origin(pos_x + left, left),
+                                        pixel_aligned_origin(pos_y, top),
+                                    )
+                                } else {
+                                    (pos_x + left, pos_y)
+                                };
 
                                 let mut quad = layers.allocate(1)?;
                                 quad.set_position(
-                                    pos_x + left,
-                                    pos_y,
-                                    pos_x + left + width,
-                                    pos_y + height,
+                                    bitmap_x,
+                                    bitmap_y,
+                                    bitmap_x + width,
+                                    bitmap_y + height,
                                 );
                                 self.resolve_text(colors, inherited_colors).apply(&mut quad);
                                 quad.set_texture(texture.texture_coords());

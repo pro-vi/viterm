@@ -706,6 +706,10 @@ impl Pane for QuickSelectOverlay {
         }
     }
 
+    fn prepare_scrollback(&self, lines: Range<StableRowIndex>) -> bool {
+        self.delegate.prepare_scrollback(lines)
+    }
+
     fn get_lines(&self, lines: Range<StableRowIndex>) -> (StableRowIndex, Vec<Line>) {
         let mut renderer = self.renderer.lock();
         renderer.check_for_resize();

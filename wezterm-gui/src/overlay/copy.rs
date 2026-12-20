@@ -1508,6 +1508,10 @@ impl Pane for CopyOverlay {
         }
     }
 
+    fn prepare_scrollback(&self, lines: Range<StableRowIndex>) -> bool {
+        self.delegate.prepare_scrollback(lines)
+    }
+
     fn get_lines(&self, lines: Range<StableRowIndex>) -> (StableRowIndex, Vec<Line>) {
         let mut renderer = self.render.lock();
         if self.delegate.get_current_seqno() > renderer.last_result_seqno {

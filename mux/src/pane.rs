@@ -204,6 +204,12 @@ pub trait Pane: Downcast + Send + Sync {
     /// the first row in the range.
     fn get_lines(&self, lines: Range<StableRowIndex>) -> (StableRowIndex, Vec<Line>);
 
+    /// Request missing history before a draw. A remote pane can defer the
+    /// frame until it has text for every row, including genuine blank lines.
+    fn prepare_scrollback(&self, _lines: Range<StableRowIndex>) -> bool {
+        true
+    }
+
     fn with_lines_mut(&self, lines: Range<StableRowIndex>, with_lines: &mut dyn WithPaneLines);
 
     fn for_each_logical_line_in_stable_range_mut(
