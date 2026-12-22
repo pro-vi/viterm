@@ -275,3 +275,19 @@ Decided against for now; each entry's `needs` line says what would bring it back
 - needs: a profile that shows these allocations in paint time, such as a window with many panes
 - why: built on `unit/glsl-pane-shader`. For each pane in each frame, `draw_pane_shader` makes a uniform buffer, a texture view and a bind group, and `render/pane.rs` clones the pane's palette (4 KB). One persistent buffer with dynamic offsets would remove them. Measured harmless at a handful of panes: on `build` at `5c9bd2adb`, paint time per frame was a median 1.98 ms with the shader against 2.20 ms without
 - notes: `2026-12-12-pane-shader-follow-ups.md`
+
+### `text-targets-context-above`
+
+- side: gui
+- state: deferred (2026-12-22)
+- needs: a wrapped path without a file extension that Peek or Quick Select misses in daily use because its message's opening marker is above the screen
+- why: `text_targets::visible()` gives the `text-target-spans` event only the visible logical lines, so a handler that tells programs apart by the marker that opens a message cannot see it once it has scrolled away. bootstrap's handler now rejoins file paths and URLs without a marker; in its corpus with markers removed, 72 of 111 Codex cases rejoin and the other 39 are paths without an extension or bare segments. In the case that prompted this the marker was 78 rows above a 42-row screen. A fix changes the event's contract (`docs/config/lua/config/hover_preview.md` promises the visible lines): the handler needs the lines above and the row where the screen starts. Through a mux client it also needs a fetch: `get_lines` in `wezterm-client/src/pane/renderable.rs` returns blank rows for lines it does not hold and asks the server for them, so the first hover would resolve without the marker unless the targets are resolved again when the lines arrive. Read in the code, not run
+- notes: `2026-12-20-text-targets-viewport-drops-marker.md`
+
+### `open-group-fit-cost`
+
+- side: gui
+- state: deferred (2026-12-22)
+- needs: a profile in which `build_fancy_tab_bar` is a large part of a slow frame
+- why: with `tab_group_expand_active`, `fit_titles_open` fits the titles a second time and builds the open group at each cut it tries. In the checks VM, engine `20261222-010114-89d52f4d`, 98 tabs in 4 rows with 8 groups of 8, six alternating rounds in one process, a paint that rebuilds the bar took a median 7.8 ms with the active tab in a group and 4.3 ms with a lone tab active, up to `call_draw`; with the option off, 3.3 ms in both cases. The difference covers the second fit and drawing the open group together; the two were not separated. The `tab bar rebuilt` figure in the slow event log cannot show it: that times `update_title_impl`, and the fit runs later, in paint. Measuring the open width once per cut and reusing it would be the first thing to try
+- notes: `2026-12-14-open-group-fit-rebuild-cost-unmeasured.md`
