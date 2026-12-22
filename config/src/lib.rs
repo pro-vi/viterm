@@ -525,8 +525,10 @@ pub fn configuration() -> ConfigHandle {
     CONFIG.get()
 }
 
-/// Return the effective window config and the interpreter that created
-/// its input bindings. Only the GUI thread retains the interpreter.
+/// Return the effective window config and the interpreter that runs its
+/// input bindings: the one events run in, except for a binding that only
+/// the overridden evaluation has, which carries its own interpreter.
+/// Only the GUI thread retains either.
 pub fn overridden_config(
     overrides: &wezterm_dynamic::Value,
     bindings: &lua::BindingOwners,
@@ -541,8 +543,17 @@ pub fn overridden_config(
     }
     let (mut config, lua) = CONFIG.overridden(overrides)?;
     bindings.apply(&mut config)?;
-    let owner = lua
+    let private = lua
         .and_then(|lua| LUA_CONFIG.with(|slot| Some(slot.borrow_mut().as_mut()?.track(None, lua))));
+    let base = configuration();
+    let owner = match (private, lua_for_config(&base)) {
+        (Some(private), Some(shared)) => {
+            let private = lua::ActionOwner::pin(private);
+            lua::BindingOwners::bind_changed(&mut config, &base, &private);
+            Some(shared)
+        }
+        (private, _) => private,
+    };
     Ok((config, owner))
 }
 

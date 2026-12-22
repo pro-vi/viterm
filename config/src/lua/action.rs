@@ -5,7 +5,7 @@ use crate::{Config, ConfigHandle};
 use anyhow::{ensure, Context};
 use luahelper::enumctor::value_tags as returned_actions;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use wezterm_dynamic::ToDynamic;
@@ -187,6 +187,33 @@ fn events<'lua>(
     Ok(())
 }
 
+// The same nested actions as `events`, without a Lua value beside them.
+fn parsed_events(action: &mut KeyAssignment, visit: &mut impl FnMut(&mut EventName)) {
+    use KeyAssignment::*;
+    match action {
+        EmitEvent(name) => visit(name),
+        Multiple(items) => {
+            for item in items {
+                parsed_events(item, visit);
+            }
+        }
+        InputSelector(args) => parsed_events(&mut args.action, visit),
+        PromptInputLine(args) => parsed_events(&mut args.action, visit),
+        QuickSelectArgs(args) => {
+            if let Some(action) = &mut args.action {
+                parsed_events(action, visit);
+            }
+        }
+        Confirmation(args) => {
+            parsed_events(&mut args.action, visit);
+            if let Some(cancel) = &mut args.cancel {
+                parsed_events(cancel, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn owner_for(
     returned: &mlua::Table,
     table: mlua::Table,
@@ -362,6 +389,42 @@ impl BindingOwners {
             bind(actions, list.iter_mut().map(|k| &mut k.action))?;
         }
         Ok(())
+    }
+
+    // Applying overrides evaluates the configuration file again, in an
+    // interpreter where no event such as `update-status` ever runs. Leave a
+    // binding that `base` also has without an owner: the caller runs it in
+    // the interpreter of `base`, with the state those events keep there.
+    // Only a binding that differs can hold a callback `base` does not know,
+    // so that one is bound to `owner`, the interpreter that created it.
+    pub(crate) fn bind_changed(config: &mut ConfigHandle, base: &Config, owner: &ActionOwner) {
+        fn bind<T: ToDynamic>(
+            base: &[T],
+            list: &mut [T],
+            action: impl Fn(&mut T) -> &mut KeyAssignment,
+            owner: &ActionOwner,
+        ) {
+            let known: HashSet<_> = base.iter().map(ToDynamic::to_dynamic).collect();
+            for binding in list {
+                if !known.contains(&binding.to_dynamic()) {
+                    parsed_events(action(binding), &mut |event| {
+                        event.owner.get_or_insert_with(|| owner.clone());
+                    });
+                }
+            }
+        }
+        let cfg = Arc::make_mut(&mut config.config);
+        bind(&base.keys, &mut cfg.keys, |k| &mut k.action, owner);
+        bind(
+            &base.mouse_bindings,
+            &mut cfg.mouse_bindings,
+            |m| &mut m.action,
+            owner,
+        );
+        for (name, list) in &mut cfg.key_tables {
+            let base = base.key_tables.get(name).map_or(&[][..], |list| list);
+            bind(base, list, |k| &mut k.action, owner);
+        }
     }
 }
 
@@ -554,6 +617,99 @@ mod tests {
         let action: mlua::Value = lua.load("return (...).keys[1].action").call(effective)?;
         let from_lua = BindingOwners::assignment(&lua, action, &now)?;
         assert_eq!(active, &from_lua);
+        Ok(())
+    }
+
+    #[test]
+    fn a_binding_the_overrides_left_alone_stays_out_of_their_lua_state() -> anyhow::Result<()> {
+        fn parse(source: &str) -> anyhow::Result<ConfigHandle> {
+            let lua = mlua::Lua::new();
+            let table = lua.load(source).eval::<mlua::Value>()?;
+            let parsed: Config = luahelper::from_lua_value_dynamic(table)?;
+            let mut config = ConfigHandle::default_config();
+            let cfg = Arc::make_mut(&mut config.config);
+            cfg.keys = parsed.keys;
+            cfg.key_tables = parsed.key_tables;
+            cfg.mouse_bindings = parsed.mouse_bindings;
+            Ok(config)
+        }
+        let wheel = r#"{event={Down={streak=1,button={WheelUp=1}}},action={EmitEvent="wheel"}}"#;
+        let base = parse(&format!(
+            r#"return {{
+              keys={{{{key="a",action={{EmitEvent="same"}}}},{{key="b",action={{EmitEvent="old"}}}}}},
+              key_tables={{extra={{{{key="c",action={{EmitEvent="same"}}}}}}}},
+              mouse_bindings={{{wheel}}},
+            }}"#
+        ))?;
+        // Another order, a changed event, one key on another trigger, one
+        // nested action and one table that the base does not have.
+        let mut config = parse(&format!(
+            r#"return {{
+              keys={{
+                {{key="b",action={{EmitEvent="new"}}}},
+                {{key="a",action={{EmitEvent="same"}}}},
+                {{key="d",action={{EmitEvent="same"}}}},
+                {{key="e",action={{Multiple={{
+                  {{EmitEvent="same"}},
+                  {{Confirmation={{action={{EmitEvent="yes"}},cancel={{EmitEvent="no"}}}}}}
+                }}}}}},
+                {{key="f",action={{EmitEvent="supplied"}}}},
+              }},
+              key_tables={{
+                extra={{{{key="c",action={{EmitEvent="same"}}}}}},
+                more={{{{key="c",action={{EmitEvent="same"}}}}}},
+              }},
+              mouse_bindings={{{wheel}}},
+            }}"#
+        ))?;
+        let supplied = ActionOwner::pin(Rc::new(mlua::Lua::new()));
+        let private = ActionOwner::pin(Rc::new(mlua::Lua::new()));
+        let cfg = Arc::make_mut(&mut config.config);
+        parsed_events(&mut cfg.keys[4].action, &mut |event| {
+            event.owner = Some(supplied.clone())
+        });
+
+        BindingOwners::bind_changed(&mut config, &base, &private);
+
+        let mut seen = vec![];
+        let cfg = Arc::make_mut(&mut config.config);
+        let more = cfg.key_tables.get_mut("more").unwrap();
+        let mut more = more.clone();
+        let extra = cfg.key_tables.get_mut("extra").unwrap();
+        for action in cfg
+            .keys
+            .iter_mut()
+            .map(|k| &mut k.action)
+            .chain(extra.iter_mut().map(|k| &mut k.action))
+            .chain(more.iter_mut().map(|k| &mut k.action))
+            .chain(cfg.mouse_bindings.iter_mut().map(|m| &mut m.action))
+        {
+            parsed_events(action, &mut |event| {
+                let owner = match &event.owner {
+                    None => "base",
+                    Some(o) if *o == private => "private",
+                    Some(o) if *o == supplied => "supplied",
+                    Some(_) => "other",
+                };
+                seen.push((event.name.clone(), owner));
+            });
+        }
+        let seen: Vec<_> = seen.iter().map(|(n, o)| (n.as_str(), *o)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("new", "private"),
+                ("same", "base"),
+                ("same", "private"),
+                ("same", "private"),
+                ("yes", "private"),
+                ("no", "private"),
+                ("supplied", "supplied"),
+                ("same", "base"),
+                ("same", "private"),
+                ("wheel", "base"),
+            ]
+        );
         Ok(())
     }
 
