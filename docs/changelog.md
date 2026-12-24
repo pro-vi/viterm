@@ -308,6 +308,9 @@ As features stabilize some brief notes about them will accumulate here.
   Thanks to @bew! #8001
 * IME: committed text is now handled correctly in prompt overlays such as
   `PromptInputLine` and the debug overlay. Thanks to @dyxushuai! #7556
+* macOS, Linux: reading the foreground program or working directory of a pane no
+  longer waits for a refresh that is in progress, and refreshing them no longer
+  starts a new thread each time.
 
 #### Updated
 * Bundled conpty.dll and OpenConsole.exe to build 1.22.250204002.nupkg
