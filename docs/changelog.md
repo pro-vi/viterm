@@ -219,6 +219,8 @@ As features stabilize some brief notes about them will accumulate here.
   in the process of hot plugging when wezterm starts. Thanks to @loops! #6084
 * macOS: explicitly set the window to sRGB colorspace to resolve incorrect
   colors on non-sRGB monitors. Thanks to @rianmcguire! #6063 #5824
+* macOS: the GUI's threads that exchange messages with a mux server now have the
+  user-interactive scheduling class, as its main thread has.
 * The bell would ring each window instead of just the window containing the
   pane where the bell is ringing. Thanks to @loops! #6012 #5985
 * x11: transient errors in obtaining/setting the selection could cause

@@ -331,6 +331,26 @@ fn process_unilateral(
     Ok(())
 }
 
+/// A keystroke and its echo pass through this connection's thread, and often
+/// through the one on which async-io waits for sockets.  On macOS, give both the
+/// user-interactive class, which the main thread has.  Without it, each waits
+/// for a CPU on a busy machine while the window in front waits for the echo.
+fn raise_connection_threads() {
+    use promise::priority::{raise_reactor_thread, raise_this_thread};
+    for (thread, raised) in [
+        ("connection", raise_this_thread()),
+        ("async-io", raise_reactor_thread()),
+    ] {
+        match raised {
+            Ok(Some(priority)) => {
+                log::debug!("mux client: {thread} thread has priority {priority}")
+            }
+            Ok(None) => {}
+            Err(err) => log::warn!("mux client: could not raise the {thread} thread: {err:#}"),
+        }
+    }
+}
+
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 enum NotReconnectableError {
     #[error("Client was destroyed")]
@@ -1046,6 +1066,12 @@ impl Client {
         let client_id = ClientId::new();
 
         thread::spawn(move || {
+            // Only a domain's connection carries keys.  A command such as
+            // `wezterm cli` has no domain, and should not wait for the raise.
+            if local_domain_id.is_some() {
+                raise_connection_threads();
+            }
+
             const BASE_INTERVAL: Duration = Duration::from_secs(1);
             const MAX_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -1389,4 +1415,107 @@ impl Client {
         GetPaneDirectionResponse
     );
     rpc!(adjust_pane_size, AdjustPaneSize, UnitResponse);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod priority_tests {
+    use super::*;
+    use libc::qos_class_t::*;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Wake};
+
+    fn this_thread_class() -> u32 {
+        let mut class = QOS_CLASS_UNSPECIFIED;
+        let mut relative = 0;
+        let err = unsafe {
+            libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut relative)
+        };
+        assert_eq!(err, 0);
+        class as u32
+    }
+
+    /// The client's end of a connection.  It reports the class of the thread
+    /// that reads from it.
+    #[derive(Debug)]
+    struct Watched(std::os::unix::net::UnixStream, Sender<u32>);
+    unsafe impl async_io::IoSafe for Watched {}
+
+    impl AsFd for Watched {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.0.as_fd()
+        }
+    }
+
+    impl Read for Watched {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.1.try_send(this_thread_class()).ok();
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for Watched {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    fn connection_thread_class(local_domain_id: Option<DomainId>) -> u32 {
+        let (tx, rx) = unbounded();
+        let (near, mut far) = std::os::unix::net::UnixStream::pair().unwrap();
+        let stream = Async::new(Watched(near, tx)).unwrap();
+        let config = ClientDomainConfig::Unix(UnixDomain::default());
+        let client = Client::new(
+            local_domain_id,
+            Reconnectable::new(config, Some(Box::new(stream))),
+        );
+        // The first byte of a length, with more to follow, so the client reads
+        // it and then waits for the rest.
+        far.write_all(&[0x80]).unwrap();
+        let class = rx.recv_blocking().unwrap();
+        // Leave the connection open: closing it queues work for a main thread,
+        // which this test does not have.
+        std::mem::forget((client, far));
+        class
+    }
+
+    /// The class of the thread that async-io starts for itself.
+    fn reactor_thread_class() -> u32 {
+        struct Report(Sender<Option<u32>>);
+        impl Wake for Report {
+            fn wake(self: Arc<Self>) {
+                let reactor = thread::current().name() == Some("async-io");
+                self.0.try_send(reactor.then(this_thread_class)).ok();
+            }
+        }
+        for _ in 0..100 {
+            let (tx, rx) = unbounded();
+            let waker = Arc::new(Report(tx)).into();
+            let mut timer = smol::Timer::after(Duration::from_millis(1));
+            // A timer that was due before the poll calls no waker.
+            if Pin::new(&mut timer)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+            {
+                if let Some(class) = rx.recv_blocking().unwrap() {
+                    return class;
+                }
+            }
+        }
+        panic!("no timer fired on the thread of async-io");
+    }
+
+    #[test]
+    fn a_domain_raises_the_threads_of_its_connection() {
+        assert_eq!(connection_thread_class(None), QOS_CLASS_DEFAULT as u32);
+        assert_eq!(reactor_thread_class(), QOS_CLASS_DEFAULT as u32);
+
+        let raised = QOS_CLASS_USER_INTERACTIVE as u32;
+        assert_eq!(connection_thread_class(Some(0)), raised);
+        assert_eq!(reactor_thread_class(), raised);
+        assert_eq!(connection_thread_class(Some(1)), raised);
+    }
 }

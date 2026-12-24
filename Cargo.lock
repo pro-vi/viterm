@@ -4580,6 +4580,7 @@ dependencies = [
  "async-task",
  "flume",
  "lazy_static",
+ "libc",
  "thiserror 2.0.20",
 ]
 
