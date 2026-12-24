@@ -1,4 +1,5 @@
 use crate::client::{ClientId, ClientInfo};
+use crate::lock::LendingMutex;
 use crate::pane::{CachePolicy, Pane, PaneId};
 use crate::ssh_agent::AgentProxy;
 use crate::tab::{SplitRequest, Tab, TabId};
@@ -13,7 +14,7 @@ use libc::{c_int, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF};
 use log::error;
 use metrics::histogram;
 use parking_lot::{
-    MappedRwLockReadGuard, MappedRwLockWriteGuard, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    MappedRwLockReadGuard, MappedRwLockWriteGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
 };
 use percent_encoding::percent_decode_str;
 use portable_pty::{CommandBuilder, ExitStatus, PtySize};
@@ -38,6 +39,7 @@ pub mod client;
 pub mod connui;
 pub mod domain;
 pub mod localpane;
+mod lock;
 pub mod pane;
 pub mod renderable;
 pub mod ssh;
@@ -372,7 +374,7 @@ fn read_from_pane_pty(
 }
 
 lazy_static::lazy_static! {
-    static ref MUX: Mutex<Option<Arc<Mux>>> = Mutex::new(None);
+    static ref MUX: LendingMutex<Option<Arc<Mux>>> = LendingMutex::new(None);
 }
 
 pub struct MuxWindowBuilder {
