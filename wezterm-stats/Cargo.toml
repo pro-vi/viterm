@@ -10,5 +10,7 @@ config.workspace = true
 hdrhistogram.workspace = true
 lazy_static.workspace = true
 metrics.workspace = true
-parking_lot.workspace = true
 tabout.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc.workspace = true

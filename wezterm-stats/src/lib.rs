@@ -3,7 +3,6 @@ use config::lua::get_or_create_sub_module;
 use config::lua::mlua::Lua;
 use hdrhistogram::Histogram;
 use metrics::{Counter, Gauge, Key, KeyName, Metadata, Recorder, SharedString, Unit};
-use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,6 +13,31 @@ use tabout::{tabulate_output, Alignment, Column};
 static ENABLE_STAT_PRINT: AtomicBool = AtomicBool::new(true);
 lazy_static::lazy_static! {
     static ref INNER: Arc<Mutex<Inner>> = make_inner();
+}
+
+/// On macOS, a thread that waits for this lock lends its base priority to the
+/// one that holds it. Every thread that records a value takes these locks, the
+/// GUI's main thread included. Without the loan, a holder of normal priority
+/// can stay off the CPU for many milliseconds on a busy machine while the main
+/// thread waits. The loan makes such waits rarer; it does not end them.
+///
+/// `parking_lot::Mutex` does not tell the kernel who holds it. The standard
+/// library's mutex is a pthread mutex there, which does. Rust does not promise
+/// to keep it one, so a test below asks the kernel for the holder's priority.
+/// Checked with Rust 1.94.1 on macOS 26.7.1.
+struct Mutex<T>(std::sync::Mutex<T>);
+
+impl<T> Mutex<T> {
+    fn new(value: T) -> Self {
+        Self(std::sync::Mutex::new(value))
+    }
+
+    /// A panic with the lock held does not keep others from taking it.
+    fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 struct ThroughputInner {
@@ -551,5 +575,85 @@ mod tests {
             stamp_line("gui", 42, Duration::from_millis(61_500), 2),
             "STATS gui pid 42 uptime 61 seq 2"
         );
+    }
+
+    const METADATA: Metadata = Metadata::new("test", metrics::Level::INFO, None);
+
+    #[test]
+    fn the_recorder_still_works_after_a_panic_with_its_lock_held() {
+        let stats = Stats {
+            inner: make_inner(),
+        };
+        let inner = Arc::clone(&stats.inner);
+        let holder = std::thread::spawn(move || {
+            let _held = inner.lock();
+            panic!("this panic is part of the test");
+        });
+        assert!(holder.join().is_err());
+        drop(stats.register_counter(&Key::from_name("test"), &METADATA));
+        assert_eq!(stats.inner.lock().counters.len(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_waiting_thread_lends_its_priority_to_the_one_that_holds_the_recorder() {
+        /// The base priority of this thread, any priority lent to it included
+        fn priority() -> i32 {
+            unsafe {
+                let mut info: libc::thread_extended_info = std::mem::zeroed();
+                let mut count = libc::THREAD_EXTENDED_INFO_COUNT;
+                let result = libc::thread_info(
+                    libc::pthread_mach_thread_np(libc::pthread_self()),
+                    libc::THREAD_EXTENDED_INFO as _,
+                    &mut info as *mut _ as _,
+                    &mut count,
+                );
+                assert_eq!(result, libc::KERN_SUCCESS);
+                info.pth_priority
+            }
+        }
+
+        fn raise_this_thread() {
+            unsafe {
+                let mut param: libc::sched_param = std::mem::zeroed();
+                param.sched_priority = libc::sched_get_priority_max(libc::SCHED_OTHER);
+                let result =
+                    libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_OTHER, &param);
+                assert_eq!(result, 0);
+            }
+        }
+
+        let own = priority();
+        let inner = make_inner();
+        let _held = inner.lock();
+
+        let stats = Stats {
+            inner: Arc::clone(&inner),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            raise_this_thread();
+            tx.send(priority()).unwrap();
+            drop(stats.register_counter(&Key::from_name("test"), &METADATA));
+        });
+        let raised = rx.recv().unwrap();
+        assert!(
+            raised > own,
+            "{} is not above {}: run this test at normal priority",
+            raised,
+            own
+        );
+
+        // Only a test that has already failed waits for the whole minute
+        let start = Instant::now();
+        while priority() != raised {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "the holder has priority {} while a thread of priority {} waits",
+                priority(),
+                raised
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
