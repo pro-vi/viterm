@@ -45,10 +45,14 @@ impl CommandOverlayState {
 /// A started pane on its way to the window. If the window is gone before it
 /// arrives, dropping this removes the pane from the mux, which ends its
 /// command; otherwise nothing would.
-struct StartedPane(Option<Arc<dyn Pane>>);
+pub(super) struct StartedPane(Option<Arc<dyn Pane>>);
 
 impl StartedPane {
-    fn take(mut self) -> Arc<dyn Pane> {
+    pub(super) fn new(pane: Arc<dyn Pane>) -> Self {
+        Self(Some(pane))
+    }
+
+    pub(super) fn take(mut self) -> Arc<dyn Pane> {
         self.0.take().expect("taken once")
     }
 }
@@ -80,14 +84,16 @@ impl TermWindow {
         }
     }
 
-    /// A hidden command still owns its PTY. A command in transit does not
-    /// have a stable pane identity until its notification has been applied.
+    /// The commands of the overlay and the drawer. A hidden command still owns
+    /// its PTY. A command in transit does not have a stable pane identity until
+    /// its notification has been applied.
     #[cfg(target_os = "macos")]
-    pub(crate) fn resident_command(&self) -> Result<Option<&Arc<dyn Pane>>, &'static str> {
-        if self.command_overlay.starting {
+    pub(crate) fn resident_commands(&self) -> Result<Vec<&Arc<dyn Pane>>, &'static str> {
+        if self.command_overlay.starting || self.command_drawer.is_starting() {
             return Err("local command starting");
         }
-        Ok(self.command_overlay.pane())
+        let both = [self.command_overlay.pane(), self.command_drawer.pane()];
+        Ok(both.iter().flatten().copied().collect())
     }
 
     pub(crate) fn command_search_history(
@@ -124,6 +130,7 @@ impl TermWindow {
     /// Show the overlay, or hide it if it is shown. With no live overlay,
     /// start `spawn` in one and show it.
     pub(super) fn toggle_command_overlay(&mut self, spawn: &SpawnCommand) {
+        self.hide_command_drawer();
         if let Some(pane) = self.command_overlay.pane.clone() {
             let shown = self.is_command_overlay_shown();
             if !pane.is_dead() {
@@ -155,7 +162,7 @@ impl TermWindow {
         promise::spawn::spawn(async move {
             let started = start_command(spawn, size, term_config)
                 .await
-                .map(|pane| StartedPane(Some(pane)));
+                .map(StartedPane::new);
             window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
                 tw.command_overlay.starting = false;
                 match started {
@@ -252,7 +259,7 @@ impl TermWindow {
     }
 }
 
-async fn start_command(
+pub(super) async fn start_command(
     spawn: SpawnCommand,
     size: TerminalSize,
     term_config: Arc<TermConfig>,

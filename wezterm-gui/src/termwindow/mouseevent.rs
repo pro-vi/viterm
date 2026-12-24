@@ -27,10 +27,16 @@ impl super::TermWindow {
     pub(crate) fn resolve_ui_item(&self, event: &MouseEvent) -> Option<UIItem> {
         let x = event.coords.x;
         let y = event.coords.y;
+        // The drawer covers the splits beneath it.
+        let covered = self
+            .command_drawer_right_edge()
+            .map_or(false, |edge| (x as f32) < edge);
         self.ui_items
             .iter()
             .rev()
-            .find(|item| item.hit_test(x, y))
+            .find(|item| {
+                item.hit_test(x, y) && !(covered && matches!(item.item_type, UIItemType::Split(_)))
+            })
             .cloned()
     }
 
@@ -46,6 +52,9 @@ impl super::TermWindow {
             // The press that closed a tab group popup went no further,
             // and neither does its release.
             self.popup_dismiss_press = None;
+            return true;
+        }
+        if self.take_command_drawer_release(press) {
             return true;
         }
         if self.picker_dismiss_press.as_ref() == Some(press) {
@@ -111,7 +120,13 @@ impl super::TermWindow {
 
     pub(crate) fn focus_pointer_split(&self, index: usize) {
         if let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) {
-            tab.set_active_idx(index);
+            // The drawer has an index that belongs to no pane of the tab, and
+            // the tab stores whatever it is given.
+            if self.command_drawer_on_top().is_none()
+                && tab.iter_panes().iter().any(|pos| pos.index == index)
+            {
+                tab.set_active_idx(index);
+            }
         }
     }
 
@@ -293,6 +308,7 @@ impl super::TermWindow {
 
             WMEK::Press(ref press) => {
                 capture_mouse = true;
+                self.forget_command_drawer_press();
 
                 // Perform click counting
                 let button = mouse_press_to_tmb(press);
@@ -420,6 +436,15 @@ impl super::TermWindow {
                         self.close_card_grid();
                     }
                 }
+            }
+            if self.dismiss_command_drawer(
+                *press,
+                event.coords.x,
+                ui_item.as_ref().map(|i| &i.item_type),
+            ) {
+                // Nor does it count toward a double click.
+                self.last_mouse_click = None;
+                return;
             }
         }
 
@@ -1063,7 +1088,8 @@ impl super::TermWindow {
     }
 
     fn pane_at_cell(&self, column: usize, row: i64) -> Option<PositionedPane> {
-        self.get_panes_to_render().into_iter().find(|pos| {
+        // The last pane that holds a cell is the one drawn on top there.
+        self.get_panes_to_render().into_iter().rev().find(|pos| {
             row >= pos.top as i64
                 && row <= (pos.top + pos.height) as i64
                 && column >= pos.left
@@ -1113,6 +1139,10 @@ impl super::TermWindow {
 
                             pane = Arc::clone(&pos.pane);
                             is_click_to_focus_pane = true;
+                        }
+                        WMEK::Move if self.is_command_drawer_pane(pane.pane_id()) => {
+                            // Its program would take the position for its own.
+                            return;
                         }
                         WMEK::Move => {
                             if self.config.pane_focus_follows_mouse {

@@ -2799,9 +2799,10 @@ impl TermWindow {
         for pos in self.get_panes_to_render() {
             self.check_for_dirty_lines_and_invalidate_selection(&pos.pane);
             if pos.is_active && self.focused.is_some() && !self.pane_unfocused_by_modal() {
-                pos.pane.advise_focus();
+                let in_view = self.pane_in_view(&pos.pane);
+                in_view.advise_focus();
                 if self.command_overlay_on_top().is_none() {
-                    mux::Mux::get().record_focus_for_current_identity(pos.pane.pane_id());
+                    mux::Mux::get().record_focus_for_current_identity(in_view.pane_id());
                 }
             }
         }

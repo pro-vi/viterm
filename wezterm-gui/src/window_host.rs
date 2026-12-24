@@ -753,7 +753,12 @@ impl Pointer {
                 if !source.still_shown(term, cell) {
                     // The displayed split is still here, but a link or row
                     // behind the click changed. Only its focus is still valid.
-                    if matches!(self.event.kind, window::MouseEventKind::Press(_)) {
+                    // A press beside the drawer hides it whatever is under it.
+                    if let window::MouseEventKind::Press(press) = &self.event.kind {
+                        let on = self.hit.as_ref().map(|item| &item.item_type);
+                        if term.dismiss_command_drawer(*press, self.event.coords.x, on) {
+                            return;
+                        }
                         term.focus_pointer_split(cell.index);
                         window.invalidate();
                     }
@@ -1344,7 +1349,7 @@ impl WindowHost {
                 && self.views.values().all(|view| {
                     view.term.upgrade().is_some_and(|term| {
                         term.try_borrow()
-                            .is_ok_and(|tw| matches!(tw.resident_command(), Ok(None)))
+                            .is_ok_and(|tw| tw.resident_commands().is_ok_and(|c| c.is_empty()))
                     })
                 }),
         );
@@ -1388,7 +1393,7 @@ impl WindowHost {
             if term.mux_window_id != v.binding {
                 return Err("window binding changed");
             }
-            if let Some(owned) = term.resident_command()? {
+            for owned in term.resident_commands()? {
                 let index = commands
                     .iter()
                     .position(|p| Arc::ptr_eq(p, owned))

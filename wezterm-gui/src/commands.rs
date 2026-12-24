@@ -598,6 +598,7 @@ fn spawn_command_from_action(action: &KeyAssignment) -> Option<&SpawnCommand> {
         | SpawnCommandInNewWindow(command)
         | SpawnCommandInNewTab(command)
         | ToggleCommandOverlay(command) => Some(command),
+        ToggleCommandDrawer(drawer) => Some(&drawer.command),
         _ => None,
     }
 }
@@ -994,6 +995,22 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             args: &[],
             menubar: &[],
             icon: Some("md_open_in_new"),
+        },
+        ToggleCommandDrawer(drawer) => CommandDef {
+            brief: label_string(
+                action,
+                format!("Toggle a drawer running {:?}", drawer.command),
+            )
+            .into(),
+            doc: format!(
+                "Shows or hides a drawer at the left of the tab area that runs {:?}",
+                drawer.command
+            )
+            .into(),
+            keys: vec![],
+            args: &[ArgType::ActiveWindow],
+            menubar: &[],
+            icon: None,
         },
         ToggleCommandOverlay(cmd) => CommandDef {
             brief: label_string(action, format!("Toggle an overlay running {cmd:?}")).into(),
