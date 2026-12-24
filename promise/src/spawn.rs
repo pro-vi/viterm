@@ -1,10 +1,12 @@
 use anyhow::{anyhow, Result};
 use async_executor::Executor;
-use flume::{bounded, unbounded, Receiver, TryRecvError};
+use flume::{bounded, unbounded, Receiver, Sender, TryRecvError};
+use metrics::Histogram;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
+use std::time::Instant;
 
 pub use async_task::{Runnable, Task};
 pub type SpawnFunc = Box<dyn FnOnce() + Send>;
@@ -183,40 +185,58 @@ where
 /// Block the current thread until the passed future completes.
 pub use async_io::block_on;
 
+struct QueuedRunnable {
+    runnable: Runnable,
+    at: Instant,
+}
+
+/// Runs normal and low priority tasks from one queue, in the order that they
+/// are scheduled.
+///
+/// Each time a task is taken from the queue, it adds one value to each of two
+/// histograms: `simple_executor.spawn_delay`, how long it waited there, and
+/// `simple_executor.run`, how long it then ran. The runs add up to the time that
+/// the thread spent running tasks. Both are elapsed time, not CPU time.
+///
+/// The wait is recorded before the task runs, so while one is running, or
+/// stuck, `simple_executor.spawn_delay` holds one value more than
+/// `simple_executor.run`.
 pub struct SimpleExecutor {
-    rx: Receiver<SpawnFunc>,
+    rx: Receiver<QueuedRunnable>,
+    spawn_delay: Histogram,
+    run: Histogram,
 }
 
 impl SimpleExecutor {
+    /// The timings go to the metrics recorder that is installed when this is
+    /// called; with none installed by then, they are dropped. The histograms are
+    /// looked up only here, because each lookup can take a lock that every
+    /// thread's metrics share.
     pub fn new() -> Self {
         let (tx, rx) = unbounded();
 
-        let tx_main = tx.clone();
-        let tx_low = tx.clone();
-        let queue_func = move |f: SpawnFunc| {
-            tx_main.send(f).ok();
+        let scheduler = |tx: Sender<QueuedRunnable>| -> ScheduleFunc {
+            Box::new(move |runnable| {
+                let at = Instant::now();
+                tx.send(QueuedRunnable { runnable, at }).ok();
+            })
         };
-        let queue_func_low = move |f: SpawnFunc| {
-            tx_low.send(f).ok();
-        };
-        set_schedulers(
-            Box::new(move |task| {
-                queue_func(Box::new(move || {
-                    task.run();
-                }))
-            }),
-            Box::new(move |task| {
-                queue_func_low(Box::new(move || {
-                    task.run();
-                }))
-            }),
-        );
-        Self { rx }
+        set_schedulers(scheduler(tx.clone()), scheduler(tx));
+        Self {
+            rx,
+            spawn_delay: metrics::histogram!("simple_executor.spawn_delay"),
+            run: metrics::histogram!("simple_executor.run"),
+        }
     }
 
     pub fn tick(&self) -> anyhow::Result<()> {
         match self.rx.recv() {
-            Ok(func) => func(),
+            Ok(QueuedRunnable { runnable, at }) => {
+                let start = Instant::now();
+                self.spawn_delay.record(start.duration_since(at));
+                runnable.run();
+                self.run.record(start.elapsed());
+            }
             Err(err) => anyhow::bail!("while waiting for events: {:?}", err),
         };
         Ok(())
@@ -246,5 +266,185 @@ impl ScopedExecutor {
 impl Drop for ScopedExecutor {
     fn drop(&mut self) {
         SCOPED_EXECUTOR.lock().unwrap().take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metrics::{
+        Counter, Gauge, HistogramFn, Key, KeyName, Metadata, Recorder, SharedString, Unit,
+    };
+    use std::collections::HashMap;
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    const PLANTED: Duration = Duration::from_millis(20);
+    const SPAWN_DELAY: &str = "simple_executor.spawn_delay";
+    const RUN: &str = "simple_executor.run";
+
+    /// The values recorded into one histogram, in seconds, oldest first.
+    #[derive(Default)]
+    struct Values(Mutex<Vec<f64>>);
+
+    impl HistogramFn for Values {
+        fn record(&self, value: f64) {
+            self.0.lock().unwrap().push(value);
+        }
+    }
+
+    #[derive(Default)]
+    struct TestRecorder(Mutex<HashMap<String, Arc<Values>>>);
+
+    impl TestRecorder {
+        fn values(&self, name: &str) -> Vec<f64> {
+            self.0.lock().unwrap()[name].0.lock().unwrap().clone()
+        }
+    }
+
+    impl Recorder for TestRecorder {
+        fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn register_counter(&self, _: &Key, _: &Metadata) -> Counter {
+            Counter::noop()
+        }
+        fn register_gauge(&self, _: &Key, _: &Metadata) -> Gauge {
+            Gauge::noop()
+        }
+        fn register_histogram(&self, key: &Key, _: &Metadata) -> Histogram {
+            let mut histograms = self.0.lock().unwrap();
+            Histogram::from_arc(
+                histograms
+                    .entry(key.name().to_string())
+                    .or_default()
+                    .clone(),
+            )
+        }
+    }
+
+    /// Runs `test` with a new executor, and returns its result with the spawn
+    /// delays and the runs that the executor recorded.
+    fn record<T>(
+        test: impl FnOnce(&SimpleExecutor, &Arc<TestRecorder>) -> T,
+    ) -> (T, Vec<f64>, Vec<f64>) {
+        // The schedulers that an executor installs are shared by the process
+        static ONE_EXECUTOR: Mutex<()> = Mutex::new(());
+        let _guard = ONE_EXECUTOR.lock().unwrap_or_else(|err| err.into_inner());
+
+        let recorder = Arc::new(TestRecorder::default());
+        let executor = metrics::with_local_recorder(&*recorder, SimpleExecutor::new);
+        let result = test(&executor, &recorder);
+        (result, recorder.values(SPAWN_DELAY), recorder.values(RUN))
+    }
+
+    /// Runs one queued task, and returns how long that took in all. The task's
+    /// own time is part of it, so it is an upper limit for that time however
+    /// busy the machine is.
+    fn timed_tick(executor: &SimpleExecutor) -> f64 {
+        let start = Instant::now();
+        executor.tick().unwrap();
+        start.elapsed().as_secs_f64()
+    }
+
+    #[test]
+    fn a_wait_before_a_job_is_spawn_delay_only() {
+        let (tick, spawn_delay, run) = record(|executor, _| {
+            spawn_into_main_thread(async {}).detach();
+            sleep(PLANTED);
+            timed_tick(executor)
+        });
+
+        assert_eq!((spawn_delay.len(), run.len()), (1, 1));
+        assert!(spawn_delay[0] >= PLANTED.as_secs_f64(), "{:?}", spawn_delay);
+        assert!(run[0] <= tick, "{:?} is over {}", run, tick);
+    }
+
+    #[test]
+    fn a_slow_job_is_its_own_run_and_the_next_jobs_spawn_delay() {
+        let ((before_slow, second_tick), spawn_delay, run) = record(|executor, _| {
+            let spawned = Instant::now();
+            let slow = spawn_into_main_thread(async move {
+                let before_slow = spawned.elapsed().as_secs_f64();
+                sleep(PLANTED);
+                before_slow
+            });
+            spawn_into_main_thread(async {}).detach();
+            executor.tick().unwrap();
+            let second_tick = timed_tick(executor);
+            (block_on(slow), second_tick)
+        });
+
+        assert_eq!((spawn_delay.len(), run.len()), (2, 2));
+        assert!(
+            spawn_delay[0] <= before_slow,
+            "{:?} is over {}",
+            spawn_delay,
+            before_slow
+        );
+        assert!(run[0] >= PLANTED.as_secs_f64(), "{:?}", run);
+        assert!(
+            spawn_delay[1] >= run[0],
+            "{:?} is under {:?}",
+            spawn_delay,
+            run
+        );
+        assert!(run[1] <= second_tick, "{:?} is over {}", run, second_tick);
+    }
+
+    #[test]
+    fn waiting_for_a_job_is_not_a_run() {
+        let (since_spawned, spawn_delay, run) = record(|executor, _| {
+            let spawner = std::thread::spawn(|| {
+                sleep(PLANTED);
+                let spawned = Instant::now();
+                spawn_into_main_thread(async {}).detach();
+                spawned
+            });
+            executor.tick().unwrap();
+            let ticked = Instant::now();
+            (ticked - spawner.join().unwrap()).as_secs_f64()
+        });
+
+        assert_eq!((spawn_delay.len(), run.len()), (1, 1));
+        assert!(
+            run[0] <= since_spawned,
+            "{:?} is over {}",
+            run,
+            since_spawned
+        );
+    }
+
+    #[test]
+    fn a_running_job_has_recorded_only_its_wait() {
+        let (during, spawn_delay, run) = record(|executor, recorder| {
+            let recorder = Arc::clone(recorder);
+            let job = spawn_into_main_thread(async move {
+                (
+                    recorder.values(SPAWN_DELAY).len(),
+                    recorder.values(RUN).len(),
+                )
+            });
+            executor.tick().unwrap();
+            block_on(job)
+        });
+
+        assert_eq!(during, (1, 0));
+        assert_eq!((spawn_delay.len(), run.len()), (1, 1));
+    }
+
+    #[test]
+    fn every_poll_counts_once_at_either_priority() {
+        let ((), spawn_delay, run) = record(|executor, _| {
+            let (tx, rx) = bounded(1);
+            // Pending until the next job sends, so it is polled twice
+            spawn_into_main_thread(rx.into_recv_async()).detach();
+            spawn_into_main_thread_with_low_priority(async move { tx.send(()) }).detach();
+            for _ in 0..3 {
+                executor.tick().unwrap();
+            }
+        });
+
+        assert_eq!((spawn_delay.len(), run.len()), (3, 3));
     }
 }
