@@ -41,7 +41,7 @@ mod test {
     use super::LendingMutex;
     use crate::localpane::LocalPane;
     use crate::pane::{CachePolicy, Pane, WithPaneLines};
-    use crate::{Mux, MUX};
+    use crate::{Mux, MuxNotification, MUX};
     use portable_pty::{Child, ChildKiller, ExitStatus, MasterPty, PtySize};
     use std::cell::Cell;
     use std::sync::{mpsc, Arc, Weak};
@@ -237,5 +237,25 @@ mod test {
     fn the_holder_of_the_mux_is_lent_priority() {
         let _held = MUX.lock();
         wait_until_lent(|| drop(Mux::try_get()));
+    }
+
+    #[test]
+    fn the_holders_of_the_clients_and_the_subscribers_are_lent_priority() {
+        // Do not let this mux make a link for an ssh agent in the runtime folder of
+        // the person who runs the test
+        config::use_this_configuration(config::Config {
+            mux_enable_ssh_agent: false,
+            ..config::Config::default_config()
+        });
+        let mux = Arc::new(Mux::new(None));
+
+        let held = mux.clients.lock();
+        let waits = Arc::clone(&mux);
+        wait_until_lent(move || drop(waits.iter_clients()));
+        drop(held);
+
+        let _held = mux.subscribers.lock();
+        let waits = Arc::clone(&mux);
+        wait_until_lent(move || waits.notify(MuxNotification::Empty));
     }
 }

@@ -516,6 +516,34 @@ impl std::io::Write for WriterWrapper {
     }
 }
 
+/// Wraps the writer of a pty for a `Terminal`, which writes from a thread of its
+/// own.  A key passes through that thread on its way to the program, so in a mux
+/// server it runs ahead of ordinary threads, within the limit of `BoundedRaise`.
+pub(crate) fn raise_writing_thread(writer: impl Write + Send + 'static) -> Box<dyn Write + Send> {
+    struct RaisesItsThread<W> {
+        writer: W,
+        priority: promise::priority::BoundedRaise,
+    }
+
+    impl<W: Write> Write for RaisesItsThread<W> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Err(err) = self.priority.before_work() {
+                log::warn!("priority of the thread that writes to a pty: {err:#}");
+            }
+            self.writer.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.writer.flush()
+        }
+    }
+
+    Box::new(RaisesItsThread {
+        writer,
+        priority: Default::default(),
+    })
+}
+
 /// Wraps the underlying pty; we use this as a marker for when
 /// the spawn attempt failed in order to hold the pane open
 pub(crate) struct FailedSpawnPty {
@@ -623,7 +651,7 @@ impl Domain for LocalDomain {
             std::sync::Arc::new(config::TermConfig::new()),
             "WezTerm",
             config::wezterm_version(),
-            Box::new(writer.clone()),
+            raise_writing_thread(writer.clone()),
         );
         if self.is_conpty() {
             terminal.enable_conpty_quirks();
@@ -728,5 +756,51 @@ impl Domain for LocalDomain {
 
     fn state(&self) -> DomainState {
         DomainState::Attached
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod priority_test {
+    use super::raise_writing_thread;
+    use libc::qos_class_t::*;
+    use promise::priority::set_app_role;
+    use std::io::Write;
+    use std::sync::mpsc::{channel, Sender};
+
+    /// Reports the class of the thread that writes
+    struct Witness(Sender<u32>);
+
+    impl Write for Witness {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let mut class = QOS_CLASS_UNSPECIFIED;
+            let mut relative = 0;
+            let err = unsafe {
+                libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut relative)
+            };
+            assert_eq!(err, 0);
+            self.0.send(class as u32).unwrap();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_writer_of_a_terminal_follows_the_role_before_it_writes() {
+        let (tx, rx) = channel();
+        let mut writer = raise_writing_thread(Witness(tx));
+        std::thread::spawn(move || {
+            for role in [false, true, false] {
+                set_app_role(role).unwrap();
+                writer.write_all(b"a").unwrap();
+            }
+        })
+        .join()
+        .unwrap();
+        let classes: Vec<_> = rx.try_iter().collect();
+        let [ordinary, raised] = [QOS_CLASS_DEFAULT, QOS_CLASS_USER_INTERACTIVE].map(|c| c as u32);
+        assert_eq!(classes, [ordinary, raised, ordinary]);
     }
 }
