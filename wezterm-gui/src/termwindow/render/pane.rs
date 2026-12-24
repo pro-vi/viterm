@@ -33,6 +33,7 @@ impl crate::TermWindow {
         &mut self,
         pos: &PositionedPane,
         layers: &mut TripleLayerQuadAllocator,
+        raised: bool,
     ) -> anyhow::Result<()> {
         if self.config.use_box_model_render {
             return self.paint_pane_box_model(pos);
@@ -151,7 +152,40 @@ impl crate::TermWindow {
             )
         };
 
-        if self.window_background.is_empty() {
+        if raised {
+            // It hides what it covers, whatever the window's transparency,
+            // and leaves the tab bar's area alone: the bar is in a layer
+            // below this one.
+            let bottom = self.dimensions.pixel_height as f32
+                - bottom_bar_height
+                - border.bottom.get() as f32;
+            // The window's own borders stay visible.
+            let left = background_rect.min_x().max(border.left.get() as f32);
+            let right = background_rect
+                .max_x()
+                .min(self.dimensions.pixel_width as f32 - border.right.get() as f32);
+            let top = background_rect.min_y();
+            let rect = euclid::rect(
+                left,
+                top,
+                right - left,
+                background_rect.max_y().min(bottom) - top,
+            );
+            self.filled_rectangle(layers, 0, rect, palette.background.to_linear())
+                .context("filled_rectangle")?;
+            self.filled_rectangle(
+                layers,
+                2,
+                euclid::rect(
+                    rect.max_x(),
+                    rect.origin.y,
+                    self.render_metrics.underline_height as f32,
+                    rect.size.height,
+                ),
+                palette.split.to_linear(),
+            )
+            .context("filled_rectangle")?;
+        } else if self.window_background.is_empty() {
             // Per-pane, palette-specified background
 
             let mut quad = self
@@ -226,7 +260,7 @@ impl crate::TermWindow {
         // do a per-pane scrollbar.  That will require more extensive
         // changes to ScrollHit, mouse positioning, PositionedPane
         // and tab size calculation.
-        if pos.is_active && self.show_scroll_bar {
+        if pos.is_active && self.show_scroll_bar && !raised {
             let thumb_y_offset = top_bar_height as usize + border.top.get();
 
             let min_height = self.min_scroll_bar_height();

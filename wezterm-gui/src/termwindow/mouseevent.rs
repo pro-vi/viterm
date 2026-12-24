@@ -27,10 +27,16 @@ impl super::TermWindow {
     fn resolve_ui_item(&self, event: &MouseEvent) -> Option<UIItem> {
         let x = event.coords.x;
         let y = event.coords.y;
+        // The drawer covers the splits beneath it.
+        let covered = self
+            .command_drawer_right_edge()
+            .map_or(false, |edge| (x as f32) < edge);
         self.ui_items
             .iter()
             .rev()
-            .find(|item| item.hit_test(x, y))
+            .find(|item| {
+                item.hit_test(x, y) && !(covered && matches!(item.item_type, UIItemType::Split(_)))
+            })
             .cloned()
     }
 
@@ -133,10 +139,14 @@ impl super::TermWindow {
                     // Completed a drag
                     return;
                 }
+                if self.take_command_drawer_release(press) {
+                    return;
+                }
             }
 
             WMEK::Press(ref press) => {
                 capture_mouse = true;
+                self.forget_command_drawer_press();
 
                 // Perform click counting
                 let button = mouse_press_to_tmb(press);
@@ -215,6 +225,18 @@ impl super::TermWindow {
         } else {
             None
         };
+
+        if let WMEK::Press(press) = &event.kind {
+            if self.dismiss_command_drawer(
+                *press,
+                event.coords.x,
+                ui_item.as_ref().map(|i| &i.item_type),
+            ) {
+                // Nor does it count toward a double click.
+                self.last_mouse_click = None;
+                return;
+            }
+        }
 
         if let Some(item) = ui_item.clone() {
             if capture_mouse {
@@ -667,7 +689,8 @@ impl super::TermWindow {
             Some(MouseCapture::TerminalPane(_))
         );
 
-        for pos in self.get_panes_to_render() {
+        // The last pane that holds a cell is the one drawn on top there.
+        for pos in self.get_panes_to_render().into_iter().rev() {
             if !is_already_captured
                 && row >= pos.top as i64
                 && row <= (pos.top + pos.height) as i64
@@ -684,6 +707,10 @@ impl super::TermWindow {
 
                             pane = Arc::clone(&pos.pane);
                             is_click_to_focus_pane = true;
+                        }
+                        WMEK::Move if self.is_command_drawer_pane(pane.pane_id()) => {
+                            // Its program would take the position for its own.
+                            return;
                         }
                         WMEK::Move => {
                             if self.config.pane_focus_follows_mouse {
