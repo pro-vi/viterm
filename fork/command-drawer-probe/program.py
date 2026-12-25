@@ -18,6 +18,7 @@ def draw(*_):
     sys.stdout.flush()
 def hung_up(*_):
     raise SystemExit("SIGHUP")
+log("start", os.getpid(), os.environ.get("WEZTERM_WINDOW"))
 signal.signal(signal.SIGWINCH, draw)
 signal.signal(signal.SIGHUP, hung_up)
 tty.setcbreak(0)

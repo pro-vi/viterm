@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""run.py <folder with the binaries> <out-dir>
+"""run.py <folder with the binaries> <out-dir> [strip]
 
 Proves ToggleCommandDrawer in a GUI attached to a mux server of its own: two
 tabs, the second split. Each step waits until the window has done it. Pictures
@@ -9,9 +9,12 @@ from inside ~/Development, with the binaries copied to a new folder each time:
   b=target/vm-bin-$(date +%s); mkdir -p $b
   cp -c target/debug/{wezterm-gui,wezterm,wezterm-mux-server} $b/
   checks-vm run --timeout 1200 -- fork/command-drawer-probe/run.py $PWD/$b $PWD/target/drawer-probe
+
+With `strip`, the same window has command_drawer_strip set, and the checks are
+those of the strip.
 """
 import contextlib, json, os, re, shutil, subprocess, sys, tempfile, time
-B, OUT = sys.argv[1], sys.argv[2]
+B, OUT, STRIP = sys.argv[1], sys.argv[2], sys.argv[3:] == ["strip"]
 HERE = os.path.dirname(os.path.abspath(__file__))
 shutil.rmtree(OUT, ignore_errors=True)
 os.makedirs(OUT)
@@ -22,7 +25,7 @@ WORK = run + "/out"
 os.mkdir(WORK)
 env = {k: v for k, v in os.environ.items() if k not in ("WEZTERM_UNIX_SOCKET", "WEZTERM_PANE", "WEZTERM_CONFIG_FILE")}
 env.setdefault("WEZTERM_LOG", "info,wezterm_gui::termwindow::mouseevent=trace")
-env.update(PROBE_HERE=HERE, PROBE_OUT=WORK, PROBE_SOCK=SOCK)
+env.update(PROBE_HERE=HERE, PROBE_OUT=WORK, PROBE_SOCK=SOCK, **({"PROBE_STRIP": "5"} if STRIP else {}))
 CONFIG, bad, count, started = HERE + "/probe.lua", [], 0, []
 
 
@@ -117,25 +120,8 @@ def why_no_window():
         shutil.copy(os.path.expanduser("~/.local/share/wezterm/wezterm-gui-log-%d.txt" % gui.pid), OUT + "/stuck.log")
 
 
-try:
-    started.append(subprocess.Popen([B + "/wezterm-mux-server", "--config-file", CONFIG], stdout=open(WORK + "/server.log", "w"), stderr=subprocess.STDOUT, env=env))
-    if not until(lambda: os.path.exists(SOCK)):
-        sys.exit("no mux socket")
-    # The server opens the first window, with pane 0, by itself.
-    if not until(lambda: json.loads(cli("list", "--format", "json") or "[]")):
-        sys.exit("no first pane")
-    second = cli("spawn", "--pane-id", "0")
-    cli("split-pane", "--pane-id", second, "--right")
-    begun = time.time()
-    gui = subprocess.Popen([B + "/wezterm-gui", "--config-file", CONFIG, "connect", "probe"], stdout=open(WORK + "/gui.log", "w"), stderr=subprocess.STDOUT, env=env)
-    started.append(gui)
-    gui_sock = os.path.expanduser("~/.local/share/wezterm/gui-sock-%d" % gui.pid)
-    win = until(lambda: out("osascript", "-l", "JavaScript", HERE + "/../vm-gui/window-id.js", str(gui.pid)), 300)
-    if not win or not until(lambda: state().get("done"), 90):
-        why_no_window()
-        sys.exit("no window" if not win else "a window, and no update-status from it")
-    print("window after %d s" % (time.time() - begun), flush=True)
-    time.sleep(3)
+def drawer_checks():
+    global tab_pane
     step("tab1")
     # The first click only gives the window the keyboard.
     click(50, 10)
@@ -208,6 +194,162 @@ try:
     check("no program of a pane failed", log("drawer", "failed") + [l for k in "012" for l in log("tab" + k, "failed")], [])
     errors = [l for l in open(WORK + "/gui.log") if "ERROR" in l]
     check("the GUI logged no error", errors[:3], [])
+
+def cells():
+    w, h, cols, rows, tw, th, full, window = until(lambda: open(WORK + "/cells.txt").read().split(), 5)
+    return int(w), int(h), int(cols), int(rows), int(tw), int(th), full == "true", window
+
+
+cell = []
+
+
+def click_cell(col, row, where):
+    """A click in the middle of a cell of the strip, the drawer or the tab, counted from 1."""
+    x, y, w, h = map(float, out("osascript", "-l", "JavaScript", HERE + "/bounds.js", str(gui.pid)).split())
+    pw, ph, cols, rows, tw, th, full, _ = cells()
+    # A tab that was never in view has yet to hear the size of a cell.
+    cell[:] = cell or (tw / cols, th / rows)
+    scale, (cw, ch) = pw / w, cell
+    # 10 pixels of padding left of the strip, and 10 more between it and the tab.
+    left = 10 + (5 * cw + 10 if where == "tab" else 0) + (col - 0.5) * cw
+    title = h - ph / scale
+    out("osascript", "-l", "JavaScript", HERE + "/click.js", str(x + left / scale), str(y + title + (row - 0.5) * ch / scale))
+    mark("clicked %s %d %d" % (where, col, row))
+    time.sleep(1.5)
+
+
+def presses(who):
+    return [m for l in log(who, "read") for m in re.findall(r"\[<0;(\d+;\d+)M", l)]
+
+
+def pressed(who, want):
+    until(lambda: want in presses(who), 20)
+    return want in presses(who)
+
+
+def tab_sizes():
+    """Every size each tab's program was given: a change adds one."""
+    return {k: log("tab" + k, "size") for k in "012"}
+
+
+def size():
+    return (log("drawer", "size") or ["none"])[-1].split()
+
+
+def strip_checks():
+    until(lambda: log("drawer", "size"), 60)
+    check("its program starts with the window, as wide as the strip", (size()[0], state()["shown"]), ("5", False))
+    begun = log("drawer", "start")
+    check("... and is told which window that is", begun[0].split()[1], cells()[-1])
+    step("tab1")
+    # The first click only gives the window the keyboard.
+    click_cell(50, 10, "tab")
+    if not until(lambda: focused() == state()["pane"], 30):
+        sys.exit("the window did not get the keyboard")
+    time.sleep(2)
+    tabs, first = tab_sizes(), state()["pane"]
+    shot("1-start")
+    step("key-x")
+    until(lambda: "b'x'" in log("tab0", "read"), 15)
+    check("a key reaches the tab and not the strip", ("b'x'" in log("tab0", "read"), "b'x'" in log("drawer", "read")), (True, False))
+    before = presses("tab0")
+    click_cell(3, 7, "strip")
+    check("a click on the strip reaches its program, at the cell under it", pressed("drawer", "3;7"))
+    check("... and not the tab, which keeps the keyboard", (presses("tab0"), focused(), state()["shown"]), (before, first, False))
+    click_cell(1, 5, "tab")
+    check("a click on the tab's first column reaches the tab", (pressed("tab0", "1;5"), "1;5" in presses("drawer")), (True, False))
+
+    step("tab2")
+    until(lambda: state()["pane"] != first)
+    shot("2-other-tab")
+    click_cell(2, 9, "strip")
+    check("on another tab it is the same strip", (pressed("drawer", "2;9"), log("drawer", "start"), size()[0]), (True, begun, "5"))
+    check("... and the split beside it keeps the keyboard", focused(), state()["pane"])
+
+    step("toggle")
+    until(lambda: state()["shown"] and size()[0] == "30")
+    check("a toggle widens the same program and gives it the keyboard", (state()["shown"], size()[0], state()["domain"], log("drawer", "start")), (True, "30", "local", begun))
+    shot("3-shown")
+    click_cell(20, 4, "drawer")
+    check("a click in it is at the cell under it, over the tab", pressed("drawer", "20;4"))
+    was = {k: presses("tab" + k) for k in "012"}
+    click_cell(40, 4, "tab")
+    until(lambda: not state()["shown"], 20)
+    until(lambda: size()[0] == "5", 20)
+    check("a click beside it returns it to the strip", (state()["shown"], size()[0]), (False, "5"))
+    check("... and goes no further", {k: presses("tab" + k) for k in "012"}, was)
+    shot("4-closed")
+    check("no pane of a tab changed size", tab_sizes(), tabs)
+
+    step("overlay")
+    until(lambda: state()["overlay"], 20)
+    click_cell(4, 11, "strip")
+    check("beside the command overlay it is still there", (pressed("drawer", "4;11"), state()["overlay"]), (True, True))
+    shot("5-overlay")
+    step("overlay")
+
+    step("smaller")
+    until(lambda: cells()[2] < 100, 90)
+    time.sleep(3)
+    pw, ph, cols, rows, tw, th, full, _ = cells()
+    check("in a smaller window it keeps its width and has the tab's height", size(), ["5", str(rows)])
+    check("... and the tab has what is left", cols, int((pw - 30 - 5 * tw / cols) // (tw / cols)))
+    step("fullscreen")
+    until(lambda: cells()[6], 60)
+    time.sleep(4)
+    check("in full screen too", (size(), cells()[6]), (["5", str(cells()[3])], True))
+    click_cell(3, 13, "strip")
+    check("... where a click on it still lands", pressed("drawer", "3;13"))
+    shot("6-fullscreen")
+    step("fullscreen")
+    until(lambda: not cells()[6], 60)
+    time.sleep(4)
+
+    tabs = tab_sizes()
+    step("toggle")
+    step("close")
+    until(lambda: len(log("drawer", "start")) == 2, 30)
+    until(lambda: size()[0] == "5", 20)
+    check("closing the pane ends the program, and the strip has a new one", (len(log("drawer", "start")), size()[0], state()["shown"], len(json.loads(cli("list", "--format", "json")))), (2, "5", False, 3))
+    os.kill(int(log("drawer", "start")[-1].split()[0]), 9)
+    time.sleep(3)
+    click_cell(3, 6, "strip")
+    step("key-x")
+    until(lambda: sum("b'x'" in log("tab" + k, "read") for k in "12"), 15)
+    check("after its program is killed the tab still takes keys, at the same size", (bool(sum("b'x'" in log("tab" + k, "read") for k in "12")), tab_sizes()), (True, tabs))
+    shot("7-ended")
+    step("toggle")
+    until(lambda: len(log("drawer", "start")) == 3, 30)
+    until(lambda: state()["shown"], 20)
+    check("the next toggle starts it again, shown", (len(log("drawer", "start")), state()["shown"], size()[0]), (3, True, "30"))
+    step("toggle")
+    until(lambda: size()[0] == "5", 20)
+    check("... and the one after returns it to the strip", (state()["shown"], size()[0]), (False, "5"))
+    check("no program of a tab failed", [l for k in "012" for l in log("tab" + k, "failed")], [])
+    errors = [l for l in open(WORK + "/gui.log") if "ERROR" in l]
+    check("the GUI logged no error", errors[:3], [])
+
+
+try:
+    started.append(subprocess.Popen([B + "/wezterm-mux-server", "--config-file", CONFIG], stdout=open(WORK + "/server.log", "w"), stderr=subprocess.STDOUT, env=env))
+    if not until(lambda: os.path.exists(SOCK)):
+        sys.exit("no mux socket")
+    # The server opens the first window, with pane 0, by itself.
+    if not until(lambda: json.loads(cli("list", "--format", "json") or "[]")):
+        sys.exit("no first pane")
+    second = cli("spawn", "--pane-id", "0")
+    cli("split-pane", "--pane-id", second, "--right")
+    begun = time.time()
+    gui = subprocess.Popen([B + "/wezterm-gui", "--config-file", CONFIG, "connect", "probe"], stdout=open(WORK + "/gui.log", "w"), stderr=subprocess.STDOUT, env=env)
+    started.append(gui)
+    gui_sock = os.path.expanduser("~/.local/share/wezterm/gui-sock-%d" % gui.pid)
+    win = until(lambda: out("osascript", "-l", "JavaScript", HERE + "/../vm-gui/window-id.js", str(gui.pid)), 300)
+    if not win or not until(lambda: state().get("done"), 90):
+        why_no_window()
+        sys.exit("no window" if not win else "a window, and no update-status from it")
+    print("window after %d s" % (time.time() - begun), flush=True)
+    time.sleep(3)
+    strip_checks() if STRIP else drawer_checks()
 finally:
     for p in reversed(started):
         p.terminate()

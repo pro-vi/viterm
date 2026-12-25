@@ -15,6 +15,11 @@ config.window_padding = { left = 10, right = 10, top = 0, bottom = 8 }
 config.unix_domains = { { name = 'probe', socket_path = os.getenv('PROBE_SOCK') } }
 config.default_prog = { here .. '/program.py', out, 'tab' }
 
+local strip = tonumber(os.getenv('PROBE_STRIP'))
+if strip then
+  config.command_drawer_strip = { cols = strip, command = { args = { here .. '/program.py', out, 'drawer' } } }
+end
+
 local function toggle(w)
   w:perform_action(act.ToggleCommandDrawer { cols = 30, command = { args = { here .. '/program.py', out, 'drawer' } } }, w:active_pane())
 end
@@ -23,6 +28,7 @@ local steps = {
   overlay = function(w) w:perform_action(act.ToggleCommandOverlay { args = { here .. '/program.py', out, 'overlay' } }, w:active_pane()) end,
   close = function(w) w:perform_action(act.CloseCurrentPane { confirm = false }, w:active_pane()) end,
   smaller = function(w) w:set_inner_size(1100, 700) end,
+  fullscreen = function(w) w:toggle_fullscreen() end,
   tab1 = function(w) w:perform_action(act.ActivateTab(0), w:active_pane()) end,
   tab2 = function(w) w:perform_action(act.ActivateTab(1), w:active_pane()) end,
 }
@@ -54,6 +60,17 @@ wezterm.on('update-status', function(w, _)
     ok and domain or '-', seen and tostring(id) or '-', tostring(w:is_command_overlay_shown())))
   f:close()
   os.rename(out .. '/state.tmp', out .. '/state.txt')
+  if strip and seen then
+    -- Where run.py finds a cell: the window's pixels, and those of the tab's cells.
+    local known, d, t = pcall(function() return w:get_dimensions(), tab:get_size() end)
+    if known then
+      f = io.open(out .. '/cells.tmp', 'w')
+      f:write(string.format('%d %d %d %d %d %d %s %d\n', d.pixel_width, d.pixel_height, t.cols, t.rows, t.pixel_width, t.pixel_height,
+        tostring(d.is_full_screen), w:window_id()))
+      f:close()
+      os.rename(out .. '/cells.tmp', out .. '/cells.txt')
+    end
+  end
   -- Without a status change the window schedules no further update-status.
   w:set_right_status('probe ' .. tostring(wezterm.time.now()))
 end)
