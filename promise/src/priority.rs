@@ -1,0 +1,267 @@
+//! Lets a thread that a keystroke waits for run ahead of ordinary threads.
+//!
+//! macOS derives a thread's priority from its quality-of-service class and from
+//! the role of its process.  A thread in the user-interactive class runs at
+//! priority 47 in the app in front, and at 46 or below in an app behind it.  In
+//! a process with no app role it runs at 31, as an ordinary thread does (macOS
+//! 26.7.1).  An app starts with only its main thread in that class, and a new
+//! thread does not inherit it.
+//!
+//! On other systems these functions do nothing and return `Ok(None)`.
+
+#[cfg(target_os = "macos")]
+pub use macos::{raise_reactor_thread, raise_this_thread};
+
+#[cfg(not(target_os = "macos"))]
+pub fn raise_this_thread() -> anyhow::Result<Option<i32>> {
+    Ok(None)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn raise_reactor_thread() -> anyhow::Result<Option<i32>> {
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use anyhow::Context as _;
+    use async_io::Timer;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Wake, Waker};
+    use std::time::{Duration, Instant};
+
+    /// Puts the calling thread in the user-interactive class, and returns the
+    /// priority that the kernel then reports for it.
+    pub fn raise_this_thread() -> anyhow::Result<Option<i32>> {
+        let class = libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE;
+        let err = unsafe { libc::pthread_set_qos_class_self_np(class, 0) };
+        if err != 0 {
+            return Err(std::io::Error::from_raw_os_error(err))
+                .context("setting the class of a thread");
+        }
+        Ok(Some(this_thread_priority()?))
+    }
+
+    fn this_thread_priority() -> anyhow::Result<i32> {
+        let mut info: libc::thread_extended_info = unsafe { std::mem::zeroed() };
+        let mut count = libc::THREAD_EXTENDED_INFO_COUNT;
+        let err = unsafe {
+            libc::thread_info(
+                libc::pthread_mach_thread_np(libc::pthread_self()),
+                libc::THREAD_EXTENDED_INFO as _,
+                &mut info as *mut _ as _,
+                &mut count,
+            )
+        };
+        anyhow::ensure!(err == libc::KERN_SUCCESS, "thread_info returned {err}");
+        Ok(info.pth_priority)
+    }
+
+    /// Does what [`raise_this_thread`] does, for the thread on which async-io
+    /// waits for sockets and timers.  It blocks until that thread has run, for
+    /// at most 5 seconds, so call it outside `block_on`.  Never call it from a
+    /// waker: async-io calls wakers with its reactor locked (2.6.0), so no timer
+    /// can fire.
+    pub fn raise_reactor_thread() -> anyhow::Result<Option<i32>> {
+        // async-io starts that thread itself and offers no handle to it, but
+        // it is one of the threads that call wakers.
+        const NAME: &str = "async-io"; // as of async-io 2.6.0
+
+        struct Raise(flume::Sender<Option<anyhow::Result<Option<i32>>>>);
+        impl Wake for Raise {
+            fn wake(self: Arc<Self>) {
+                let right_thread = std::thread::current().name() == Some(NAME);
+                self.0.try_send(right_thread.then(raise_this_thread)).ok();
+            }
+        }
+
+        // A thread in `block_on` also waits for sockets and timers, and can fire
+        // this timer instead.  If it has waited for more than 0.5 ms, it then
+        // leaves the waiting to async-io's thread, but only until its own next
+        // wake (async-io 2.6.0).  A delay longer than the time between those
+        // wakes can miss every time.
+        const DELAY: Duration = Duration::from_millis(1);
+
+        // async-io drops the wakes it has collected if it then fails to
+        // register a socket again (2.6.0).  Count a wake this late as dropped.
+        const LATE: Duration = Duration::from_secs(1);
+
+        // The caller can do its work without the raise, so do not hold it up.
+        const LIMIT: Duration = Duration::from_secs(5);
+
+        let deadline = Instant::now() + LIMIT;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let (tx, rx) = flume::bounded(1);
+            let waker = Waker::from(Arc::new(Raise(tx)));
+            let mut timer = Timer::after(DELAY);
+            let fired = Pin::new(&mut timer).poll(&mut Context::from_waker(&waker));
+            // A timer that was due before the poll calls no waker.
+            if fired.is_pending() {
+                if let Ok(Some(raised)) = rx.recv_timeout(left.min(LATE)) {
+                    return raised;
+                }
+            }
+        }
+        anyhow::bail!("no timer fired on the thread {NAME} within {LIMIT:?}")
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use async_io::{block_on, Async, Timer};
+    use std::future::Future;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Wake, Waker};
+    use std::time::Duration;
+
+    const DEFAULT: i32 = 4;
+    const USER_INTERACTIVE: i32 = 6;
+
+    fn this_thread() -> libc::mach_port_t {
+        unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) }
+    }
+
+    /// The class the kernel holds for a thread, in the kernel's own numbers.
+    /// `pthread_get_qos_class_np` returns the pthread library's copy instead
+    /// (libpthread-539).  A test process has no app role, so its priority does
+    /// not show the class either.  The flavor is THREAD_QOS_POLICY of XNU's
+    /// thread_policy_private.h, checked on macOS 26.7.1.
+    fn kernel_class(thread: libc::mach_port_t) -> i32 {
+        let mut policy = [0i32; 2]; // class, relative priority
+        let mut count = policy.len() as _;
+        let mut is_default = 0;
+        let err = unsafe {
+            libc::thread_policy_get(thread, 9, policy.as_mut_ptr(), &mut count, &mut is_default)
+        };
+        assert_eq!((err, is_default), (libc::KERN_SUCCESS, 0));
+        policy[0]
+    }
+
+    #[test]
+    fn raises_the_calling_thread() {
+        std::thread::spawn(|| {
+            assert_eq!(kernel_class(this_thread()), DEFAULT);
+            let priority = raise_this_thread().unwrap();
+            assert_eq!(kernel_class(this_thread()), USER_INTERACTIVE);
+            assert!(priority > Some(0), "priority {:?}", priority);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn reports_a_refusal() {
+        std::thread::spawn(|| unsafe {
+            // After this call macOS refuses the thread any class (pthread/qos.h).
+            let mut param: libc::sched_param = std::mem::zeroed();
+            param.sched_priority = 31;
+            let err = libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_OTHER, &param);
+            assert_eq!(err, 0);
+            raise_this_thread().unwrap_err();
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Calls `f` on the thread that takes the wake of a timer.  Keep the timer
+    /// until then: dropping it cancels the call.
+    fn on_a_wake(f: impl Fn() + Send + Sync + 'static) -> Timer {
+        struct Call<F>(F);
+        impl<F: Fn() + Send + Sync + 'static> Wake for Call<F> {
+            fn wake(self: Arc<Self>) {
+                (self.0)()
+            }
+        }
+        let waker = Waker::from(Arc::new(Call(f)));
+        loop {
+            let mut timer = Timer::after(Duration::from_millis(1));
+            let fired = Pin::new(&mut timer).poll(&mut Context::from_waker(&waker));
+            // A timer that was due before the poll calls no waker.
+            if fired.is_pending() {
+                return timer;
+            }
+        }
+    }
+
+    fn thread_taking_a_wake() -> (Option<String>, libc::mach_port_t) {
+        let (tx, rx) = flume::bounded(1);
+        let _timer = on_a_wake(move || {
+            let name = std::thread::current().name().map(str::to_string);
+            tx.send((name, this_thread())).ok();
+        });
+        rx.recv().unwrap()
+    }
+
+    #[test]
+    fn raises_the_reactor_thread_while_another_competes() {
+        let (_, reactor) = (0..100)
+            .map(|_| thread_taking_a_wake())
+            .find(|(name, _)| name.as_deref() == Some("async-io"))
+            .expect("a wake on the thread of async-io");
+        let caller = this_thread();
+        let caller_class = kernel_class(caller);
+        assert_eq!(kernel_class(reactor), DEFAULT);
+
+        // Like the thread of a mux connection, this one waits for a socket in
+        // `block_on`.
+        let (near, mut far) = UnixStream::pair().unwrap();
+        let (tx, rx) = flume::bounded(1);
+        let answering = std::thread::spawn(move || {
+            tx.send(this_thread()).unwrap();
+            block_on(async {
+                let near = Async::new(near).unwrap();
+                let mut byte = [0];
+                while near.read_with(|mut s| s.read(&mut byte)).await.unwrap() > 0 {
+                    near.write_with(|mut s| s.write(&byte)).await.unwrap();
+                }
+            })
+        });
+        let competitor = rx.recv().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let asking = std::thread::spawn({
+            let done = done.clone();
+            move || {
+                while !done.load(Ordering::Relaxed) {
+                    far.write_all(b"?").unwrap();
+                    far.read_exact(&mut [0]).unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let mut lost_wakes = 0;
+        let mut rounds = 0;
+        while rounds < 50 || lost_wakes < 5 {
+            raise_reactor_thread().unwrap();
+            lost_wakes += (thread_taking_a_wake().1 == competitor) as usize;
+            rounds += 1;
+            assert!(rounds < 10_000, "the competitor took {} wakes", lost_wakes);
+        }
+
+        assert_eq!(kernel_class(reactor), USER_INTERACTIVE);
+        assert_eq!(kernel_class(competitor), DEFAULT);
+        assert_eq!(kernel_class(caller), caller_class);
+        done.store(true, Ordering::Relaxed);
+        asking.join().unwrap();
+        answering.join().unwrap();
+
+        // A reactor that does not answer must not hold the caller for ever.
+        let (tx, rx) = flume::bounded(0);
+        let _timer = on_a_wake(move || {
+            tx.send(()).ok(); // now it is held
+            tx.send(()).ok(); // until `rx` is gone
+        });
+        rx.recv().unwrap();
+        let (tx, gave_up) = flume::bounded(1);
+        std::thread::spawn(move || tx.send(raise_reactor_thread().is_err()));
+        assert_eq!(gave_up.recv_timeout(Duration::from_secs(60)), Ok(true));
+        drop(rx);
+    }
+}

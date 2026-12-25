@@ -13,3 +13,6 @@ async-task.workspace = true
 flume.workspace = true
 lazy_static.workspace = true
 thiserror.workspace =true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
