@@ -17,9 +17,11 @@ showing the drawer, hiding it and changing tabs resize no pane of a tab.
 A press on the strip goes to its program and moves no focus. The program is
 told in `WEZTERM_WINDOW` which window it belongs to, because the mux knows no
 window for its pane, and it is started again when the window shows another
-workspace. When it ends the strip stays empty until the next toggle or a reload
-of the config. A close action on the shown drawer ends the program and puts a
-new one in the strip.
+workspace. When it ends, or could not be started, the strip stays empty until
+the next toggle or a reload of the config; a failed start is logged, and the
+next toggle shows its message. A reload that changes the command ends the old
+program and starts the new one. A close action on the shown drawer ends the
+program and puts a new one in the strip.
 
 It is stacked on `ToggleCommandDrawer`. Without the option nothing changes,
 except that `PaneSelect` no longer labels a shown drawer, which could not be
@@ -40,6 +42,11 @@ command overlay beside it, a smaller window, full screen, closing the drawer,
 and its program being killed. No pane of a tab changed size when the drawer was
 shown or hidden or the tab changed. The 23 checks of the drawer without a strip
 passed on the same build.
+
+A review then led to fixes for what is drawn in the strip while text is
+composed, for the wheel beside the open drawer, and for reloads. The unit tests
+pass with them. The GUI checks above were made before these fixes, and their
+new checks have yet to be run on this branch.
 
 ## How it was tested
 
