@@ -232,6 +232,28 @@ Named `tabbar-title-memo` until 2026-10-02; plans written before then use that n
 - why: With `INTEGRATED_BUTTONS` in `window_decorations` and `integrated_title_button_style = "MacOsNative"`, a window that is not full screen keeps room for the macOS window buttons in two places in the fancy tab bar: an empty element with a 4-cell left margin before the left status (marked `FIXME: determine exact width of macos ... buttons`), and a 70 px left padding after it, on the block that holds the tabs (`fancy_tab_bar.rs` at upstream `018215269`). wezterm/wezterm#7197 reports the result: the left status overlaps the buttons, and a large gap separates it from the first tab. wezterm/wezterm#7199 (open, one commit, no review as of 2026-12-11) reads the buttons' width from AppKit, uses it for the first margin and for the retro tab bar's fixed 10 cells, and turns the 70 px into half a cell. Read in the code only; not pictured on this machine, where the owner's windows are full screen and neither space is added.
 - notes: none
 
+### `command-drawer-reopen-gaps`
+
+- side: gui
+- state: proposed
+- needs: a case where the program in a closed drawer has work in it, or a drawer seen lost at the moment of a reopen
+- why: built on `unit/command-drawer-reopen`. A review of its code at `652fc6aa8` found gaps, by reading. A closed drawer counts as the strip's program whatever it runs: if a key started it with a command of its own after the strip's ended, or before a reload added the strip, a reopen ends it without refusing. `unit/command-drawer-strip` now records which command the pane was started with, so `is_lost_with_window` can compare it. And opening the drawer starts nothing, so the reservation of local starts that a reopen holds does not stop it: one opened between the last check and the end of the old window is lost with what was typed into it. A third refuses for nothing: a drawer's command that could not be started, whose message was hidden by a click beside it, counts as a program that would be lost.
+- test: with a strip configured, start another command in the drawer, close it, and ask for a reopen, which must refuse
+
+### `passive-attach-environment`
+
+- side: gui
+- state: proposed
+- needs: a program that starts a GUI from a window which replaced another one
+- why: `WEZTERM_CLIENT_PASSIVE_ATTACH` and `WEZTERM_CLIENT_PASSIVE_DEADLINE` stay in the environment of a promoted window (`unit/gui-reload-handover`, read at `652fc6aa8`), so a drawer, an overlay or a Lua child process inherits them. A GUI started from one attaches passively with a deadline that has passed, and exits with status 2. Panes of the mux server are not affected. Reading both once at startup and removing them would end it.
+
+### `command-drawer-strip-edges`
+
+- side: gui
+- state: proposed
+- needs: one of them being seen in use
+- why: small faults found in two reviews of `unit/command-drawer-strip`, by reading, on `build` at `652fc6aa8` and at `fac662569`. With `window_padding.left = 0` the strip's divider covers the first pixels of the tab's first column. In a tab of about 120 columns or fewer the command palette is drawn over part of the strip, and as the palette takes no clicks, one there goes to the strip's program. While the drawer is open and a launcher or a confirmation is shown, the strip's columns are blank. On `build`, the list of settings sent to the renderer process (`wezterm-gui/src/termwindow/scene.rs`) holds the whole option, with its command, where only `cols` is read. A changed command is missed until the next reload in two cases: the reload came while the strip's command was being started and the key was pressed in that moment too, or that start failed without a pane. A sideways wheel beside the open drawer goes to the drawer's program, at a column of the tab. A press in the drawer and its release beside it, both queued behind one frame, lose what the release does locally, such as copying a selection. A drawer opened by a key during a drag that began on the tab gets the drag's moves with columns of the tab.
+
 ## Deferred
 
 Decided against for now; each entry's `needs` line says what would bring it back. Not retired; the row returns to Open if the need does.

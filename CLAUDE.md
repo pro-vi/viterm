@@ -79,6 +79,23 @@ clone can be newer than the sources just checked out: on 2026-12-24 a build took
 the `config` crate of another branch from its cloned target as current. That one
 failed to compile; one that compiles would test the other branch's code.
 
+A new worktree also has no submodules, and the build script of `deps/freetype`
+then clones them from GitHub during the first build, whole history included, while
+the build holds whatever lock it was given: on 2026-12-25 one had not finished
+FreeType after 9 minutes. Take them from a worktree that has them, which took
+8 seconds:
+
+```bash
+o=<that worktree>
+git -c protocol.file.allow=always \
+  -c submodule.freetype2.url=$o/deps/freetype/freetype2 \
+  -c submodule.freetype/libpng.url=$o/deps/freetype/libpng \
+  -c submodule.deps/freetype/zlib.url=$o/deps/freetype/zlib \
+  -c submodule.harfbuzz/harfbuzz.url=$o/deps/harfbuzz/harfbuzz \
+  submodule update --init
+git submodule status                         # no line may begin with a minus
+```
+
 ```bash
 git worktree add -b unit/<slug> ~/Development/_worktrees/viterm-<slug> \
   $(git merge-base build upstream/main)      # or off the unit it truly needs
