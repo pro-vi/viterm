@@ -1,13 +1,21 @@
-//! Starts the real mux server and compares what it logs about its priority with
-//! what the kernel reports for it.
+//! Starts the real mux server.  Compares what it logs about its priority with what
+//! the kernel reports for it, and types into its panes.
 #![cfg(target_os = "macos")]
 
-use std::ffi::CStr;
+use codec::*;
+use config::keyassignment::SpawnTabDomain;
+use mux::client::ClientId;
+use mux::pane::PaneId;
+use portable_pty::CommandBuilder;
+use std::ffi::{CStr, CString};
 use std::fs;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use termwiz::input::KeyEvent;
+use wezterm_term::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind, TerminalSize};
 
 const PRIO_DARWIN_ROLE: i32 = 6; // XNU's sys/resource_private.h
 const REPORT: &str = "WEZTERM_TEST_REPORT";
@@ -31,6 +39,11 @@ fn wait_for<T>(what: &str, mut get: impl FnMut() -> Option<T>) -> T {
 
 fn role(pid: i32) -> i32 {
     unsafe { libc::getpriority(PRIO_DARWIN_ROLE, pid as _) }
+}
+
+/// Whether macOS allowed it
+fn set_role(pid: i32, role: i32) -> bool {
+    unsafe { libc::setpriority(PRIO_DARWIN_ROLE, pid as _, role) == 0 }
 }
 
 struct Thread {
@@ -77,7 +90,7 @@ fn threads(pid: i32) -> Vec<Thread> {
     threads
 }
 
-/// A mux server with a home folder of its own.  Its one pane runs
+/// A mux server with a home folder of its own.  Its first pane runs
 /// `program_in_a_pane`.
 struct Server {
     dir: TempDir,
@@ -166,6 +179,14 @@ impl Server {
         })
     }
 
+    /// Returns when the server has loaded a new config, which it then applies.
+    fn reload(&self, interactive_priority: bool, scrollback_lines: usize) {
+        let loaded = self.times_loaded();
+        self.configure_until(interactive_priority, scrollback_lines, "a reload", || {
+            (self.times_loaded() > loaded).then_some(())
+        });
+    }
+
     fn times_loaded(&self) -> usize {
         fs::read(self.path("loaded")).map_or(0, |marks| marks.len())
     }
@@ -209,7 +230,7 @@ impl Drop for Server {
     }
 }
 
-/// Not a test: the server runs this in its pane.  It reports its priority.  When the
+/// Not a test: the server runs this in its first pane.  It reports its priority.  When the
 /// test creates the file "ask", it asks the terminal where the cursor is, so that the
 /// server has to write an answer to the pty.
 #[test]
@@ -311,16 +332,12 @@ fn a_daemon_raises_the_threads_that_a_key_passes_through() {
     // A reload that changes something else leaves the role alone, also when another
     // process has changed it.  macOS takes a role away only from an app, which this is
     // not if launchd or sshd started the test.
-    let set_role = |role| unsafe { libc::setpriority(PRIO_DARWIN_ROLE, pid as _, role) } == 0;
-    let is_app = set_role(0);
+    let is_app = set_role(pid, 0);
     let role_when_off = if is_app { 0 } else { 2 };
-    let loaded = server.times_loaded();
-    server.configure_until(true, 1, "a reload", || {
-        (server.times_loaded() > loaded).then_some(())
-    });
+    server.reload(true, 1);
     assert_eq!(role(pid), role_when_off);
     if is_app {
-        assert!(set_role(2));
+        assert!(set_role(pid, 2));
     }
     assert_eq!(role(pid), 2);
 
@@ -360,4 +377,278 @@ fn the_log_tells_the_priority_that_the_kernel_gives() {
     assert_eq!(threads[0].priority, main);
     let found = threads.iter().find(|thread| thread.name == "async-io");
     assert_eq!(found.unwrap().priority, reactor);
+}
+
+struct Client {
+    stream: UnixStream,
+    serial: u64,
+}
+
+impl Client {
+    fn connect(server: &Server) -> Self {
+        let stream = wait_for("the socket of the server", || {
+            UnixStream::connect(server.path("socket")).ok()
+        });
+        stream.set_read_timeout(Some(GIVE_UP)).unwrap();
+        Self { stream, serial: 0 }
+    }
+
+    /// A client that says who it is, as a window does and `wezterm cli send-text` does
+    /// not
+    fn connect_with_a_name(server: &Server) -> Self {
+        let mut client = Self::connect(server);
+        client.ask(Pdu::SetClientId(SetClientId {
+            client_id: ClientId::new(),
+            is_proxy: false,
+        }));
+        client
+    }
+
+    /// Returns the answer, which comes when the server has done what `request` says.
+    fn ask(&mut self, request: Pdu) -> Pdu {
+        self.serial += 1;
+        request.encode(&mut self.stream, self.serial).unwrap();
+        loop {
+            // The server also sends news that nobody asked for.
+            let DecodedPdu { serial, pdu } = Pdu::decode(&mut self.stream).unwrap();
+            if serial == self.serial {
+                assert!(!matches!(pdu, Pdu::ErrorResponse(_)), "{:?}", pdu);
+                return pdu;
+            }
+        }
+    }
+
+    fn focus(&mut self, pane: &Pane) {
+        self.ask(Pdu::SetFocusedPane(SetFocusedPane { pane_id: pane.id }));
+    }
+
+    fn press_a_key(&mut self, pane: &Pane) {
+        self.ask(kinds_of_input(pane).remove(0));
+    }
+
+    fn open_pane(&mut self, server: &Server) -> Pane {
+        // No `exec` after this shell has said that it runs: macOS can lose a role that a
+        // program is given during `exec` (26.7.1).
+        let script = r#"echo $$ > "$HOME/$WEZTERM_PANE"; while read line; do :; done"#;
+        let mut command =
+            CommandBuilder::from_argv(vec!["/bin/sh".into(), "-c".into(), script.into()]);
+        // The command brings the environment of this process with it.
+        command.env("HOME", server.dir.path());
+        let request = SpawnV2 {
+            domain: SpawnTabDomain::DefaultDomain,
+            window_id: None,
+            command: Some(command),
+            command_dir: None,
+            size: TerminalSize::default(),
+            workspace: "default".to_string(),
+        };
+        let id = match self.ask(Pdu::SpawnV2(request)) {
+            Pdu::SpawnResponse(response) => response.pane_id,
+            other => panic!("{:?}", other),
+        };
+        let pid = wait_for("the program in a new pane", || {
+            let pid = fs::read_to_string(server.path(&id.to_string())).ok()?;
+            pid.strip_suffix('\n')?.parse().ok()
+        });
+        Pane { id, pid }
+    }
+}
+
+struct Pane {
+    id: PaneId,
+    /// The program in it
+    pid: i32,
+}
+
+/// Each request with which a client sends input to a pane.  Text that an input
+/// method composed comes as the second one.
+fn kinds_of_input(pane: &Pane) -> Vec<Pdu> {
+    let pane_id = pane.id;
+    vec![
+        Pdu::SendKeyDown(SendKeyDown {
+            pane_id,
+            event: KeyEvent {
+                key: KeyCode::Char('a'),
+                modifiers: KeyModifiers::NONE,
+            },
+            input_serial: InputSerial::now(),
+        }),
+        Pdu::WriteToPane(WriteToPane {
+            pane_id,
+            data: b"a".to_vec(),
+        }),
+        Pdu::SendPaste(SendPaste {
+            pane_id,
+            data: "a".to_string(),
+        }),
+        Pdu::SendMouseEvent(SendMouseEvent {
+            pane_id,
+            event: MouseEvent {
+                kind: MouseEventKind::Press,
+                x: 0,
+                y: 0,
+                x_pixel_offset: 0,
+                y_pixel_offset: 0,
+                button: MouseButton::Left,
+                modifiers: KeyModifiers::NONE,
+            },
+        }),
+    ]
+}
+
+#[test]
+fn the_program_that_a_person_types_into_is_raised() {
+    let as_an_app = ["/usr/sbin/taskpolicy", "-a"];
+    let server = Server::start(&as_an_app, &[], true);
+    let mut window = Client::connect_with_a_name(&server);
+    let mut agent = Client::connect_with_a_name(&server);
+    let mut cli = Client::connect(&server);
+    let [one, two] = [(); 2].map(|_| window.open_pane(&server));
+    let roles = || [role(one.pid), role(two.pid)];
+
+    for index in 0..kinds_of_input(&one).len() {
+        let input = |pane: &Pane| kinds_of_input(pane).remove(index);
+        let kind = input(&one).pdu_name();
+        window.focus(&two);
+        window.focus(&one);
+        assert_eq!(roles(), [0, 0], "before {}", kind);
+        cli.ask(input(&one));
+        assert_eq!(roles(), [0, 0], "after {} without a name", kind);
+        window.ask(input(&one));
+        assert_eq!(roles(), [2, 0], "after {}", kind);
+        // A key counts without the focus.
+        if kind != "SendKeyDown" {
+            agent.ask(input(&two));
+            assert_eq!(roles(), [2, 0], "after {} from an agent", kind);
+        }
+        cli.ask(input(&two));
+        assert_eq!(roles(), [2, 0], "after {} elsewhere without a name", kind);
+    }
+    let priority = |pane: &Pane| threads(pane.pid)[0].priority;
+    assert!(
+        priority(&one) > priority(&two),
+        "{} is not above {}: run this test at normal priority",
+        priority(&one),
+        priority(&two)
+    );
+    window.focus(&two);
+    window.press_a_key(&two);
+    assert_eq!(roles(), [0, 2]);
+
+    // The second reload shows that the first one is in the queue of the main thread, and
+    // the answer that it has been applied.
+    server.reload(true, 1);
+    server.reload(true, 2);
+    window.ask(Pdu::Ping(Ping {}));
+    assert_eq!(roles(), [0, 2]);
+
+    server.configure_until(false, 2, A_LINE, || server.logged().get(1).copied());
+    assert_eq!(roles(), [0, 0]);
+    window.press_a_key(&two);
+    assert_eq!(roles(), [0, 0]);
+    server.configure_until(true, 2, A_LINE, || server.logged().get(2).copied());
+    assert_eq!(roles(), [0, 0]);
+    window.press_a_key(&two);
+    assert_eq!(roles(), [0, 2]);
+
+    drop(window);
+    wait_for("the program to be lowered", || {
+        (roles() == [0, 0]).then_some(())
+    });
+}
+
+/// `wezterm cli activate-pane` moves the focus of a window, which does not have to say
+/// so to the server.
+#[test]
+fn a_key_counts_where_another_client_has_moved_the_focus() {
+    let as_an_app = ["/usr/sbin/taskpolicy", "-a"];
+    let server = Server::start(&as_an_app, &[], true);
+    let mut window = Client::connect_with_a_name(&server);
+    let mut cli = Client::connect(&server);
+    let [one, two] = [(); 2].map(|_| window.open_pane(&server));
+    let roles = || [role(one.pid), role(two.pid)];
+
+    window.focus(&one);
+    window.press_a_key(&one);
+    assert_eq!(roles(), [2, 0]);
+    cli.focus(&two);
+    window.ask(Pdu::Ping(Ping {})); // The server tells it of the focus before it answers.
+    assert_eq!(roles(), [0, 0]);
+    for input in kinds_of_input(&two).drain(1..) {
+        let kind = input.pdu_name();
+        window.ask(input);
+        assert_eq!(roles(), [0, 0], "after {}", kind);
+    }
+    window.press_a_key(&two);
+    assert_eq!(roles(), [0, 2]);
+
+    window.focus(&one); // The server's record of this focus has been `one` all along.
+    assert_eq!(roles(), [0, 0]);
+    window.press_a_key(&two);
+    assert_eq!(roles(), [0, 2]);
+    cli.focus(&two);
+    window.ask(Pdu::Ping(Ping {}));
+    assert_eq!(roles(), [0, 2]);
+    cli.focus(&one);
+    window.ask(Pdu::Ping(Ping {}));
+    assert_eq!(roles(), [0, 0]);
+    window.press_a_key(&two);
+    assert_eq!(roles(), [0, 2]);
+    drop(window);
+    wait_for("the program to be lowered", || {
+        (roles() == [0, 0]).then_some(())
+    });
+}
+
+/// Not a test: becomes the command after `--`, as a process of the kind that launchd
+/// starts.  Such a process is no app to macOS, and neither is what it starts.
+#[test]
+fn as_a_daemon() {
+    extern "C" {
+        fn posix_spawnattr_setprocesstype_np(
+            attr: *mut libc::posix_spawnattr_t,
+            process_type: libc::c_int,
+        ) -> libc::c_int;
+    }
+    const DAEMON_STANDARD: libc::c_int = 0x300; // XNU's spawn_private.h, macOS 26.7.1
+
+    let command = std::env::args().skip_while(|arg| arg != "--").skip(1);
+    let command: Vec<_> = command.map(|arg| CString::new(arg).unwrap()).collect();
+    if command.is_empty() {
+        return;
+    }
+    let mut argv: Vec<_> = command.iter().map(|arg| arg.as_ptr() as *mut _).collect();
+    argv.push(std::ptr::null_mut());
+    unsafe {
+        let mut attr = std::mem::zeroed();
+        assert_eq!(libc::posix_spawnattr_init(&mut attr), 0);
+        let instead_of_this_one = libc::POSIX_SPAWN_SETEXEC as _;
+        let err = libc::posix_spawnattr_setflags(&mut attr, instead_of_this_one);
+        assert_eq!(err, 0);
+        let err = posix_spawnattr_setprocesstype_np(&mut attr, DAEMON_STANDARD);
+        assert_eq!(err, 0);
+        let err = libc::posix_spawn(
+            std::ptr::null_mut(),
+            argv[0],
+            std::ptr::null(),
+            &attr,
+            argv.as_ptr(),
+            *libc::_NSGetEnviron(),
+        );
+        panic!("posix_spawn returned {}", err);
+    }
+}
+
+#[test]
+fn a_server_that_is_no_app_takes_input_and_raises_no_program() {
+    let test = std::env::current_exe().unwrap();
+    let as_a_daemon = [test.to_str().unwrap(), "--exact", "as_a_daemon", "--"];
+    let server = Server::start(&as_a_daemon, &[], true);
+    let mut window = Client::connect_with_a_name(&server);
+    let pane = window.open_pane(&server);
+    window.focus(&pane);
+    window.press_a_key(&pane);
+    assert_eq!(role(pane.pid), 0);
+    assert_eq!(role(server.pid()), 2);
+    assert!(!set_role(pane.pid, 2), "macOS counts it as an app");
 }

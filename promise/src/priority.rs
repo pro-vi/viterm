@@ -1,12 +1,13 @@
-//! Lets a thread that a keystroke waits for run ahead of ordinary threads.
+//! Lets a thread that a keystroke waits for run ahead of ordinary threads, also one
+//! of another program.
 //!
 //! macOS derives a thread's priority from its quality-of-service class and from
 //! the role of its process.  A thread in the user-interactive class runs at
 //! priority 47 in the app in front, and at 46 or below in an app behind it.  In
 //! a process with no app role it runs at 31, as an ordinary thread does (macOS
 //! 26.7.1).  An app starts with only its main thread in that class, and a new
-//! thread does not inherit it.  A program that it starts inherits neither the
-//! role nor the class.
+//! thread does not inherit it.  A program that it starts does not inherit the role,
+//! but its main thread is in that class too.
 //!
 //! That holds for an app and for what it starts.  A daemon or agent of launchd, a
 //! process that sshd started, and whatever these start are no apps to macOS: a
@@ -14,14 +15,15 @@
 //! (macOS 26.7.1).
 //!
 //! Below, a thread in the user-interactive class is called raised, and one in the
-//! default class ordinary.
+//! default class ordinary.  A program is called raised when we gave it a role.
 //!
-//! On other systems these functions do nothing and return `Ok(None)` or `Ok(())`.
+//! On other systems nothing is raised: these functions do nothing and return
+//! `Ok(None)`, `Ok(())` or `false`, and [`RaisedProgram::raise`] fails.
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    lower_reactor_thread, lower_this_thread, raise_reactor_thread, raise_this_thread, set_app_role,
-    BoundedRaise,
+    has_app_role, lower_reactor_thread, lower_this_thread, raise_reactor_thread, raise_this_thread,
+    set_app_role, BoundedRaise, RaisedProgram,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -50,6 +52,11 @@ pub fn set_app_role(_on: bool) -> anyhow::Result<Option<i32>> {
 }
 
 #[cfg(not(target_os = "macos"))]
+pub fn has_app_role() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
 #[derive(Default)]
 pub struct BoundedRaise {}
 
@@ -57,6 +64,20 @@ pub struct BoundedRaise {}
 impl BoundedRaise {
     pub fn before_work(&mut self) -> anyhow::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub enum RaisedProgram {}
+
+#[cfg(not(target_os = "macos"))]
+impl RaisedProgram {
+    pub fn raise(_pid: u32) -> anyhow::Result<Self> {
+        anyhow::bail!("a program can only be raised on macOS")
+    }
+
+    pub fn pid(&self) -> u32 {
+        match *self {}
     }
 }
 
@@ -171,8 +192,33 @@ mod macos {
         anyhow::bail!("no timer fired on the thread {NAME} within {LIMIT:?}")
     }
 
-    /// Whether `set_app_role(true)` is in effect
     static APP_ROLE: AtomicBool = AtomicBool::new(false);
+
+    /// Whether `set_app_role(true)` is in effect
+    pub fn has_app_role() -> bool {
+        APP_ROLE.load(Ordering::Relaxed)
+    }
+
+    // The roles of XNU's sys/resource_private.h, which Apple does not document
+    const PRIO_DARWIN_ROLE: i32 = 6;
+    pub(super) const NO_ROLE: i32 = 0;
+    pub(super) const ON_SCREEN: i32 = 2;
+
+    /// `pid` 0 stands for this process.
+    pub(super) fn role_of(pid: u32) -> anyhow::Result<i32> {
+        let role = unsafe { libc::getpriority(PRIO_DARWIN_ROLE, pid) };
+        if role < 0 {
+            return Err(std::io::Error::last_os_error()).context("reading a role");
+        }
+        Ok(role)
+    }
+
+    pub(super) fn set_role_of(pid: u32, role: i32) -> std::io::Result<()> {
+        match unsafe { libc::setpriority(PRIO_DARWIN_ROLE, pid, role) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
 
     /// Gives this process the role of an app that is on screen, so that its
     /// threads in the user-interactive class run ahead of ordinary ones, or
@@ -180,8 +226,6 @@ mod macos {
     /// for such an app, 0 for none.  Where a role has no effect, a role once given
     /// stays.
     pub fn set_app_role(on: bool) -> anyhow::Result<Option<i32>> {
-        const PRIO_DARWIN_ROLE: i32 = 6; // XNU's sys/resource_private.h
-
         if on {
             // mach/task_policy.h
             const TASK_CATEGORY_POLICY: u32 = 1;
@@ -205,8 +249,7 @@ mod macos {
             APP_ROLE.store(false, Ordering::Relaxed);
 
             // `task_policy_set` cannot take a role away (macOS 26.7.1).
-            if unsafe { libc::setpriority(PRIO_DARWIN_ROLE, 0, 0) } != 0 {
-                let err = std::io::Error::last_os_error();
+            if let Err(err) = set_role_of(0, NO_ROLE) {
                 // This is the answer where a role has no effect.
                 if err.raw_os_error() != Some(libc::ENOTSUP) {
                     return Err(err)
@@ -214,7 +257,69 @@ mod macos {
                 }
             }
         }
-        Ok(Some(unsafe { libc::getpriority(PRIO_DARWIN_ROLE, 0) }))
+        Ok(Some(role_of(0)?))
+    }
+
+    /// Another program that has the role of an app on screen until this is dropped.
+    /// Its threads in the user-interactive class then run ahead of ordinary ones.  At
+    /// first that is only its main thread.  The programs that it starts stay ordinary.
+    /// If it becomes a program of another user through `exec`, nobody but root can
+    /// take the role away, and it keeps it.  A role that is given or taken away while
+    /// the program is in `exec` can change back (all on macOS 26.7.1).
+    pub struct RaisedProgram {
+        pub(super) pid: u32,
+        started: StartTime,
+    }
+
+    impl RaisedProgram {
+        /// Changes nothing and fails if the program has a role already, belongs to
+        /// another user, or is no app to macOS.
+        pub fn raise(pid: u32) -> anyhow::Result<Self> {
+            let started = start_time(pid)?;
+            let role = role_of(pid)?;
+            anyhow::ensure!(role == NO_ROLE, "process {pid} has role {role} already");
+            set_role_of(pid, ON_SCREEN).with_context(|| format!("raising process {pid}"))?;
+            Ok(Self { pid, started })
+        }
+
+        pub fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        fn lower(&self) -> anyhow::Result<()> {
+            // The program can have ended, and another one can have its pid by now.
+            let started = start_time(self.pid)?;
+            anyhow::ensure!(started == self.started, "it is another program now");
+            let role = role_of(self.pid)?;
+            anyhow::ensure!(role == ON_SCREEN, "someone else gave it role {role}");
+            set_role_of(self.pid, NO_ROLE).context("taking the role away")
+        }
+    }
+
+    impl Drop for RaisedProgram {
+        fn drop(&mut self) {
+            if let Err(err) = self.lower() {
+                log::debug!("leaving process {} as it is: {err:#}", self.pid);
+            }
+        }
+    }
+
+    /// Seconds and microseconds.  Together with the pid, this names one process.
+    /// `exec` keeps both (macOS 26.7.1).
+    type StartTime = (u64, u64);
+
+    fn start_time(pid: u32) -> anyhow::Result<StartTime> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info) as i32;
+        let len = unsafe {
+            let info = &mut info as *mut _ as _;
+            libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, info, size)
+        };
+        if len != size {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("reading when process {pid} started"));
+        }
+        Ok((info.pbi_start_tvsec, info.pbi_start_tvusec))
     }
 
     /// Raises the thread that uses it, and leaves it raised between pieces of work,
@@ -234,8 +339,7 @@ mod macos {
         /// Call this on the thread before each piece of work.  It must not panic: that
         /// would end the thread, and with it all later work.
         pub fn before_work(&mut self) -> anyhow::Result<()> {
-            let raise = APP_ROLE.load(Ordering::Relaxed)
-                && self.is_within_bounds(Instant::now(), this_thread_cpu());
+            let raise = has_app_role() && self.is_within_bounds(Instant::now(), this_thread_cpu());
             if self.raised != raise {
                 self.raised = raise;
                 if raise {
@@ -277,7 +381,7 @@ mod macos {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::macos::this_thread_priority;
+    use super::macos::{role_of, set_role_of, this_thread_priority, NO_ROLE, ON_SCREEN};
     use super::*;
     use async_io::{block_on, Async, Timer};
     use std::ffi::CString;
@@ -286,6 +390,7 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixStream;
     use std::pin::Pin;
+    use std::process::{Child, Command};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::task::{Context, Wake, Waker};
@@ -429,6 +534,113 @@ mod tests {
                 }
                 assert_eq!(lower_this_thread().unwrap(), Some(ordinary));
                 assert_eq!(kernel_class(this_thread()), DEFAULT);
+            },
+        );
+    }
+
+    /// A program that does nothing, and ends with this value
+    struct Program(Child);
+
+    impl Program {
+        fn start() -> Self {
+            Self(Command::new("/bin/sleep").arg("600").spawn().unwrap())
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+
+        fn role(&self) -> i32 {
+            role_of(self.pid()).unwrap()
+        }
+    }
+
+    impl Drop for Program {
+        fn drop(&mut self) {
+            self.0.kill().unwrap();
+            self.0.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_program_is_raised_until_dropped() {
+        in_own_processes(
+            "priority::tests::a_program_is_raised_until_dropped",
+            |is_app| {
+                let program = Program::start();
+                assert_eq!(program.role(), NO_ROLE);
+                let raised = RaisedProgram::raise(program.pid());
+                if is_app {
+                    let raised = raised.unwrap();
+                    assert_eq!(raised.pid(), program.pid());
+                    assert_eq!(program.role(), ON_SCREEN);
+                    drop(raised);
+                } else {
+                    // The kernel gives it no role (macOS 26.7.1).
+                    assert!(raised.is_err());
+                }
+                assert_eq!(program.role(), NO_ROLE);
+            },
+        );
+    }
+
+    #[test]
+    fn a_role_that_someone_else_gave_is_left_alone() {
+        const OTHER: i32 = 4; // PRIO_DARWIN_ROLE_UI_NON_FOCAL
+        in_own_processes(
+            "priority::tests::a_role_that_someone_else_gave_is_left_alone",
+            |is_app| {
+                if !is_app {
+                    return;
+                }
+                let program = Program::start();
+                for role in [OTHER, ON_SCREEN] {
+                    set_role_of(program.pid(), role).unwrap();
+                    assert!(RaisedProgram::raise(program.pid()).is_err());
+                    assert_eq!(program.role(), role);
+                }
+
+                set_role_of(program.pid(), NO_ROLE).unwrap();
+                let raised = RaisedProgram::raise(program.pid()).unwrap();
+                set_role_of(program.pid(), OTHER).unwrap();
+                drop(raised);
+                assert_eq!(program.role(), OTHER);
+            },
+        );
+    }
+
+    #[test]
+    fn only_the_program_that_was_raised_is_lowered() {
+        in_own_processes(
+            "priority::tests::only_the_program_that_was_raised_is_lowered",
+            |is_app| {
+                if !is_app {
+                    return;
+                }
+                let program = Program::start();
+                let mut raised = RaisedProgram::raise(program.pid()).unwrap();
+                // As if the program had ended, and this one had got its pid
+                let other = Program::start();
+                set_role_of(other.pid(), ON_SCREEN).unwrap();
+                raised.pid = other.pid();
+                drop(raised);
+                assert_eq!(other.role(), ON_SCREEN);
+            },
+        );
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_raised_is_refused() {
+        in_own_processes(
+            "priority::tests::a_program_that_cannot_be_raised_is_refused",
+            |_| {
+                let ended = Program::start().pid();
+                let of_another_user = 1; // launchd
+                let this_process = 0; // what the kernel takes 0 for
+                for pid in [ended, of_another_user, this_process] {
+                    assert!(RaisedProgram::raise(pid).is_err(), "raised {}", pid);
+                }
+                assert_eq!(role_of(0).unwrap(), NO_ROLE);
             },
         );
     }

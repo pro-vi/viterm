@@ -423,8 +423,9 @@ pub struct Config {
     #[dynamic(default = "default_true")]
     pub mux_enable_ssh_agent: bool,
 
-    /// Whether the mux server lets the threads that a keystroke waits for run
-    /// ahead of ordinary programs.  Has an effect on macOS only.
+    /// Whether the mux server lets the threads that a keystroke waits for, and the
+    /// program that it is typed into, run ahead of ordinary programs.  Has an effect
+    /// on macOS only.
     #[dynamic(default = "default_true")]
     pub mux_server_interactive_priority: bool,
 

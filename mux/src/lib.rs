@@ -3,6 +3,7 @@ use crate::lock::LendingMutex;
 use crate::pane::{CachePolicy, Pane, PaneId};
 use crate::ssh_agent::AgentProxy;
 use crate::tab::{NotifyMux, SplitRequest, Tab, TabId};
+use crate::typed_program::TypedProgram;
 use crate::window::{Window, WindowId};
 use anyhow::{anyhow, Context, Error};
 use config::keyassignment::SpawnTabDomain;
@@ -45,6 +46,7 @@ pub mod termwiztermtab;
 pub mod tmux;
 pub mod tmux_commands;
 mod tmux_pty;
+mod typed_program;
 pub mod window;
 
 use crate::activity::Activity;
@@ -116,6 +118,7 @@ pub struct Mux {
     banner: RwLock<Option<String>>,
     clients: LendingMutex<HashMap<ClientId, ClientInfo>>,
     identity: RwLock<Option<Arc<ClientId>>>,
+    typed_program: LendingMutex<Option<TypedProgram>>,
     num_panes_by_workspace: RwLock<HashMap<String, usize>>,
     main_thread_id: std::thread::ThreadId,
     agent: Option<AgentProxy>,
@@ -585,6 +588,7 @@ impl Mux {
             banner: RwLock::new(None),
             clients: LendingMutex::new(HashMap::new()),
             identity: RwLock::new(None),
+            typed_program: LendingMutex::new(None),
             num_panes_by_workspace: RwLock::new(HashMap::new()),
             main_thread_id: std::thread::current().id(),
             agent,
@@ -859,6 +863,7 @@ impl Mux {
 
     pub fn unregister_client(&self, client_id: &ClientId) {
         self.clients.lock().remove(client_id);
+        self.typing_client_left(client_id);
     }
 
     pub fn subscribe<F>(&self, subscriber: F)

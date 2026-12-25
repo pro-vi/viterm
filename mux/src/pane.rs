@@ -448,6 +448,10 @@ pub trait Pane: Downcast + Send + Sync {
     ) -> Option<procinfo::LocalProcessInfo> {
         None
     }
+    /// The leader of the process group in front, asked from the system at each call.
+    fn get_foreground_process_id(&self) -> Option<u32> {
+        None
+    }
 
     fn tty_name(&self) -> Option<String> {
         None
