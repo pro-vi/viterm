@@ -254,6 +254,14 @@ Named `tabbar-title-memo` until 2026-10-02; plans written before then use that n
 - needs: one of them being seen in use
 - why: small faults found in two reviews of `unit/command-drawer-strip`, by reading, on `build` at `652fc6aa8` and at `fac662569`. With `window_padding.left = 0` the strip's divider covers the first pixels of the tab's first column. In a tab of about 120 columns or fewer the command palette is drawn over part of the strip, and as the palette takes no clicks, one there goes to the strip's program. While the drawer is open and a launcher or a confirmation is shown, the strip's columns are blank. On `build`, the list of settings sent to the renderer process (`wezterm-gui/src/termwindow/scene.rs`) holds the whole option, with its command, where only `cols` is read. A changed command is missed until the next reload in two cases: the reload came while the strip's command was being started and the key was pressed in that moment too, or that start failed without a pane. A sideways wheel beside the open drawer goes to the drawer's program, at a column of the tab. A press in the drawer and its release beside it, both queued behind one frame, lose what the release does locally, such as copying a selection. A drawer opened by a key during a drag that began on the tab gets the drag's moves with columns of the tab.
 
+### `window-stands-still-in-vm`
+
+- side: gui
+- state: proposed
+- needs: the same seen on the owner's Mac, or a cause
+- why: in the checks VM the picture of a window sometimes stops changing, on the screen itself as well as in `screencapture -l`, while its Lua, its keys and its paint events go on and something else on the screen keeps moving. The app was not in front in any of these runs. Seen 2026-12-25 with a clock in the right status that changes five times a second: on `b39d59b28` in three of four runs of `ToggleCommandDrawer` steps and in one of two runs of a bare window, and on the installed `e8f84158c` in one of two runs. A click into the window made it move again in two of those and did not in two others. The one run of stock WezTerm (20260905-195314-b99b1ca2) that got a window did not stand still, which is too few to tell. `paint_impl` drops the error of `call_draw`, in upstream as well, so the log does not say whether a frame could not be shown; logging it is the first step.
+- test: the clock of an unfocused window goes on for a minute, on stock WezTerm and on this one, ten runs each
+
 ## Deferred
 
 Decided against for now; each entry's `needs` line says what would bring it back. Not retired; the row returns to Open if the need does.
