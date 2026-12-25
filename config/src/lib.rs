@@ -6,7 +6,7 @@ use mlua::Lua;
 use ordered_float::NotNan;
 use smol::channel::{Receiver, Sender};
 use smol::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs::DirBuilder;
@@ -25,6 +25,7 @@ mod bell;
 mod cell;
 mod color;
 mod config;
+mod current;
 mod daemon;
 mod exec_domain;
 mod font;
@@ -63,6 +64,8 @@ pub use unix::*;
 pub use version::*;
 pub use wsl::*;
 
+use current::Current;
+
 type ErrorCallback = fn(&str);
 
 lazy_static! {
@@ -83,6 +86,9 @@ lazy_static! {
 
 thread_local! {
     static LUA_CONFIG: RefCell<Option<LuaConfigState>> = RefCell::new(None);
+    // Not read from LUA_CONFIG, which can be borrowed while a lua context is
+    // dropped, or be gone when the thread ends
+    static IS_MAIN_THREAD: Cell<bool> = const { Cell::new(false) };
 }
 
 fn toml_table_has_numeric_keys(t: &toml::value::Table) -> bool {
@@ -306,6 +312,7 @@ fn queued_actions_keep_their_original_lua_registry() {
 }
 
 pub fn designate_this_as_the_main_thread() {
+    IS_MAIN_THREAD.with(|is_main| is_main.set(true));
     LUA_CONFIG.with(|lc| {
         let mut lc = lc.borrow_mut();
         if lc.is_none() {
@@ -323,6 +330,9 @@ impl Drop for ConfigSubscription {
     }
 }
 
+/// `subscriber` runs on the thread that reloads, before the configuration is
+/// unlocked.  If that is the main thread, reading the configuration in it
+/// deadlocks, so leave that to a task spawned into the main thread.
 pub fn subscribe_to_config_reload<F>(subscriber: F) -> ConfigSubscription
 where
     F: Fn() -> bool + 'static + Send,
@@ -581,17 +591,21 @@ struct ConfigInner {
     error: Option<String>,
     warnings: Vec<String>,
     generation: usize,
+    /// `config` and `generation` again, for readers that don't take the lock
+    current: Arc<Current<ConfigHandle>>,
     watcher: Option<notify::RecommendedWatcher>,
     subscribers: HashMap<usize, Box<dyn Fn() -> bool + Send>>,
 }
 
 impl ConfigInner {
     fn new() -> Self {
+        let handle = ConfigHandle::default_config();
         Self {
-            config: Arc::new(Config::default_config()),
+            config: Arc::clone(&handle.config),
             error: None,
             warnings: vec![],
-            generation: 0,
+            generation: handle.generation,
+            current: Arc::new(Current::new(handle)),
             watcher: None,
             subscribers: HashMap::new(),
         }
@@ -717,9 +731,7 @@ impl ConfigInner {
 
         match config {
             Ok(config) => {
-                self.config = Arc::new(config);
-                self.error.take();
-                self.generation += 1;
+                self.use_this_config(config);
 
                 // If we loaded a user config, publish this latest version of
                 // the lua state to the LUA_PIPE.  This allows a subsequent
@@ -753,15 +765,17 @@ impl ConfigInner {
     /// error message; replace them with the default
     /// configuration
     fn use_defaults(&mut self) {
-        self.config = Arc::new(Config::default_config());
-        self.error.take();
-        self.generation += 1;
+        self.use_this_config(Config::default_config());
     }
 
     fn use_this_config(&mut self, cfg: Config) {
         self.config = Arc::new(cfg);
         self.error.take();
         self.generation += 1;
+        self.current.set(ConfigHandle {
+            config: Arc::clone(&self.config),
+            generation: self.generation,
+        });
     }
 
     fn use_test(&mut self) {
@@ -780,25 +794,36 @@ impl ConfigInner {
         // that we have consistent values regardless of the
         // operating system that we're running tests on
         config.dpi.replace(96.0);
-        self.config = Arc::new(config);
-        self.error.take();
-        self.generation += 1;
+        self.use_this_config(config);
     }
 }
 
 pub struct Configuration {
+    /// The one that `inner` sets
+    current: Arc<Current<ConfigHandle>>,
     inner: Mutex<ConfigInner>,
 }
 
 impl Configuration {
     pub fn new() -> Self {
+        let inner = ConfigInner::new();
         Self {
-            inner: Mutex::new(ConfigInner::new()),
+            current: Arc::clone(&inner.current),
+            inner: Mutex::new(inner),
         }
     }
 
     /// Returns the effective configuration.
+    ///
+    /// The main thread waits for a reload that is in progress; any other thread
+    /// gets the configuration that is there.  Code on the main thread reads the
+    /// configuration and then takes the lua context, or subscribes to reloads.
+    /// Without the wait the reload could end between the two, and that code
+    /// would have a newer lua context than configuration, or miss the reload.
     pub fn get(&self) -> ConfigHandle {
+        if !IS_MAIN_THREAD.with(Cell::get) {
+            return self.current.get();
+        }
         let inner = self.inner.lock().unwrap();
         ConfigHandle {
             config: Arc::clone(&inner.config),
