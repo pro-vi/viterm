@@ -8,6 +8,8 @@
 //! shown over the tab that was active when it was shown, and activating any
 //! tab hides it.
 
+#[cfg(target_os = "macos")]
+use super::command_drawer::CommandDrawerState;
 use super::{TermWindow, TermWindowNotif};
 use ::window::WindowOps;
 use anyhow::{anyhow, Context};
@@ -65,6 +67,17 @@ impl Drop for StartedPane {
     }
 }
 
+/// The overlay's command counts whether it is shown or hidden: a key started
+/// it, and only a key starts it again.
+#[cfg(target_os = "macos")]
+fn loses_commands(
+    overlay: &CommandOverlayState,
+    drawer: &CommandDrawerState,
+    has_strip: bool,
+) -> bool {
+    overlay.pane.is_some() || drawer.is_lost_with_window(has_strip)
+}
+
 impl TermWindow {
     fn current_tab_id(&self) -> Option<TabId> {
         Mux::get()
@@ -94,6 +107,17 @@ impl TermWindow {
         }
         let both = [self.command_overlay.pane(), self.command_drawer.pane()];
         Ok(both.iter().flatten().copied().collect())
+    }
+
+    /// True if ending this window's process would end a command that the next
+    /// window does not start by itself.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_commands_to_lose(&self) -> bool {
+        loses_commands(
+            &self.command_overlay,
+            &self.command_drawer,
+            self.config.command_drawer_strip.is_some(),
+        )
     }
 
     pub(crate) fn command_search_history(
@@ -276,4 +300,32 @@ pub(super) async fn start_command(
         .context("spawn_pane")?;
     pane.set_config(term_config);
     Ok(pane)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod test {
+    use super::*;
+    use mux::termwiztermtab::allocate;
+
+    #[test]
+    fn a_reopen_waits_for_every_command_but_that_of_a_closed_strip() {
+        Mux::set_mux(&Arc::new(Mux::new(None)));
+        let pane = || allocate(TerminalSize::default(), Arc::new(TermConfig::new())).1;
+        let overlay = |shown_on_tab| CommandOverlayState {
+            pane: Some(pane()),
+            shown_on_tab,
+            ..Default::default()
+        };
+        let none = CommandOverlayState::default();
+        let closed = CommandDrawerState::holding(pane(), false);
+        let open = CommandDrawerState::holding(pane(), true);
+
+        assert!(!loses_commands(&none, &Default::default(), true));
+        assert!(!loses_commands(&none, &closed, true), "closed strip");
+        assert!(loses_commands(&none, &open, true), "open drawer");
+        assert!(loses_commands(&none, &closed, false), "drawer of no strip");
+        let (shown, hidden) = (overlay(Some(1)), overlay(None));
+        assert!(loses_commands(&shown, &closed, true), "shown overlay");
+        assert!(loses_commands(&hidden, &closed, true), "hidden overlay");
+    }
 }

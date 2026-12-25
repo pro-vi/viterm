@@ -1353,8 +1353,7 @@ impl WindowHost {
                 && self.boundary().is_ok()
                 && self.views.values().all(|view| {
                     view.term.upgrade().is_some_and(|term| {
-                        term.try_borrow()
-                            .is_ok_and(|tw| tw.resident_commands().is_ok_and(|c| c.is_empty()))
+                        term.try_borrow().is_ok_and(|tw| !tw.has_commands_to_lose())
                     })
                 }),
         );

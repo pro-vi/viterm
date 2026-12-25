@@ -45,6 +45,22 @@ impl CommandDrawerState {
     pub(super) fn is_starting(&self) -> bool {
         self.starting
     }
+
+    /// The strip's command starts with every window. The drawer's is lost with
+    /// this one if there is no strip, or while the drawer is shown and in use.
+    #[cfg(target_os = "macos")]
+    pub(super) fn is_lost_with_window(&self, has_strip: bool) -> bool {
+        self.pane.is_some() && (self.shown || !has_strip)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn holding(pane: Arc<dyn Pane>, shown: bool) -> Self {
+        Self {
+            pane: Some(pane),
+            shown,
+            ..Default::default()
+        }
+    }
 }
 
 /// The size of a drawer `cols` wide in a tab area of size `area`.
