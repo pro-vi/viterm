@@ -267,6 +267,9 @@ async fn update_remote_workspace(
 }
 
 fn mux_notify_client_domain(local_domain_id: DomainId, notif: MuxNotification) -> bool {
+    if crate::passive::is_passive() {
+        return true;
+    }
     let mux = Mux::get();
     let domain = match mux.get_domain(local_domain_id) {
         Some(domain) => domain,
@@ -443,6 +446,43 @@ impl ClientDomain {
         inner.local_to_remote_tab(local_tab_id)
     }
 
+    /// Leave passive attach mode and explicitly reconcile every active layout
+    /// pane belonging to this domain against its server-observed size. Returns
+    /// `true` only to the single caller that won the promotion transition.
+    pub fn promote_from_passive(&self) -> bool {
+        if !crate::passive::begin_promote() {
+            return false;
+        }
+        struct PromoteGuard;
+        impl Drop for PromoteGuard {
+            fn drop(&mut self) {
+                crate::passive::finish_promote();
+            }
+        }
+        let _guard = PromoteGuard;
+        let mut panes_to_reconcile = vec![];
+        if let Some(mux) = Mux::try_get() {
+            let domain_id = self.domain_id();
+            for window_id in mux.iter_windows() {
+                if let Some(window) = mux.get_window(window_id) {
+                    for tab in window.iter_tabs() {
+                        for pos in tab.iter_panes() {
+                            if pos.pane.domain_id() == domain_id {
+                                panes_to_reconcile.push(Arc::clone(&pos.pane));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for pane in panes_to_reconcile {
+            if let Some(client_pane) = pane.downcast_ref::<ClientPane>() {
+                client_pane.reconcile_after_promotion();
+            }
+        }
+        true
+    }
+
     pub fn get_client_inner_for_domain(domain_id: DomainId) -> anyhow::Result<Arc<ClientInner>> {
         let mux = Mux::get();
         let domain = mux
@@ -577,10 +617,12 @@ impl ClientDomain {
 
                 log::debug!("domain: {} tree: {:#?}", inner.local_domain_id, tabroot);
                 let mut workspace = None;
-                tab.sync_with_pane_tree(root_size, tabroot, |entry| {
+                let mut reported_sizes = vec![];
+                let topology_changed = tab.sync_with_pane_tree(root_size, tabroot, |entry| {
                     workspace.replace(entry.workspace.clone());
                     remote_panes_to_forget.remove(&entry.pane_id);
-                    if let Some(pane_id) = inner.remote_to_local_pane_id(entry.pane_id) {
+                    let reported_size = entry.size;
+                    let pane = if let Some(pane_id) = inner.remote_to_local_pane_id(entry.pane_id) {
                         match mux.get_pane(pane_id) {
                             Some(pane) => pane,
                             None => {
@@ -615,8 +657,42 @@ impl ClientDomain {
                         );
                         mux.add_pane(&pane).expect("failed to add pane to mux");
                         pane
-                    }
+                    };
+                    reported_sizes.push((Arc::clone(&pane), reported_size));
+                    pane
                 });
+                // The sizes this tab's layout gives its panes: the one
+                // pane a zoomed tab shows, and every pane otherwise. A
+                // pane the server holds at another size is answered with
+                // that layout size; a pane behind a zoom keeps the size
+                // the server reported, as the zoom resizes only the pane
+                // it shows.
+                let tab_size = tab.get_size();
+                let layout_sizes: HashMap<PaneId, TerminalSize> = tab
+                    .iter_panes()
+                    .iter()
+                    .map(|pos| {
+                        (
+                            pos.pane.pane_id(),
+                            TerminalSize {
+                                cols: pos.width,
+                                rows: pos.height,
+                                pixel_width: pos.pixel_width,
+                                pixel_height: pos.pixel_height,
+                                dpi: tab_size.dpi,
+                            },
+                        )
+                    })
+                    .collect();
+                for (pane, reported) in reported_sizes {
+                    if let Some(pane) = pane.downcast_ref::<ClientPane>() {
+                        match layout_sizes.get(&pane.pane_id()) {
+                            Some(size) => pane.reconcile_server_size(reported, *size),
+                            None if topology_changed => pane.adopt_server_size(reported),
+                            None => {}
+                        }
+                    }
+                }
 
                 if let Some(local_window_id) = inner.remote_to_local_window(remote_window_id) {
                     let mut window = mux

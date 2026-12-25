@@ -48,7 +48,129 @@ pub struct ClientPane {
     user_vars: Mutex<HashMap<String, String>>,
     config: Mutex<Option<Arc<dyn TerminalConfiguration>>>,
     unseen_output: Mutex<bool>,
+    /// Set while this pane applies a focus from the server's `PaneFocused`
+    /// announcement.
+    applying_server_focus: Mutex<bool>,
+    /// This pane's `RequestedSize`. The render dimensions are no guide: the
+    /// server's render updates overwrite them, so they can hold a size the
+    /// server reported after this client had already asked for another.
+    requested_size: Arc<Mutex<RequestedSize>>,
+    /// Latest layout size applied locally while passive attach suppressed
+    /// outgoing `Resize` RPCs. Reconciled against `requested_size` once on
+    /// promotion.
+    desired_passive_size: Mutex<Option<TerminalSize>>,
     progress: Mutex<Progress>,
+}
+
+fn same_size(a: TerminalSize, b: TerminalSize) -> bool {
+    a.cols == b.cols
+        && a.rows == b.rows
+        && a.pixel_width == b.pixel_width
+        && a.pixel_height == b.pixel_height
+}
+
+/// What this client has asked the server for, what of that is still
+/// unanswered, and what the server was last seen holding instead. A size
+/// the server reports while a request is unanswered may predate that
+/// request, so it arms nothing; the answer to a `Resize` request is what
+/// marks the request applied. A report at odds with the layout arms one
+/// more ask: a resync answers it at most once against that reported
+/// size, until this client asks for a different size, the server reports
+/// a different one, or a size is taken as the pane's own, so two clients
+/// holding a pane at different sizes cannot resize each other forever.
+/// The arm itself is spent only by a layout resize or by a report that
+/// matches, so a pane overruled after its one answer is still put right
+/// by the next resize of its tab, which needs an event of this client's
+/// own and cannot take part in a loop between clients.
+#[derive(Debug)]
+struct RequestedSize {
+    requested: TerminalSize,
+    in_flight: usize,
+    diverged: Option<TerminalSize>,
+    reasserted: Option<(TerminalSize, TerminalSize)>,
+}
+
+impl RequestedSize {
+    fn new(size: TerminalSize) -> Self {
+        Self {
+            requested: size,
+            in_flight: 0,
+            diverged: None,
+            reasserted: None,
+        }
+    }
+
+    fn adopt(&mut self, size: TerminalSize) {
+        self.requested = size;
+        self.diverged = None;
+        self.reasserted = None;
+    }
+
+    /// Records a size the server reports for a pane whose own size here
+    /// is `size`. A report that matches needs no answer, and the server
+    /// already holds that size, so it becomes the requested one without
+    /// anything being sent. A report taken while a request is unanswered
+    /// is dropped: it may have been produced before the server applied
+    /// that request.
+    fn note_server_size(&mut self, reported: TerminalSize, size: TerminalSize) {
+        if same_size(reported, size) {
+            self.requested = size;
+            self.diverged = None;
+        } else if self.in_flight == 0 {
+            self.diverged = Some(reported);
+        }
+    }
+
+    /// The size to send for a pane that should be `size`, if any. This is
+    /// the layout asking, so a size it already asked for is sent again
+    /// when the server was seen holding another size; that ask spends
+    /// the arm a report left.
+    fn size_to_send(&mut self, size: TerminalSize) -> Option<TerminalSize> {
+        if !same_size(size, self.requested) {
+            self.requested = size;
+            self.diverged = None;
+            self.reasserted = None;
+            self.in_flight += 1;
+            return Some(size);
+        }
+        if self.in_flight > 0 {
+            return None;
+        }
+        let reported = self.diverged.take()?;
+        self.reasserted = Some((reported, size));
+        self.in_flight += 1;
+        Some(size)
+    }
+
+    /// Answers a reported size with the pane's own size: the size to
+    /// send, if any. The reported size itself is never sent. One answer
+    /// is given against a reported size; the arm stays, so if another
+    /// size takes the pane back, a later layout resize still asks again.
+    fn reconcile_server_size(
+        &mut self,
+        reported: TerminalSize,
+        size: TerminalSize,
+    ) -> Option<TerminalSize> {
+        self.note_server_size(reported, size);
+        if same_size(reported, size) || self.in_flight > 0 {
+            return None;
+        }
+        if !same_size(size, self.requested) {
+            return self.size_to_send(size);
+        }
+        if self.reasserted.map_or(false, |(against, wanted)| {
+            same_size(against, reported) && same_size(wanted, size)
+        }) {
+            return None;
+        }
+        self.reasserted = Some((reported, size));
+        self.in_flight += 1;
+        Some(size)
+    }
+
+    fn request_completed(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
 }
 
 impl ClientPane {
@@ -97,21 +219,23 @@ impl ClientPane {
         let config = configuration();
         let palette: ColorPalette = config.resolved_palette.clone().into();
 
-        // Advise the server of our palette preference
-        promise::spawn::spawn({
-            let palette = palette.clone();
-            let client = Arc::clone(client);
-            async move {
-                client
-                    .client
-                    .set_configured_palette_for_pane(SetPalette {
-                        pane_id: remote_pane_id,
-                        palette,
-                    })
-                    .await
-            }
-        })
-        .detach();
+        // Advise the server of our palette preference unless attaching passively
+        if !crate::passive::is_passive() {
+            promise::spawn::spawn({
+                let palette = palette.clone();
+                let client = Arc::clone(client);
+                async move {
+                    client
+                        .client
+                        .set_configured_palette_for_pane(SetPalette {
+                            pane_id: remote_pane_id,
+                            palette,
+                        })
+                        .await
+                }
+            })
+            .detach();
+        }
 
         Self {
             client: Arc::clone(client),
@@ -128,10 +252,123 @@ impl ClientPane {
             mouse_grabbed: Mutex::new(false),
             ignore_next_kill: Mutex::new(false),
             unseen_output: Mutex::new(false),
+            applying_server_focus: Mutex::new(false),
+            requested_size: Arc::new(Mutex::new(RequestedSize::new(size))),
+            desired_passive_size: Mutex::new(None),
             user_vars: Mutex::new(HashMap::new()),
             config: Mutex::new(None),
             progress: Mutex::new(Progress::default()),
         }
+    }
+
+    /// Takes a size the server reported as this pane's size, for a pane whose
+    /// tab took the server's pane tree. Nothing is sent: the server already
+    /// has this size.
+    pub fn adopt_server_size(&self, size: TerminalSize) {
+        self.requested_size.lock().adopt(size);
+        *self.desired_passive_size.lock() = None;
+        let render = self.renderable.lock();
+        let mut inner = render.inner.borrow_mut();
+        if inner.dimensions.cols != size.cols as usize
+            || inner.dimensions.viewport_rows != size.rows as usize
+            || inner.dimensions.pixel_width != size.pixel_width
+            || inner.dimensions.pixel_height != size.pixel_height
+        {
+            inner.dimensions.cols = size.cols as usize;
+            inner.dimensions.viewport_rows = size.rows as usize;
+            inner.dimensions.pixel_width = size.pixel_width;
+            inner.dimensions.pixel_height = size.pixel_height;
+            inner.make_all_stale();
+        }
+    }
+
+    /// Gives the panes of this pane's tab their layout sizes again, as a
+    /// resize of the tab to its own size does. A focus made here means this
+    /// client is the one in use, so a pane the server was seen holding at
+    /// another client's size asks for this client's size once more; a pane
+    /// the server already holds at its layout size sends nothing.
+    ///
+    /// Runs later on the main thread: `Tab::set_active_pane` and
+    /// `Tab::set_active_idx` call `focus_changed` with the tab locked, and
+    /// finding the tab locks every tab.
+    fn reapply_tab_size(&self) {
+        let local_pane_id = self.local_pane_id;
+        promise::spawn::spawn_into_main_thread(async move {
+            let tab = Mux::try_get().and_then(|mux| {
+                mux.resolve_pane_id(local_pane_id)
+                    .and_then(|(_, _, tab_id)| mux.get_tab(tab_id))
+            });
+            if let Some(tab) = tab {
+                tab.resize(tab.get_size());
+            }
+        })
+        .detach();
+    }
+
+    /// Answers a size the server reported for this pane with the size
+    /// this client's layout gives it, when the two differ and no request
+    /// for this pane is still unanswered. Only the layout size is sent.
+    pub fn reconcile_server_size(&self, reported: TerminalSize, size: TerminalSize) {
+        if crate::passive::is_passive() {
+            self.requested_size.lock().adopt(reported);
+            *self.desired_passive_size.lock() = Some(size);
+            return;
+        }
+        let to_send = self
+            .requested_size
+            .lock()
+            .reconcile_server_size(reported, size);
+        if let Some(size) = to_send {
+            self.dispatch_resize(size);
+        }
+    }
+
+    /// Explicitly reconcile any deferred local layout size against the
+    /// authoritative server-observed size when leaving passive attach.
+    /// Sends nothing if the final layout already matches the server, or
+    /// exactly one final `Resize` RPC if it differs.
+    pub fn reconcile_after_promotion(&self) {
+        let desired = self.desired_passive_size.lock().take();
+        if let Some(size) = desired {
+            let to_send = self.requested_size.lock().size_to_send(size);
+            if let Some(size) = to_send {
+                self.dispatch_resize(size);
+            }
+        }
+    }
+
+    /// Sends a size the caller has already decided on: the render
+    /// dimensions take it, and the request counts as answered when the
+    /// server responds to it, whether it applied the size or answered
+    /// with an error.
+    fn dispatch_resize(&self, size: TerminalSize) {
+        let render = self.renderable.lock();
+        let mut inner = render.inner.borrow_mut();
+        inner.dimensions.cols = size.cols as usize;
+        inner.dimensions.viewport_rows = size.rows as usize;
+        inner.dimensions.pixel_width = size.pixel_width;
+        inner.dimensions.pixel_height = size.pixel_height;
+
+        // Invalidate any cached rows on a resize
+        inner.make_all_stale();
+
+        let client = Arc::clone(&self.client);
+        let requested_size = Arc::clone(&self.requested_size);
+        let remote_pane_id = self.remote_pane_id;
+        let remote_tab_id = self.remote_tab_id;
+        promise::spawn::spawn(async move {
+            let _ = client
+                .client
+                .resize(Resize {
+                    containing_tab_id: remote_tab_id,
+                    pane_id: remote_pane_id,
+                    size,
+                })
+                .await;
+            requested_size.lock().request_completed();
+        })
+        .detach();
+        inner.update_last_send();
     }
 
     pub async fn process_unilateral(&self, pdu: Pdu) -> anyhow::Result<()> {
@@ -236,7 +473,10 @@ impl ClientPane {
                 }
 
                 let mux = Mux::get();
-                if let Err(err) = mux.focus_pane_and_containing_tab(self.local_pane_id) {
+                *self.applying_server_focus.lock() = true;
+                let applied = mux.focus_pane_and_containing_tab(self.local_pane_id);
+                *self.applying_server_focus.lock() = false;
+                if let Err(err) = applied {
                     log::error!("Error reconciling remote PaneFocused notification: {err:#}");
                 }
             }
@@ -261,6 +501,13 @@ impl ClientPane {
     }
 }
 
+/// Whether to tell the server that `pane` has the focus. Painting a window
+/// asks as well as a change of focus, and a client that is attaching
+/// passively would move the tab of the one still in use.
+fn announces_focus(passive: bool, announced: Option<PaneId>, pane: PaneId) -> bool {
+    !passive && announced != Some(pane)
+}
+
 #[async_trait(?Send)]
 impl Pane for ClientPane {
     fn pane_id(&self) -> PaneId {
@@ -279,6 +526,14 @@ impl Pane for ClientPane {
         map.insert(
             Value::String("since_last_response_ms".to_string()),
             Value::U64(inner.last_recv_time.elapsed().as_millis() as u64),
+        );
+        map.insert(
+            Value::String("viewport_ready".to_string()),
+            Value::Bool(inner.viewport_ready()),
+        );
+        map.insert(
+            Value::String("layout_generation".to_string()),
+            Value::U64(inner.layout_generation()),
         );
 
         Value::Object(map.into())
@@ -396,40 +651,28 @@ impl Pane for ClientPane {
     }
 
     fn resize(&self, size: TerminalSize) -> anyhow::Result<()> {
-        let render = self.renderable.lock();
-        let mut inner = render.inner.borrow_mut();
-
-        let cols = size.cols as usize;
-        let rows = size.rows as usize;
-
-        if inner.dimensions.cols != cols
-            || inner.dimensions.viewport_rows != rows
-            || inner.dimensions.pixel_width != size.pixel_width
-            || inner.dimensions.pixel_height != size.pixel_height
-        {
-            inner.dimensions.cols = cols;
-            inner.dimensions.viewport_rows = rows;
-            inner.dimensions.pixel_width = size.pixel_width;
-            inner.dimensions.pixel_height = size.pixel_height;
-
-            // Invalidate any cached rows on a resize
-            inner.make_all_stale();
-
-            let client = Arc::clone(&self.client);
-            let remote_pane_id = self.remote_pane_id;
-            let remote_tab_id = self.remote_tab_id;
-            promise::spawn::spawn(async move {
-                client
-                    .client
-                    .resize(Resize {
-                        containing_tab_id: remote_tab_id,
-                        pane_id: remote_pane_id,
-                        size,
-                    })
-                    .await
-            })
-            .detach();
-            inner.update_last_send();
+        if crate::passive::is_passive() {
+            let prev_desired = self.desired_passive_size.lock().replace(size);
+            let render = self.renderable.lock();
+            let mut inner = render.inner.borrow_mut();
+            if prev_desired != Some(size)
+                || inner.dimensions.cols != size.cols as usize
+                || inner.dimensions.viewport_rows != size.rows as usize
+                || inner.dimensions.pixel_width != size.pixel_width
+                || inner.dimensions.pixel_height != size.pixel_height
+            {
+                inner.dimensions.cols = size.cols as usize;
+                inner.dimensions.viewport_rows = size.rows as usize;
+                inner.dimensions.pixel_width = size.pixel_width;
+                inner.dimensions.pixel_height = size.pixel_height;
+                inner.make_all_stale();
+            }
+            return Ok(());
+        }
+        // Released before the render lock in `dispatch_resize` is taken.
+        let to_send = self.requested_size.lock().size_to_send(size);
+        if let Some(size) = to_send {
+            self.dispatch_resize(size);
         }
         Ok(())
     }
@@ -564,9 +807,17 @@ impl Pane for ClientPane {
     }
 
     fn focus_changed(&self, focused: bool) {
+        if crate::passive::is_passive() {
+            return;
+        }
         if focused {
             self.advise_focus();
             *self.unseen_output.lock() = false;
+            // A focus applied from the server's announcement does not show
+            // that this client is the one in use; a focus made here does.
+            if !*self.applying_server_focus.lock() {
+                self.reapply_tab_size();
+            }
         }
     }
 
@@ -587,7 +838,11 @@ impl Pane for ClientPane {
 
     fn advise_focus(&self) {
         let mut focused_pane = self.client.focused_remote_pane_id.lock().unwrap();
-        if *focused_pane != Some(self.remote_pane_id) {
+        if announces_focus(
+            crate::passive::is_passive(),
+            *focused_pane,
+            self.remote_pane_id,
+        ) {
             focused_pane.replace(self.remote_pane_id);
             let client = Arc::clone(&self.client);
             let remote_pane_id = self.remote_pane_id;
@@ -629,19 +884,21 @@ impl Pane for ClientPane {
         }
         *self.configured_palette.lock() = palette.clone();
 
-        // and now send the color palette to the server
-        let client = Arc::clone(&self.client);
-        let remote_pane_id = self.remote_pane_id;
-        promise::spawn::spawn(async move {
-            client
-                .client
-                .set_configured_palette_for_pane(SetPalette {
-                    pane_id: remote_pane_id,
-                    palette,
-                })
-                .await
-        })
-        .detach();
+        // Send the color palette to the server unless attaching passively
+        if !crate::passive::is_passive() {
+            let client = Arc::clone(&self.client);
+            let remote_pane_id = self.remote_pane_id;
+            promise::spawn::spawn(async move {
+                client
+                    .client
+                    .set_configured_palette_for_pane(SetPalette {
+                        pane_id: remote_pane_id,
+                        palette,
+                    })
+                    .await
+            })
+            .detach();
+        }
         self.config.lock().replace(config);
     }
 
@@ -667,5 +924,146 @@ impl std::io::Write for PaneWriter {
 
     fn flush(&mut self) -> Result<(), std::io::Error> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn term_size(cols: usize, rows: usize) -> TerminalSize {
+        TerminalSize {
+            rows,
+            cols,
+            pixel_width: cols * 10,
+            pixel_height: rows * 25,
+            dpi: 96,
+        }
+    }
+
+    #[test]
+    fn a_size_already_asked_for_is_sent_again_after_a_different_report() {
+        let own = term_size(80, 25);
+        let mut size = RequestedSize::new(own);
+        assert_eq!(size.size_to_send(own), None, "nothing new to ask for");
+        size.note_server_size(term_size(80, 30), own);
+        assert_eq!(size.size_to_send(own), Some(own), "the server holds 30");
+        size.request_completed();
+        assert_eq!(size.size_to_send(own), None, "already answered once");
+        size.adopt(own);
+        size.note_server_size(term_size(80, 30), own);
+        assert_eq!(
+            size.size_to_send(own),
+            Some(own),
+            "a size taken as the pane's own starts a new answer"
+        );
+    }
+
+    #[test]
+    fn a_report_from_before_the_latest_request_arms_no_resend() {
+        let mut size = RequestedSize::new(term_size(80, 25));
+        let latest = term_size(80, 26);
+        assert_eq!(size.size_to_send(latest), Some(latest));
+        // The server reports the size it held before it applied the
+        // request above, which is still unanswered.
+        size.note_server_size(term_size(80, 30), latest);
+        assert_eq!(size.size_to_send(latest), None, "the request is unanswered");
+        size.request_completed();
+        assert_eq!(
+            size.size_to_send(latest),
+            None,
+            "the report predates the request, so it is not a divergence"
+        );
+    }
+
+    #[test]
+    fn two_clients_at_different_sizes_settle() {
+        let mut server = term_size(80, 30);
+        let mut one = RequestedSize::new(term_size(80, 25));
+        let mut two = RequestedSize::new(term_size(80, 30));
+        let mut sent = 0;
+        for _ in 0..10 {
+            for (client, own) in [(&mut one, term_size(80, 25)), (&mut two, term_size(80, 30))] {
+                if let Some(size) = client.reconcile_server_size(server, own) {
+                    sent += 1;
+                    server = size;
+                    client.request_completed();
+                }
+            }
+        }
+        assert_eq!(sent, 2, "one answer from each client, then neither");
+        assert_eq!(server, term_size(80, 30));
+        // The client that lost is still armed, so a resize of its own
+        // asks once more; a report that then matches ends it.
+        assert_eq!(one.size_to_send(term_size(80, 25)), Some(term_size(80, 25)));
+        one.request_completed();
+        assert_eq!(
+            one.reconcile_server_size(term_size(80, 25), term_size(80, 25)),
+            None
+        );
+        assert_eq!(one.size_to_send(term_size(80, 25)), None);
+    }
+
+    #[test]
+    fn a_report_that_matches_the_layout_size_is_not_sent_back() {
+        let mut size = RequestedSize::new(term_size(80, 25));
+        let split = term_size(39, 25);
+        assert_eq!(size.reconcile_server_size(split, split), None);
+        assert_eq!(
+            size.size_to_send(split),
+            None,
+            "the server already holds the split size"
+        );
+    }
+
+    #[test]
+    fn a_new_layout_size_is_sent_after_a_topology_change() {
+        // A pane that filled its tab is split; the server holds its
+        // share at another tab size, this layout gives it a smaller one.
+        let mut size = RequestedSize::new(term_size(80, 25));
+        let own = term_size(39, 25);
+        assert_eq!(
+            size.reconcile_server_size(term_size(49, 30), own),
+            Some(own),
+            "the layout size, not the reported one"
+        );
+    }
+
+    #[test]
+    fn a_passive_client_keeps_its_focus_to_itself() {
+        assert!(!announces_focus(true, None, 1));
+        // Nothing was recorded as announced, so the first paint after the
+        // promotion tells the server.
+        assert!(announces_focus(false, None, 1));
+        assert!(!announces_focus(false, Some(1), 1));
+        assert!(announces_focus(false, Some(2), 1));
+    }
+
+    #[test]
+    fn passive_promotion_sends_nothing_when_final_layout_matches_server() {
+        let server_fs = term_size(244, 65);
+        let mut size = RequestedSize::new(server_fs);
+        // Intermediate non-fullscreen sizes were recorded locally only and
+        // never mutated `RequestedSize`; promotion checks only the final size.
+        let desired = Some(server_fs);
+        assert_eq!(
+            desired.and_then(|d| size.size_to_send(d)),
+            None,
+            "final layout matches server size so promotion sends zero resizes"
+        );
+    }
+
+    #[test]
+    fn passive_promotion_sends_single_resize_when_final_layout_differs() {
+        let server_initial = term_size(120, 40);
+        let mut size = RequestedSize::new(server_initial);
+        let final_fs = term_size(244, 65);
+        // Server reported another size while candidate was passive.
+        size.adopt(term_size(200, 50));
+        assert_eq!(
+            size.size_to_send(final_fs),
+            Some(final_fs),
+            "promotion must send the single final desired size when it differs from server"
+        );
     }
 }
