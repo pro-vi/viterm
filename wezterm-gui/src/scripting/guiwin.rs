@@ -95,6 +95,10 @@ impl UserData for GuiWin {
                         if let Some(conn) = Connection::get() {
                             conn.promote_to_regular_application();
                         }
+                        // Painting a focused window announces its pane.
+                        for win in crate::frontend::front_end().gui_windows() {
+                            win.window.invalidate();
+                        }
                     }
                     return Ok(promoted);
                 }
