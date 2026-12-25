@@ -318,7 +318,7 @@ def strip_checks():
     click_cell(20, 4, "drawer")
     check("a click in it is at the cell under it, over the tab", pressed("drawer", "20;4"))
     # Column 28 of the tab is right of the drawer, and is a column that the drawer has as well.
-    out("osascript", "-l", "JavaScript", HERE + "/wheel.js", *cell_at(28, 6, "tab"))
+    check("the pointer is moved beside it", out("osascript", "-l", "JavaScript", HERE + "/wheel.js", *cell_at(28, 6, "tab")).strip(), "")
     turns = lambda who: re.findall(r"\[<6[45];(\d+;\d+)M", " ".join(log(who, "read")))
     until(lambda: any(turns(k) for k in ("tab1", "tab2", "drawer")), 20)
     check("the wheel beside it turns the tab, at the cell under it", (set(turns("tab1")), turns("drawer")), ({"28;6"}, []))
@@ -392,8 +392,9 @@ def strip_checks():
     check("one that cannot start leaves the strip empty and says so in the log", len([l for l in errors() if "did not start" in l]), 1)
     # The key shows why, and the message does not stay when it is hidden.
     step("toggle")
-    shot("9-why")
     check("... which the key shows", until(lambda: state()["shown"], 20))
+    time.sleep(1)
+    shot("9-why")
     step("toggle")
     strip_program(other)
     until(lambda: len(log("drawer", "start")) == 5, 30)
