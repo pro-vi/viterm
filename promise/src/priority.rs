@@ -221,8 +221,8 @@ mod macos {
     /// so that it starts on the next one at once.  When the thread has used 5 ms of
     /// CPU time in a period of 100 ms, the next [`before_work`](Self::before_work)
     /// lowers it, until one that comes after that period.  The kernel sets no such
-    /// limit (macOS 26.7.1).  The thread is ordinary unless `set_app_role(true)` is in
-    /// effect.
+    /// limit (macOS 26.7.1).  The thread is raised only while `set_app_role(true)` is in
+    /// effect and its CPU time can be read.
     #[derive(Default)]
     pub struct BoundedRaise {
         raised: bool,
@@ -231,7 +231,8 @@ mod macos {
     }
 
     impl BoundedRaise {
-        /// Call this on the thread before each piece of work.
+        /// Call this on the thread before each piece of work.  It must not panic: that
+        /// would end the thread, and with it all later work.
         pub fn before_work(&mut self) -> anyhow::Result<()> {
             let raise = APP_ROLE.load(Ordering::Relaxed)
                 && self.is_within_bounds(Instant::now(), this_thread_cpu());
@@ -246,11 +247,17 @@ mod macos {
             Ok(())
         }
 
-        pub(super) fn is_within_bounds(&mut self, now: Instant, cpu: Duration) -> bool {
+        /// `cpu` is the CPU time of the thread, or `None` if it could not be read.
+        pub(super) fn is_within_bounds(&mut self, now: Instant, cpu: Option<Duration>) -> bool {
             const PERIOD: Duration = Duration::from_millis(100);
             const CPU_TIME: Duration = Duration::from_millis(5);
+            let Some(cpu) = cpu else {
+                return false;
+            };
             match self.period {
-                Some((began, cpu_then)) if now < began + PERIOD => cpu - cpu_then < CPU_TIME,
+                Some((began, cpu_then)) if now.saturating_duration_since(began) < PERIOD => cpu
+                    .checked_sub(cpu_then)
+                    .map_or(false, |used| used < CPU_TIME),
                 _ => {
                     self.period = Some((now, cpu));
                     true
@@ -259,10 +266,12 @@ mod macos {
         }
     }
 
-    fn this_thread_cpu() -> Duration {
+    fn this_thread_cpu() -> Option<Duration> {
         let mut time: libc::timespec = unsafe { std::mem::zeroed() };
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
-        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) } != 0 {
+            return None;
+        }
+        Some(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
     }
 }
 
@@ -438,7 +447,7 @@ mod tests {
             (150, 510, true),
             (199, 511, false),
         ] {
-            let found = raise.is_within_bounds(start + ms(at), ms(cpu));
+            let found = raise.is_within_bounds(start + ms(at), Some(ms(cpu)));
             assert_eq!(found, within, "at {} ms", at);
         }
 
@@ -469,6 +478,19 @@ mod tests {
                 assert_eq!(kernel_class(this_thread()), USER_INTERACTIVE);
             },
         );
+    }
+
+    #[test]
+    fn a_thread_with_an_unknown_cpu_time_is_not_raised() {
+        let now = Instant::now();
+        let ms = |n| Some(Duration::from_millis(n));
+        let mut raise = BoundedRaise::default();
+        assert!(!raise.is_within_bounds(now, None));
+        assert!(raise.is_within_bounds(now, ms(500)));
+        assert!(!raise.is_within_bounds(now, ms(499)), "lower than before");
+        assert!(!raise.is_within_bounds(now, None));
+        assert!(raise.is_within_bounds(now, ms(504)));
+        assert!(!raise.is_within_bounds(now, ms(505)), "5 ms used in all");
     }
 
     /// Calls `f` on the thread that takes the wake of a timer.  Keep the timer
