@@ -1,3 +1,4 @@
+use crate::termwindow::command_drawer::is_raised;
 use crate::termwindow::{RenderFrame, TermWindowNotif};
 use ::window::bitmaps::atlas::OutOfTextureSpace;
 use ::window::WindowOps;
@@ -277,7 +278,8 @@ impl crate::TermWindow {
 
         if paint_terminal_background {
             // Regular window background color
-            let background = if panes.len() == 1 {
+            let beneath = (0..panes.len()).filter(|idx| !is_raised(&panes, *idx));
+            let background = if beneath.count() == 1 {
                 // If we're the only pane, use the pane's palette
                 // to draw the padding background
                 panes[0].pane.palette().background
@@ -305,17 +307,31 @@ impl crate::TermWindow {
         // focused pane: the covered tab's pane keeps that, and gets no focus
         // events from being covered.
         let command_overlay_on_top = live && self.command_overlay_on_top().is_some();
-        for pos in panes {
+        for (idx, pos) in panes.iter().enumerate() {
             if live && pos.is_active {
-                self.update_text_cursor(&pos);
+                self.update_text_cursor(pos);
                 if focused && !self.pane_unfocused_by_modal() {
-                    pos.pane.advise_focus();
+                    let in_view = self.pane_in_view(&pos.pane);
+                    in_view.advise_focus();
                     if !command_overlay_on_top {
-                        mux::Mux::get().record_focus_for_current_identity(pos.pane.pane_id());
+                        mux::Mux::get().record_focus_for_current_identity(in_view.pane_id());
                     }
                 }
             }
-            self.paint_pane(&pos, &mut layers).context("paint_pane")?;
+            if is_raised(&panes, idx) {
+                // Text is drawn above every background of the same layer, so
+                // a pane that covers another needs a layer of its own.
+                let layer = self
+                    .render_state
+                    .as_ref()
+                    .unwrap()
+                    .layer_for_zindex(1)
+                    .context("layer_for_zindex(1)")?;
+                self.paint_pane(pos, &mut layer.quad_allocator(), true)
+            } else {
+                self.paint_pane(pos, &mut layers, false)
+            }
+            .context("paint_pane")?;
         }
 
         if let Some(pane) = active {

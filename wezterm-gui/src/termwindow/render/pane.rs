@@ -16,6 +16,7 @@ use mux::renderable::{RenderableDimensions, StableCursorPosition};
 use mux::tab::PositionedPane;
 use ordered_float::NotNan;
 use std::time::Instant;
+use termwiz::surface::CursorVisibility;
 use wezterm_term::color::{ColorAttribute, ColorPalette};
 use wezterm_term::{Line, StableRowIndex};
 use window::color::LinearRgba;
@@ -33,6 +34,7 @@ impl crate::TermWindow {
         &mut self,
         pos: &PositionedPane,
         layers: &mut TripleLayerQuadAllocator,
+        raised: bool,
     ) -> anyhow::Result<()> {
         if self.config.use_box_model_render {
             return self.paint_pane_box_model(pos);
@@ -60,7 +62,13 @@ impl crate::TermWindow {
         let config = self.config.clone();
         let palette = pos.pane.palette();
 
-        let (padding_left, padding_top) = self.padding_left_top();
+        let (mut padding_left, padding_top) = self.padding_left_top();
+        let mut area_cols = self.terminal_size.cols as usize;
+        if raised {
+            padding_left -= self.command_drawer_offset();
+            area_cols = self.command_drawer_area().cols;
+        }
+        let in_strip = raised && !pos.is_active;
 
         let tab_bar_height = if self.show_tab_bar {
             self.tab_bar_pixel_height()
@@ -77,7 +85,11 @@ impl crate::TermWindow {
         let border = self.get_os_border();
         let top_pixel_y = top_bar_height + padding_top + border.top.get() as f32;
 
-        let cursor = pos.pane.get_cursor_position();
+        let mut cursor = pos.pane.get_cursor_position();
+        if in_strip {
+            // The strip never has the keyboard.
+            cursor.visibility = CursorVisibility::Hidden;
+        }
         if pos.is_active {
             self.prev_cursor.update(&cursor);
         }
@@ -137,7 +149,9 @@ impl crate::TermWindow {
                 x,
                 y,
                 // Go all the way to the right edge if we're right-most
-                if pos.left + pos.width >= self.terminal_size.cols as usize {
+                if in_strip {
+                    self.command_drawer_strip_right_edge()
+                } else if pos.left + pos.width >= area_cols {
                     self.dimensions.pixel_width as f32 - x
                 } else {
                     (pos.width as f32 * cell_width) + width_delta
@@ -151,7 +165,40 @@ impl crate::TermWindow {
             )
         };
 
-        if self.window_background.is_empty() {
+        if raised {
+            // It hides what it covers, whatever the window's transparency,
+            // and leaves the tab bar's area alone: the bar is in a layer
+            // below this one.
+            let bottom = self.dimensions.pixel_height as f32
+                - bottom_bar_height
+                - border.bottom.get() as f32;
+            // The window's own borders stay visible.
+            let left = background_rect.min_x().max(border.left.get() as f32);
+            let right = background_rect
+                .max_x()
+                .min(self.dimensions.pixel_width as f32 - border.right.get() as f32);
+            let top = background_rect.min_y();
+            let rect = euclid::rect(
+                left,
+                top,
+                right - left,
+                background_rect.max_y().min(bottom) - top,
+            );
+            self.filled_rectangle(layers, 0, rect, palette.background.to_linear())
+                .context("filled_rectangle")?;
+            self.filled_rectangle(
+                layers,
+                2,
+                euclid::rect(
+                    rect.max_x(),
+                    rect.origin.y,
+                    self.render_metrics.underline_height as f32,
+                    rect.size.height,
+                ),
+                palette.split.to_linear(),
+            )
+            .context("filled_rectangle")?;
+        } else if self.window_background.is_empty() {
             // Per-pane, palette-specified background
 
             let mut quad = self
@@ -226,7 +273,7 @@ impl crate::TermWindow {
         // do a per-pane scrollbar.  That will require more extensive
         // changes to ScrollHit, mouse positioning, PositionedPane
         // and tab size calculation.
-        if pos.is_active && self.show_scroll_bar {
+        if pos.is_active && self.show_scroll_bar && !raised {
             let thumb_y_offset = top_bar_height as usize + border.top.get();
 
             let min_height = self.min_scroll_bar_height();
@@ -316,6 +363,7 @@ impl crate::TermWindow {
                 dims: RenderableDimensions,
                 top_pixel_y: f32,
                 left_pixel_x: f32,
+                in_strip: bool,
                 pos: &'a PositionedPane,
                 pane_id: PaneId,
                 cursor: &'a StableCursorPosition,
@@ -348,6 +396,7 @@ impl crate::TermWindow {
                 dims,
                 top_pixel_y,
                 left_pixel_x,
+                in_strip,
                 pos,
                 pane_id,
                 cursor: &cursor,
@@ -415,8 +464,10 @@ impl crate::TermWindow {
 
                     let shape_hash = self.term_window.shape_hash_for_line(line);
 
-                    let visual_active =
-                        self.pos.is_active && !self.term_window.pane_unfocused_by_modal();
+                    // The strip is not a pane that lost the keyboard, so it
+                    // is not dimmed.
+                    let visual_active = self.in_strip
+                        || (self.pos.is_active && !self.term_window.pane_unfocused_by_modal());
                     let quad_key = LineQuadCacheKey {
                         pane_id: self.pane_id,
                         password_input,

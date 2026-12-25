@@ -33,6 +33,7 @@ pub struct CommandOverlayState {
     shown_on_tab: Option<TabId>,
     /// The command is being started; a toggle meanwhile does nothing.
     starting: bool,
+    search: crate::overlay::copy::CommandSearch,
 }
 
 impl CommandOverlayState {
@@ -44,10 +45,14 @@ impl CommandOverlayState {
 /// A started pane on its way to the window. If the window is gone before it
 /// arrives, dropping this removes the pane from the mux, which ends its
 /// command; otherwise nothing would.
-struct StartedPane(Option<Arc<dyn Pane>>);
+pub(super) struct StartedPane(Option<Arc<dyn Pane>>);
 
 impl StartedPane {
-    fn take(mut self) -> Arc<dyn Pane> {
+    pub(super) fn new(pane: Arc<dyn Pane>) -> Self {
+        Self(Some(pane))
+    }
+
+    pub(super) fn take(mut self) -> Arc<dyn Pane> {
         self.0.take().expect("taken once")
     }
 }
@@ -89,6 +94,14 @@ impl TermWindow {
         Ok(self.command_overlay.pane())
     }
 
+    pub(crate) fn command_search_history(
+        &self,
+        pane: &Arc<dyn Pane>,
+    ) -> Option<crate::overlay::copy::CommandSearch> {
+        let command = self.command_overlay.pane()?;
+        Arc::ptr_eq(command, pane).then(|| Arc::clone(&self.command_overlay.search))
+    }
+
     pub fn is_command_overlay_shown(&self) -> bool {
         self.shown_command_overlay().is_some()
     }
@@ -115,6 +128,7 @@ impl TermWindow {
     /// Show the overlay, or hide it if it is shown. With no live overlay,
     /// start `spawn` in one and show it.
     pub(super) fn toggle_command_overlay(&mut self, spawn: &SpawnCommand) {
+        self.hide_command_drawer();
         if let Some(pane) = self.command_overlay.pane.clone() {
             let shown = self.is_command_overlay_shown();
             if !pane.is_dead() {
@@ -146,7 +160,7 @@ impl TermWindow {
         promise::spawn::spawn(async move {
             let started = start_command(spawn, size, term_config)
                 .await
-                .map(|pane| StartedPane(Some(pane)));
+                .map(StartedPane::new);
             window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
                 tw.command_overlay.starting = false;
                 match started {
@@ -197,6 +211,7 @@ impl TermWindow {
     /// Drop the window's state for the overlay's pane, including a copy
     /// mode or search overlay on it and the key table that came with it.
     fn forget_command_overlay_pane(&mut self, pane_id: PaneId) {
+        self.command_overlay.search = Default::default();
         self.cancel_overlay_for_pane(pane_id);
         self.pane_state.borrow_mut().remove(&pane_id);
     }
@@ -242,7 +257,7 @@ impl TermWindow {
     }
 }
 
-async fn start_command(
+pub(super) async fn start_command(
     spawn: SpawnCommand,
     size: TerminalSize,
     term_config: Arc<TermConfig>,

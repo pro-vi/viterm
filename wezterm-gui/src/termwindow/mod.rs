@@ -73,6 +73,7 @@ pub mod box_model;
 pub mod card_grid;
 pub mod charselect;
 pub mod clipboard;
+mod command_drawer;
 mod command_overlay;
 mod hover;
 pub(crate) mod interaction;
@@ -504,6 +505,7 @@ pub struct TermWindow {
     tab_state: RefCell<HashMap<TabId, TabState>>,
     pane_state: RefCell<HashMap<PaneId, PaneState>>,
     command_overlay: command_overlay::CommandOverlayState,
+    command_drawer: command_drawer::CommandDrawerState,
     semantic_zones: HashMap<PaneId, SemanticZoneCache>,
 
     window_background: Vec<LoadedBackgroundLayer>,
@@ -639,6 +641,7 @@ impl TermWindow {
             self.current_mouse_buttons.clear();
             self.current_mouse_capture = None;
             self.popup_dismiss_press = None;
+            self.forget_command_drawer_press();
             self.is_click_to_focus_window = false;
 
             for state in self.pane_state.borrow_mut().values_mut() {
@@ -654,6 +657,10 @@ impl TermWindow {
 
         if let Some(pane) = self.get_active_pane_or_overlay() {
             pane.focus_changed(focused);
+            let in_view = self.pane_in_view(&pane);
+            if in_view.pane_id() != pane.pane_id() {
+                in_view.focus_changed(focused);
+            }
         }
 
         self.update_title();
@@ -762,6 +769,7 @@ impl TermWindow {
             last_scroll_info: RenderableDimensions::default(),
             tab_state: RefCell::new(HashMap::new()),
             command_overlay: Default::default(),
+            command_drawer: Default::default(),
             pane_state: RefCell::new(HashMap::new()),
             current_mouse_buttons: vec![],
             current_mouse_capture: None,
@@ -897,7 +905,7 @@ impl TermWindow {
             pixel_max: terminal_size.pixel_width as f32,
             pixel_cell: render_metrics.cell_size.width as f32,
         };
-        let padding_left = config.window_padding.left.evaluate_as_pixels(h_context) as usize;
+        let padding_left = resize::effective_left_padding(&config, h_context) as usize;
         let padding_right = resize::effective_right_padding(&config, h_context) as usize;
         let v_context = DimensionContext {
             dpi: dpi as f32,
@@ -1042,6 +1050,7 @@ impl TermWindow {
             myself.load_os_parameters();
             window.show();
             myself.subscribe_to_pane_updates();
+            myself.start_command_drawer_strip();
             myself.emit_window_event("window-config-reloaded", None);
             myself.emit_status_event();
         }
@@ -1077,6 +1086,7 @@ impl TermWindow {
                 // <https://github.com/wezterm/wezterm/issues/3522>
                 self.clear_all_overlays();
                 self.close_command_overlay();
+                self.close_command_drawer();
                 Ok(false)
             }
             WindowEvent::CloseRequested => {
@@ -1598,6 +1608,7 @@ impl TermWindow {
                 }
                 MuxNotification::PaneRemoved(pane_id) => {
                     self.command_overlay_pane_removed(pane_id);
+                    self.command_drawer_pane_removed(pane_id);
                 }
                 MuxNotification::PaneAdded(_)
                 | MuxNotification::WorkspaceRenamed { .. }
@@ -1632,6 +1643,7 @@ impl TermWindow {
 
                 self.clear_all_overlays();
                 self.hide_command_overlay();
+                self.command_drawer_window_changed();
                 self.current_highlight.take();
                 self.tab_bar_fit.take();
                 self.invalidate_fancy_tab_bar();
@@ -1720,6 +1732,10 @@ impl TermWindow {
     }
 
     fn is_pane_visible(&mut self, pane_id: PaneId) -> bool {
+        if self.is_command_drawer_pane(pane_id) {
+            return self.command_drawer_on_top().is_some()
+                || self.command_drawer_in_strip().is_some();
+        }
         if self.command_overlay_on_top().is_some() {
             return self.command_overlay.pane().map(|pane| pane.pane_id()) == Some(pane_id);
         }
@@ -2170,6 +2186,9 @@ impl TermWindow {
             if let Some(pane) = self.command_overlay.pane() {
                 pane.set_config(Arc::clone(&term_config));
             }
+            if let Some(pane) = self.command_drawer.pane() {
+                pane.set_config(Arc::clone(&term_config));
+            }
         }
 
         if let Some(window) = self.window.as_ref().map(|w| w.clone()) {
@@ -2179,6 +2198,7 @@ impl TermWindow {
             window.config_did_change(&config);
             window.invalidate();
         }
+        self.start_command_drawer_strip();
 
         // Do this after we've potentially adjusted scaling based on config/padding
         // and window size
@@ -2629,7 +2649,8 @@ impl TermWindow {
     }
 
     fn emit_user_var_event(&mut self, pane_id: PaneId, name: String, value: String) {
-        if !self.window_contains_pane(pane_id) {
+        // The drawer's pane is in no tab, so the mux knows no window for it.
+        if !self.is_command_drawer_pane(pane_id) && !self.window_contains_pane(pane_id) {
             return;
         }
 
@@ -2895,13 +2916,17 @@ impl TermWindow {
         pane_left: usize,
         pane_top: usize,
         rows: usize,
+        raised: bool,
     ) -> anyhow::Result<Rect> {
         let tab_bar_height = if self.show_tab_bar && !self.config.tab_bar_at_bottom {
             self.tab_bar_pixel_height()?
         } else {
             0.0
         };
-        let (padding_left, padding_top) = self.padding_left_top();
+        let (mut padding_left, padding_top) = self.padding_left_top();
+        if raised {
+            padding_left -= self.command_drawer_offset();
+        }
 
         let r = Rect::new(
             Point::new(
@@ -2925,6 +2950,7 @@ impl TermWindow {
                 pos.left,
                 pos.top,
                 pos.height,
+                self.command_drawer_on_top().is_some(),
             ) {
                 win.set_text_cursor_position(rect);
             }
@@ -3838,6 +3864,7 @@ impl TermWindow {
                 }
             }
             ToggleCommandOverlay(spawn) => self.toggle_command_overlay(spawn),
+            ToggleCommandDrawer(drawer) => self.toggle_command_drawer(drawer),
             TogglePaneZoomState => {
                 let mux = Mux::get();
                 let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
@@ -3994,6 +4021,7 @@ impl TermWindow {
             PaneSelect(args) => {
                 // It labels and acts on the active tab's panes, so show them.
                 self.hide_command_overlay();
+                self.hide_command_drawer();
                 let modal = crate::termwindow::paneselect::PaneSelector::new(self, args);
                 self.set_modal(Rc::new(modal));
             }
@@ -4064,7 +4092,7 @@ impl TermWindow {
         }
     }
     fn close_current_pane(&mut self, confirm: bool) {
-        if self.close_command_overlay_on_top() {
+        if self.close_command_overlay_on_top() || self.close_command_drawer_on_top() {
             return;
         }
         let mux_window_id = self.mux_window_id;
@@ -4113,7 +4141,7 @@ impl TermWindow {
     }
 
     fn close_current_tab(&mut self, confirm: bool) {
-        if self.close_command_overlay_on_top() {
+        if self.close_command_overlay_on_top() || self.close_command_drawer_on_top() {
             return;
         }
         let mux = Mux::get();
@@ -4143,6 +4171,7 @@ impl TermWindow {
 
     /// Resize overlays to match their corresponding tab/pane dimensions
     pub fn resize_overlays(&self) {
+        self.resize_command_drawer();
         if let Some(pane) = self.command_overlay.pane() {
             pane.resize(self.terminal_size).ok();
         }
@@ -4240,7 +4269,10 @@ impl TermWindow {
     /// an active overlay (such as search or copy mode) then that will
     /// be returned.
     pub fn get_active_pane_or_overlay(&self) -> Option<Arc<dyn Pane>> {
-        if let Some(overlay) = self.command_overlay_on_top() {
+        if let Some(overlay) = self
+            .command_overlay_on_top()
+            .or_else(|| self.command_drawer_on_top())
+        {
             return Some(overlay);
         }
         let mux = Mux::get();
@@ -4384,6 +4416,11 @@ impl TermWindow {
     }
 
     pub(crate) fn get_panes_to_render(&self) -> Vec<PositionedPane> {
+        let panes = self.get_panes_in_tab_area();
+        self.with_command_drawer(panes)
+    }
+
+    fn get_panes_in_tab_area(&self) -> Vec<PositionedPane> {
         if let Some(pane) = self.command_overlay_on_top() {
             let size = self.terminal_size;
             return vec![PositionedPane {
@@ -4517,6 +4554,7 @@ impl Drop for TermWindow {
         self.mux_subscription_dead.store(true, Ordering::Relaxed);
         self.clear_all_overlays();
         self.close_command_overlay();
+        self.close_command_drawer();
         if let Some(window) = self.window.take() {
             if let Some(fe) = try_front_end() {
                 fe.forget_known_window(&window);

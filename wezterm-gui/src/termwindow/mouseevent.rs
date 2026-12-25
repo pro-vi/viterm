@@ -27,10 +27,17 @@ impl super::TermWindow {
     pub(crate) fn resolve_ui_item(&self, event: &MouseEvent) -> Option<UIItem> {
         let x = event.coords.x;
         let y = event.coords.y;
+        // The drawer covers the splits beneath it.
+        let covered = self
+            .command_drawer_right_edge()
+            .map_or(false, |edge| (x as f32) < edge)
+            || self.command_drawer_strip_at(event).is_some();
         self.ui_items
             .iter()
             .rev()
-            .find(|item| item.hit_test(x, y))
+            .find(|item| {
+                item.hit_test(x, y) && !(covered && matches!(item.item_type, UIItemType::Split(_)))
+            })
             .cloned()
     }
 
@@ -46,6 +53,9 @@ impl super::TermWindow {
             // The press that closed a tab group popup went no further,
             // and neither does its release.
             self.popup_dismiss_press = None;
+            return true;
+        }
+        if self.take_command_drawer_release(press) {
             return true;
         }
         if self.picker_dismiss_press.as_ref() == Some(press) {
@@ -113,7 +123,13 @@ impl super::TermWindow {
 
     pub(crate) fn focus_pointer_split(&self, index: usize) {
         if let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) {
-            tab.set_active_idx(index);
+            // The drawer has an index that belongs to no pane of the tab, and
+            // the tab stores whatever it is given.
+            if self.command_drawer_on_top().is_none()
+                && tab.iter_panes().iter().any(|pos| pos.index == index)
+            {
+                tab.set_active_idx(index);
+            }
         }
     }
 
@@ -127,12 +143,28 @@ impl super::TermWindow {
             0
         } + border.top.get() as isize;
 
-        let (padding_left, padding_top) = self.padding_left_top();
+        let (mut padding_left, padding_top) = self.padding_left_top();
+
+        // The drawer's columns start where the strip's do.
+        if self.command_drawer_strip_at(event).is_some() || self.command_drawer_on_top().is_some() {
+            padding_left -= self.command_drawer_offset();
+        }
 
         (
             event.coords.x - (padding_left + border.left.get() as f32) as isize,
             event.coords.y - padding_top as isize - first_line_offset,
         )
+    }
+
+    /// The panes that `content_pixels` can place an event in: over the strip
+    /// its own alone, and elsewhere all the others.
+    pub(super) fn panes_for_pointer(&self, event: &MouseEvent) -> Vec<PositionedPane> {
+        let mut panes = self.get_panes_to_render();
+        if let Some(strip) = self.command_drawer_in_strip() {
+            let over = self.command_drawer_strip_at(event).is_some();
+            panes.retain(|pos| (pos.pane.pane_id() == strip.pane_id()) == over);
+        }
+        panes
     }
 
     fn mouse_position(
@@ -148,7 +180,7 @@ impl super::TermWindow {
         let follows_pointer = matches!(event.kind, WMEK::Press(_) | WMEK::VertWheel(_))
             || (event.kind == WMEK::Move && self.config.pane_focus_follows_mouse);
         let destination = if follows_pointer && self.current_mouse_capture.is_none() {
-            self.pane_at_cell(x as usize, y)
+            self.pane_at_cell(event, x as usize, y)
         } else {
             None
         };
@@ -187,11 +219,13 @@ impl super::TermWindow {
         event: &MouseEvent,
         prior: Option<&std::sync::Weak<dyn Pane>>,
     ) -> Option<super::scene::PointerCell> {
-        let pane = prior
-            .and_then(|p| p.upgrade())
+        let pane = self
+            .command_drawer_strip_at(event)
+            .or_else(|| prior.and_then(|p| p.upgrade()))
             .or_else(|| self.get_active_pane_or_overlay())?;
         let (position, destination) = self.mouse_position(event, &pane);
-        let pos = destination.or_else(|| self.pane_at_cell(position.column, position.row))?;
+        let pos =
+            destination.or_else(|| self.pane_at_cell(event, position.column, position.row))?;
         let column = position.column.saturating_sub(pos.left);
         let row = (position.row as usize).saturating_sub(pos.top);
         Some(super::scene::PointerCell {
@@ -232,7 +266,7 @@ impl super::TermWindow {
         up.modifiers = event.modifiers;
         let (position, _) = self.mouse_position(event, &pane);
         if let Some(pos) = self
-            .pane_at_cell(position.column, position.row)
+            .pane_at_cell(event, position.column, position.row)
             .filter(|pos| Arc::ptr_eq(&pane, &pos.pane))
         {
             up.x = position.column.saturating_sub(pos.left);
@@ -259,6 +293,8 @@ impl super::TermWindow {
 
         self.current_mouse_event.replace(event.clone());
 
+        // The strip takes the events over it and leaves the keyboard where it is.
+        let pane = self.command_drawer_strip_at(&event).unwrap_or(pane);
         let (position, destination) = self.mouse_position(&event, &pane);
         let ClickPosition {
             column: x,
@@ -295,6 +331,7 @@ impl super::TermWindow {
 
             WMEK::Press(ref press) => {
                 capture_mouse = true;
+                self.forget_command_drawer_press();
 
                 // Perform click counting
                 let button = mouse_press_to_tmb(press);
@@ -422,6 +459,15 @@ impl super::TermWindow {
                         self.close_card_grid();
                     }
                 }
+            }
+            if self.dismiss_command_drawer(
+                *press,
+                event.coords.x,
+                ui_item.as_ref().map(|i| &i.item_type),
+            ) {
+                // Nor does it count toward a double click.
+                self.last_mouse_click = None;
+                return;
             }
         }
 
@@ -1055,8 +1101,9 @@ impl super::TermWindow {
         }
     }
 
-    fn pane_at_cell(&self, column: usize, row: i64) -> Option<PositionedPane> {
-        self.get_panes_to_render().into_iter().find(|pos| {
+    fn pane_at_cell(&self, event: &MouseEvent, column: usize, row: i64) -> Option<PositionedPane> {
+        // The last pane that holds a cell is the one drawn on top there.
+        self.panes_for_pointer(event).into_iter().rev().find(|pos| {
             row >= pos.top as i64
                 && row <= (pos.top + pos.height) as i64
                 && column >= pos.left
@@ -1093,7 +1140,7 @@ impl super::TermWindow {
                     .into_iter()
                     .find(|pos| pane.pane_id() == pos.pane.pane_id())
             } else {
-                self.pane_at_cell(column, row)
+                self.pane_at_cell(&event, column, row)
             }
         });
         if let Some(pos) = destination {
@@ -1106,6 +1153,10 @@ impl super::TermWindow {
 
                             pane = Arc::clone(&pos.pane);
                             is_click_to_focus_pane = true;
+                        }
+                        WMEK::Move if self.is_command_drawer_pane(pane.pane_id()) => {
+                            // Its program would take the position for its own.
+                            return;
                         }
                         WMEK::Move => {
                             if self.config.pane_focus_follows_mouse {

@@ -43,7 +43,7 @@ impl PaneSelector {
         let tab = Mux::get().get_active_tab_for_window(term_window.mux_window_id);
         let was_zoomed = tab.as_ref().is_some_and(|tab| tab.set_zoomed(false));
         let targets: Vec<_> = term_window
-            .get_panes_to_render()
+            .get_panes_in_tab_area()
             .iter()
             .map(|pos| pos.pane.pane_id())
             .collect();

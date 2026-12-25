@@ -7,6 +7,7 @@ use crate::quad::{
 };
 use crate::shapecache::*;
 use crate::termwindow::render::paint::AllowImage;
+use crate::termwindow::resize::effective_left_padding;
 use crate::termwindow::shadertoy::DrawnCursor;
 use crate::termwindow::{BorrowedShapeCacheKey, RenderState, ShapedInfo, TermWindowNotif};
 use crate::utilsprites::RenderMetrics;
@@ -388,11 +389,7 @@ impl crate::TermWindow {
             pixel_cell: self.render_metrics.cell_size.height as f32,
         };
 
-        let padding_left = self
-            .config
-            .window_padding
-            .left
-            .evaluate_as_pixels(h_context);
+        let padding_left = effective_left_padding(&self.config, h_context);
         let padding_right = self.config.window_padding.right;
         let padding_top = self.config.window_padding.top.evaluate_as_pixels(v_context);
         let padding_bottom = self

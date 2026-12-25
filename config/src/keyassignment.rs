@@ -203,6 +203,31 @@ pub struct SpawnCommand {
 }
 impl_lua_conversion_dynamic!(SpawnCommand);
 
+#[derive(Debug, Clone, PartialEq, FromDynamic, ToDynamic)]
+pub struct CommandDrawer {
+    pub command: SpawnCommand,
+    /// How many columns of the tab area the drawer covers.
+    #[dynamic(default = "default_drawer_cols")]
+    pub cols: usize,
+}
+
+fn default_drawer_cols() -> usize {
+    40
+}
+
+/// The `command_drawer_strip` config option.
+#[derive(Debug, Clone, PartialEq, FromDynamic, ToDynamic)]
+pub struct CommandDrawerStrip {
+    pub command: SpawnCommand,
+    /// How many columns the strip has.
+    #[dynamic(default = "default_strip_cols")]
+    pub cols: usize,
+}
+
+fn default_strip_cols() -> usize {
+    5
+}
+
 impl std::fmt::Debug for SpawnCommand {
     fn fmt(&self, fmt: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(fmt, "{}", self)
@@ -632,6 +657,9 @@ pub enum KeyAssignment {
     /// area of the window, without resizing the panes of any tab. The first
     /// toggle starts the command; hiding it leaves the command running.
     ToggleCommandOverlay(SpawnCommand),
+    /// Show or hide a pane that runs the given command over the left columns
+    /// of the tab area, beside the active tab and without resizing its panes.
+    ToggleCommandDrawer(CommandDrawer),
     SpawnCommandInNewWindow(SpawnCommand),
     SplitHorizontal(SpawnCommand),
     SplitVertical(SpawnCommand),

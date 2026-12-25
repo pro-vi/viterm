@@ -753,7 +753,12 @@ impl Pointer {
                 if !source.still_shown(term, cell) {
                     // The displayed split is still here, but a link or row
                     // behind the click changed. Only its focus is still valid.
-                    if matches!(self.event.kind, window::MouseEventKind::Press(_)) {
+                    // A press beside the drawer hides it whatever is under it.
+                    if let window::MouseEventKind::Press(press) = &self.event.kind {
+                        let on = self.hit.as_ref().map(|item| &item.item_type);
+                        if term.dismiss_command_drawer(*press, self.event.coords.x, on) {
+                            return;
+                        }
                         term.focus_pointer_split(cell.index);
                         window.invalidate();
                     }
@@ -1055,7 +1060,12 @@ impl View {
             return Err((self.binding_revision, self.take_input(), entry));
         }
         if let Deferred::Pointer(click) = &entry.action {
-            if matches!(click.event.kind, window::MouseEventKind::Press(_)) {
+            // Typing after a press goes to the split it selected. A press on
+            // the strip selects none.
+            let on_strip = click
+                .source()
+                .is_some_and(|source| term.is_strip_pane(&source.owner));
+            if matches!(click.event.kind, window::MouseEventKind::Press(_)) && !on_strip {
                 // Resync can remove a split from the tab before its pane
                 // leaves the registry. Keep the tab that owned the press.
                 self.last_press = click.source().map(|source| {
