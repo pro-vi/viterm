@@ -32,6 +32,8 @@ pub mod activity;
 pub mod client;
 pub mod connui;
 pub mod domain;
+#[cfg(unix)]
+mod leader;
 pub mod localpane;
 mod lock;
 pub mod pane;

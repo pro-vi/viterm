@@ -40,11 +40,10 @@ impl<T> LendingMutex<T> {
 mod test {
     use super::LendingMutex;
     use crate::localpane::LocalPane;
-    use crate::pane::{CachePolicy, Pane, WithPaneLines};
+    use crate::pane::{Pane, WithPaneLines};
     use crate::{Mux, MuxNotification, MUX};
     use portable_pty::{Child, ChildKiller, ExitStatus, MasterPty, PtySize};
-    use std::cell::Cell;
-    use std::sync::{mpsc, Arc, Weak};
+    use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
     use wezterm_term::{Line, StableRowIndex, Terminal, TerminalSize};
 
@@ -209,27 +208,6 @@ mod test {
 
         let pane = Arc::new(new_pane(|| {}));
         pane.with_lines_mut(0..1, &mut HoldTerminal(Arc::clone(&pane)));
-    }
-
-    #[test]
-    fn the_holder_of_a_panes_foreground_program_is_lent_priority() {
-        let get = |pane: &LocalPane| pane.get_foreground_process_name(CachePolicy::AllowStale);
-
-        // The first `get` asks the pty for its descriptor with the cached answer
-        // locked
-        let pane = Arc::new_cyclic(|pane: &Weak<LocalPane>| {
-            let pane = Weak::clone(pane);
-            let asked = Cell::new(false);
-            new_pane(move || {
-                // If the test fails, the thread that waited asks as well
-                if asked.replace(true) {
-                    return;
-                }
-                let pane = pane.upgrade().unwrap();
-                wait_until_lent(move || drop(get(&pane)));
-            })
-        });
-        get(&pane);
     }
 
     #[test]

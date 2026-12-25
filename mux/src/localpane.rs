@@ -1,4 +1,6 @@
 use crate::domain::DomainId;
+#[cfg(unix)]
+use crate::leader::LeaderCache;
 use crate::pane::{
     CachePolicy, CloseReason, ForEachPaneLogicalLine, LogicalLine, Pane, PaneId, Pattern,
     SearchResult, WithPaneLines,
@@ -35,7 +37,7 @@ use wezterm_term::{
     SemanticZone, StableRowIndex, Terminal, TerminalConfiguration, TerminalSize,
 };
 
-const PROC_INFO_CACHE_TTL: Duration = Duration::from_millis(300);
+pub(crate) const PROC_INFO_CACHE_TTL: Duration = Duration::from_millis(300);
 
 #[derive(Debug)]
 enum ProcessState {
@@ -58,63 +60,6 @@ struct CachedProcInfo {
     foreground: LocalProcessInfo,
 }
 
-/// This is a bit horrible; it can take 700us to tcgetpgrp, so if we have
-/// 10 tabs open and run the mouse over them, hovering them each in turn,
-/// we can spend 7ms per evaluation of the tab bar state on fetching those
-/// pids alone, which can easily lead to stuttering when moving the mouse
-/// over all of the tabs.
-///
-/// This implements a cache holding that fg process and the often queried
-/// cwd and process path that allows for stale reads to proceed quickly
-/// while the writes can happen in a background thread.
-#[cfg(unix)]
-#[derive(Clone)]
-struct CachedLeaderInfo {
-    updated: Instant,
-    fd: std::os::fd::RawFd,
-    pid: u32,
-    path: Option<std::path::PathBuf>,
-    current_working_dir: Option<std::path::PathBuf>,
-    updating: bool,
-}
-
-#[cfg(unix)]
-impl CachedLeaderInfo {
-    fn new(fd: Option<std::os::fd::RawFd>) -> Self {
-        let mut me = Self {
-            updated: Instant::now(),
-            fd: fd.unwrap_or(-1),
-            pid: 0,
-            path: None,
-            current_working_dir: None,
-            updating: false,
-        };
-        me.update();
-        me
-    }
-
-    fn can_update(&self) -> bool {
-        self.fd != -1 && !self.updating
-    }
-
-    fn update(&mut self) {
-        self.pid = unsafe { libc::tcgetpgrp(self.fd) } as u32;
-        if self.pid > 0 {
-            self.path = LocalProcessInfo::executable_path(self.pid);
-            self.current_working_dir = LocalProcessInfo::current_working_dir(self.pid);
-        } else {
-            self.path.take();
-            self.current_working_dir.take();
-        }
-        self.updated = Instant::now();
-        self.updating = false;
-    }
-
-    fn expired(&self) -> bool {
-        self.updated.elapsed() > PROC_INFO_CACHE_TTL
-    }
-}
-
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum LocalPaneConnectionState {
     Connecting,
@@ -125,7 +70,7 @@ pub struct LocalPane {
     pane_id: PaneId,
     terminal: LendingMutex<Terminal>,
     process: Mutex<ProcessState>,
-    pty: Mutex<Box<dyn MasterPty>>,
+    pty: Arc<Mutex<Box<dyn MasterPty>>>,
     writer: Mutex<Box<dyn Write + Send>>,
     #[cfg(target_os = "macos")]
     event_writer: Mutex<Box<dyn Write + Send>>,
@@ -133,7 +78,7 @@ pub struct LocalPane {
     tmux_domain: Mutex<Option<Arc<TmuxDomainState>>>,
     proc_list: Mutex<Option<CachedProcInfo>>,
     #[cfg(unix)]
-    leader: Arc<LendingMutex<Option<CachedLeaderInfo>>>,
+    leader: Option<Arc<LeaderCache>>,
     command_description: String,
 }
 
@@ -529,11 +474,9 @@ impl Pane for LocalPane {
     }
 
     fn get_current_working_dir(&self, policy: CachePolicy) -> Option<Url> {
-        self.terminal
-            .lock()
-            .get_current_dir()
-            .cloned()
-            .or_else(|| self.divine_current_working_dir(policy))
+        // Unlock the terminal before asking the system
+        let dir = self.terminal.lock().get_current_dir().cloned();
+        dir.or_else(|| self.divine_current_working_dir(policy))
     }
 
     fn tty_name(&self) -> Option<String> {
@@ -561,7 +504,7 @@ impl Pane for LocalPane {
     fn get_foreground_process_name(&self, policy: CachePolicy) -> Option<String> {
         #[cfg(unix)]
         {
-            let leader = self.get_leader(policy);
+            let leader = self.leader.as_ref()?.get(policy);
             if let Some(path) = &leader.path {
                 return Some(path.to_string_lossy().to_string());
             }
@@ -1049,6 +992,8 @@ impl LocalPane {
         }));
         terminal.set_notification_handler(Box::new(LocalPaneNotifHandler { pane_id }));
 
+        let pty = Arc::new(Mutex::new(pty));
+
         Self {
             pane_id,
             terminal: LendingMutex::new(terminal),
@@ -1058,49 +1003,23 @@ impl LocalPane {
                 signaller,
                 killed: false,
             }),
-            pty: Mutex::new(pty),
+            #[cfg(unix)]
+            leader: LeaderCache::new(&pty),
+            pty,
             writer: Mutex::new(writer),
             #[cfg(target_os = "macos")]
             event_writer: Mutex::new(event_writer),
             domain_id,
             tmux_domain: Mutex::new(None),
             proc_list: Mutex::new(None),
-            #[cfg(unix)]
-            leader: Arc::new(LendingMutex::new(None)),
             command_description,
         }
-    }
-
-    #[cfg(unix)]
-    fn get_leader(&self, policy: CachePolicy) -> CachedLeaderInfo {
-        let mut leader = self.leader.lock();
-
-        if policy == CachePolicy::FetchImmediate {
-            leader.replace(CachedLeaderInfo::new(self.pty.lock().as_raw_fd()));
-        } else if let Some(info) = leader.as_mut() {
-            // If stale, queue up some work in another thread to update.
-            // Right now, we'll return the stale data.
-            if info.expired() && info.can_update() {
-                info.updating = true;
-                let leader_ref = Arc::clone(&self.leader);
-                std::thread::spawn(move || {
-                    let mut leader = leader_ref.lock();
-                    if let Some(leader) = leader.as_mut() {
-                        leader.update();
-                    }
-                });
-            }
-        } else {
-            leader.replace(CachedLeaderInfo::new(self.pty.lock().as_raw_fd()));
-        }
-
-        (*leader).clone().unwrap()
     }
 
     fn divine_current_working_dir(&self, policy: CachePolicy) -> Option<Url> {
         #[cfg(unix)]
         {
-            let leader = self.get_leader(policy);
+            let leader = self.leader.as_ref()?.get(policy);
             if let Some(path) = &leader.current_working_dir {
                 return Url::from_directory_path(path).ok();
             }
@@ -1190,5 +1109,64 @@ impl Drop for LocalPane {
         if let ProcessState::Running { signaller, .. } = &mut *self.process.lock() {
             let _ = signaller.kill();
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod test {
+    use super::*;
+    use portable_pty::{native_pty_system, CommandBuilder};
+
+    #[test]
+    fn names_the_program_in_its_terminal_and_its_folder() {
+        let _guard = crate::tab::test::MUX_TEST_GUARD.lock();
+        // `split_child` tells the main thread that the program has ended, and
+        // this test has no main loop to hear it
+        let (ended, end) = std::sync::mpsc::channel();
+        let schedule = move |_task| drop(ended.send(()));
+        promise::spawn::set_schedulers(Box::new(schedule), Box::new(drop));
+
+        let folder = std::env::temp_dir().canonicalize().unwrap();
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut command = CommandBuilder::new("sleep");
+        command.arg("600");
+        command.cwd(&folder);
+        let child = pair.slave.spawn_command(command).unwrap();
+
+        // `close_random_fds` also closes the descriptor that std leaves for the
+        // exec to close (as of Rust 1.93.0), so the child can still be a copy of
+        // this test here
+        let this_test = LocalProcessInfo::executable_path(std::process::id());
+        let program = (0..12_000)
+            .find_map(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                LocalProcessInfo::executable_path(child.process_id().unwrap())
+                    .filter(|path| Some(path) != this_test.as_ref())
+            })
+            .unwrap();
+
+        let terminal = Terminal::new(
+            TerminalSize::default(),
+            Arc::new(config::TermConfig::new()),
+            "WezTerm",
+            "test",
+            Box::new(std::io::sink()),
+        );
+        let pane = LocalPane::new(0, terminal, child, pair.master, 0, "sleep".to_string());
+
+        for policy in [CachePolicy::AllowStale, CachePolicy::FetchImmediate] {
+            assert_eq!(
+                pane.get_foreground_process_name(policy),
+                Some(program.display().to_string())
+            );
+            assert_eq!(
+                pane.get_current_working_dir(policy),
+                Url::from_directory_path(&folder).ok()
+            );
+        }
+
+        // The next test installs an executor, which must not get that report
+        drop(pane);
+        end.recv_timeout(Duration::from_secs(120)).unwrap();
     }
 }
