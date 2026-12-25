@@ -260,7 +260,8 @@ fn run() -> anyhow::Result<()> {
 /// A keystroke and its echo pass through this thread, and through the one on which
 /// async-io waits for sockets.  On macOS, let both run ahead of ordinary programs if
 /// the config says so.  The role set here also lets the threads that write to a pty
-/// raise themselves.  Call this on the main thread, outside `block_on`.
+/// raise themselves, and the mux raise the program that a person types into.  Call
+/// this on the main thread, outside `block_on`.
 fn update_priority() {
     use promise::priority::{
         lower_reactor_thread, lower_this_thread, raise_reactor_thread, raise_this_thread,
@@ -276,6 +277,9 @@ fn update_priority() {
     }
 
     let role = set_app_role(on);
+    if !on {
+        Mux::get().lower_typed_program();
+    }
     let (this_thread, reactor_thread) = if on {
         (raise_this_thread(), raise_reactor_thread())
     } else {

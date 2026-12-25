@@ -167,6 +167,7 @@ where
                 }
             }
             Ok(Item::Notif(MuxNotification::PaneFocused(pane_id))) => {
+                handler.follows_focus(pane_id);
                 Pdu::PaneFocused(codec::PaneFocused { pane_id })
                     .encode_async(&mut stream, 0)
                     .await?;

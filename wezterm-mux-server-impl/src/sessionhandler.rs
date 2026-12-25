@@ -230,6 +230,13 @@ impl SessionHandler {
         )
     }
 
+    /// Call this when the client is told which pane has the focus.
+    pub fn follows_focus(&self, pane_id: PaneId) {
+        if let Some(client_id) = &self.client_id {
+            Mux::get().client_follows_focus(client_id, pane_id);
+        }
+    }
+
     pub fn schedule_pane_push(&mut self, pane_id: PaneId) {
         let sender = self.to_write_tx.clone();
         let per_pane = self.per_pane(pane_id);
@@ -435,13 +442,11 @@ impl SessionHandler {
             Pdu::WriteToPane(WriteToPane { pane_id, data }) => {
                 let sender = self.to_write_tx.clone();
                 let per_pane = self.per_pane(pane_id);
+                let client_id = self.client_id.clone();
                 spawn_into_main_thread(async move {
                     catch(
                         move || {
-                            let mux = Mux::get();
-                            let pane = mux
-                                .get_pane(pane_id)
-                                .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
+                            let pane = pane_for_input(pane_id, &client_id, Mux::input_from)?;
                             pane.writer().write_all(&data)?;
                             maybe_push_pane_changes(&pane, sender, per_pane)?;
                             Ok(Pdu::UnitResponse(UnitResponse {}))
@@ -493,13 +498,11 @@ impl SessionHandler {
             Pdu::SendPaste(SendPaste { pane_id, data }) => {
                 let sender = self.to_write_tx.clone();
                 let per_pane = self.per_pane(pane_id);
+                let client_id = self.client_id.clone();
                 spawn_into_main_thread(async move {
                     catch(
                         move || {
-                            let mux = Mux::get();
-                            let pane = mux
-                                .get_pane(pane_id)
-                                .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
+                            let pane = pane_for_input(pane_id, &client_id, Mux::input_from)?;
                             pane.send_paste(&data)?;
                             maybe_push_pane_changes(&pane, sender, per_pane)?;
                             Ok(Pdu::UnitResponse(UnitResponse {}))
@@ -663,13 +666,11 @@ impl SessionHandler {
             }) => {
                 let sender = self.to_write_tx.clone();
                 let per_pane = self.per_pane(pane_id);
+                let client_id = self.client_id.clone();
                 spawn_into_main_thread(async move {
                     catch(
                         move || {
-                            let mux = Mux::get();
-                            let pane = mux
-                                .get_pane(pane_id)
-                                .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
+                            let pane = pane_for_input(pane_id, &client_id, Mux::key_from)?;
                             pane.key_down(event.key, event.modifiers)?;
 
                             // For a key press, we want to always send back the
@@ -693,13 +694,11 @@ impl SessionHandler {
             Pdu::SendMouseEvent(SendMouseEvent { pane_id, event }) => {
                 let sender = self.to_write_tx.clone();
                 let per_pane = self.per_pane(pane_id);
+                let client_id = self.client_id.clone();
                 spawn_into_main_thread(async move {
                     catch(
                         move || {
-                            let mux = Mux::get();
-                            let pane = mux
-                                .get_pane(pane_id)
-                                .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
+                            let pane = pane_for_input(pane_id, &client_id, Mux::input_from)?;
                             pane.mouse_event(event)?;
                             maybe_push_pane_changes(&pane, sender, per_pane)?;
                             Ok(Pdu::UnitResponse(UnitResponse {}))
@@ -1031,6 +1030,23 @@ fn schedule_domain_spawn_v2<SND>(
 {
     promise::spawn::spawn(async move { send_response(domain_spawn_v2(spawn, client_id).await) })
         .detach();
+}
+
+/// The pane that a client sends input to.  Call this before the pane gets the input.
+/// `report` tells the mux of it.
+fn pane_for_input(
+    pane_id: PaneId,
+    client_id: &Option<Arc<ClientId>>,
+    report: fn(&Mux, &Arc<ClientId>, &dyn Pane),
+) -> anyhow::Result<Arc<dyn Pane>> {
+    let mux = Mux::get();
+    let pane = mux
+        .get_pane(pane_id)
+        .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
+    if let Some(client_id) = client_id {
+        report(&mux, client_id, &*pane);
+    }
+    Ok(pane)
 }
 
 fn schedule_split_pane<SND>(split: SplitPane, send_response: SND, client_id: Option<Arc<ClientId>>)

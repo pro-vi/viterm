@@ -158,8 +158,9 @@ As features stabilize some brief notes about them will accumulate here.
   search matching. Thanks to @mrdziuban! #7385
 * The line editor used by prompt overlays and the debug overlay now supports
   `CTRL-u` to kill back to the start of the line. Thanks to @bew! #8013
-* macOS: the mux server now lets the threads that a key press passes through run
-  ahead of ordinary programs, so that a key waits less on a busy machine. See
+* macOS: the mux server now lets the threads that a key press passes through, and the
+  program that you type into, run ahead of ordinary programs, so that a key waits
+  less on a busy machine. See
   [mux_server_interactive_priority](config/lua/config/mux_server_interactive_priority.md).
 
 #### Fixed

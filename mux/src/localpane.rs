@@ -539,6 +539,11 @@ impl Pane for LocalPane {
         self.divine_foreground_process(policy)
     }
 
+    #[cfg(unix)]
+    fn get_foreground_process_id(&self) -> Option<u32> {
+        self.pty.lock().process_group_leader().map(|pid| pid as u32)
+    }
+
     fn get_foreground_process_name(&self, policy: CachePolicy) -> Option<String> {
         #[cfg(unix)]
         {

@@ -4581,6 +4581,7 @@ dependencies = [
  "flume",
  "lazy_static",
  "libc",
+ "log",
  "thiserror 2.0.20",
 ]
 
@@ -7216,6 +7217,7 @@ dependencies = [
  "async_ossl",
  "cc",
  "clap",
+ "codec",
  "config",
  "embed-resource",
  "env-bootstrap",
@@ -7227,6 +7229,7 @@ dependencies = [
  "portable-pty",
  "promise",
  "tempfile",
+ "termwiz",
  "umask",
  "wezterm-blob-leases",
  "wezterm-gui-subcommands",
