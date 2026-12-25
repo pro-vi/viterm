@@ -7342,8 +7342,8 @@ dependencies = [
  "config",
  "hdrhistogram",
  "lazy_static",
+ "libc",
  "metrics",
- "parking_lot",
  "tabout",
 ]
 
