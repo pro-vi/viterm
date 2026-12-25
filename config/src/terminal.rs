@@ -1,45 +1,41 @@
 //! Bridge our gui config into the terminal crate configuration
 
+use crate::current::Current;
 use crate::{configuration, ConfigHandle, NewlineCanon};
-use std::sync::Mutex;
 use termwiz::cell::UnicodeVersion;
 use wezterm_term::color::ColorPalette;
 use wezterm_term::config::BidiMode;
 
+/// Many panes can share one of these, so nothing in it may make them wait for
+/// each other.
 #[derive(Debug)]
 pub struct TermConfig {
-    config: Mutex<Option<ConfigHandle>>,
-    client_palette: Mutex<Option<ColorPalette>>,
+    config: Option<ConfigHandle>,
+    client_palette: Current<Option<ColorPalette>>,
 }
 
 impl TermConfig {
     pub fn new() -> Self {
         Self {
-            config: Mutex::new(None),
-            client_palette: Mutex::new(None),
+            config: None,
+            client_palette: Current::new(None),
         }
     }
 
     pub fn with_config(config: ConfigHandle) -> Self {
         Self {
-            config: Mutex::new(Some(config)),
-            client_palette: Mutex::new(None),
+            config: Some(config),
+            client_palette: Current::new(None),
         }
     }
 
-    pub fn set_config(&self, config: ConfigHandle) {
-        self.config.lock().unwrap().replace(config);
-    }
-
+    /// Not to be called by two threads at once, see `Current::set`
     pub fn set_client_palette(&self, palette: ColorPalette) {
-        self.client_palette.lock().unwrap().replace(palette);
+        self.client_palette.set(Some(palette));
     }
 
     fn configuration(&self) -> ConfigHandle {
-        match self.config.lock().unwrap().as_ref() {
-            Some(h) => h.clone(),
-            None => configuration(),
-        }
+        self.config.clone().unwrap_or_else(configuration)
     }
 }
 
@@ -57,8 +53,7 @@ impl wezterm_term::TerminalConfiguration for TermConfig {
     }
 
     fn color_palette(&self) -> ColorPalette {
-        let client_palette = self.client_palette.lock().unwrap();
-        if let Some(p) = client_palette.as_ref().cloned() {
+        if let Some(p) = self.client_palette.get() {
             return p;
         }
         let config = self.configuration();
