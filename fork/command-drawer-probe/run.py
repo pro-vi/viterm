@@ -13,7 +13,7 @@ from inside ~/Development, with the binaries copied to a new folder each time:
 With `strip`, the same window has command_drawer_strip set, and the checks are
 those of the strip.
 """
-import contextlib, json, os, re, shutil, subprocess, sys, tempfile, time
+import contextlib, json, os, re, shutil, struct, subprocess, sys, tempfile, time
 B, OUT, STRIP = sys.argv[1], sys.argv[2], sys.argv[3:] == ["strip"]
 HERE = os.path.dirname(os.path.abspath(__file__))
 shutil.rmtree(OUT, ignore_errors=True)
@@ -203,8 +203,8 @@ def cells():
 cell = []
 
 
-def click_cell(col, row, where):
-    """A click in the middle of a cell of the strip, the drawer or the tab, counted from 1."""
+def cell_at(col, row, where):
+    """The middle of a cell of the strip, the drawer or the tab, counted from 1, on the screen."""
     x, y, w, h = map(float, out("osascript", "-l", "JavaScript", HERE + "/bounds.js", str(gui.pid)).split())
     pw, ph, cols, rows, tw, th, full, _ = cells()
     # A tab that was never in view has yet to hear the size of a cell.
@@ -213,9 +213,49 @@ def click_cell(col, row, where):
     # 10 pixels of padding left of the strip, and 10 more between it and the tab.
     left = 10 + (5 * cw + 10 if where == "tab" else 0) + (col - 0.5) * cw
     title = h - ph / scale
-    out("osascript", "-l", "JavaScript", HERE + "/click.js", str(x + left / scale), str(y + title + (row - 0.5) * ch / scale))
+    return str(x + left / scale), str(y + title + (row - 0.5) * ch / scale)
+
+
+def click_cell(col, row, where):
+    out("osascript", "-l", "JavaScript", HERE + "/click.js", *cell_at(col, row, where))
     mark("clicked %s %d %d" % (where, col, row))
     time.sleep(1.5)
+
+
+def press_a(flags=0):
+    out("osascript", "-l", "JavaScript", HERE + "/../gui-update-probe/keys.js", str(gui.pid), "0/1/%d" % flags, "0/0/%d" % flags)
+
+
+def leader_cells(name):
+    """Picture the window, and count the leader's color in the strip's columns and right of them."""
+    shot(name)
+    subprocess.run(["sips", "-s", "format", "bmp", "%s/%s.png" % (OUT, name), "--out", WORK + "/shot.bmp"], stdout=subprocess.DEVNULL)
+    data = open(WORK + "/shot.bmp", "rb").read()
+    start, _, w, h, _, bits = struct.unpack("<IIiiHH", data[10:30])
+    size, line = bits // 8, (w * bits // 8 + 3) // 4 * 4
+    pw = cells()[0]
+    edge = int((10 + 5 * cell[0] + 5) * w / pw)
+    found = [0, 0]
+    for y in range(abs(h)):
+        for x in range(w):
+            at = start + y * line + x * size
+            b, g, r = data[at:at + 3]
+            # A display's color profile shifts it a little.
+            if r > 200 and b > 200 and g < 90:
+                found[x >= edge] += 1
+    os.remove(WORK + "/shot.bmp")
+    return found
+
+
+def strip_program(path):
+    with open(WORK + "/strip.new", "w") as f:
+        f.write(path + "\n")
+    os.rename(WORK + "/strip.new", WORK + "/strip.txt")
+    step("reload")
+
+
+def alive(pid):
+    return bool(out("ps", "-o", "pid=", "-p", pid))
 
 
 def presses(who):
@@ -252,6 +292,11 @@ def strip_checks():
     step("key-x")
     until(lambda: "b'x'" in log("tab0", "read"), 15)
     check("a key reaches the tab and not the strip", ("b'x'" in log("tab0", "read"), "b'x'" in log("drawer", "read")), (True, False))
+    # Control and A, the leader. A letter then ends it.
+    press_a(1 << 18)
+    in_strip, in_tab = leader_cells("1b-leader")
+    check("holding the leader marks the tab's cursor and nothing in the strip", (in_strip, in_tab > 0), (0, True))
+    press_a()
     before = presses("tab0")
     click_cell(3, 7, "strip")
     check("a click on the strip reaches its program, at the cell under it", pressed("drawer", "3;7"))
@@ -272,6 +317,11 @@ def strip_checks():
     shot("3-shown")
     click_cell(20, 4, "drawer")
     check("a click in it is at the cell under it, over the tab", pressed("drawer", "20;4"))
+    # Column 28 of the tab is right of the drawer, and is a column that the drawer has as well.
+    out("osascript", "-l", "JavaScript", HERE + "/wheel.js", *cell_at(28, 6, "tab"))
+    turns = lambda who: re.findall(r"\[<6[45];(\d+;\d+)M", " ".join(log(who, "read")))
+    until(lambda: any(turns(k) for k in ("tab1", "tab2", "drawer")), 20)
+    check("the wheel beside it turns the tab, at the cell under it", (set(turns("tab1")), turns("drawer")), ({"28;6"}, []))
     was = {k: presses("tab" + k) for k in "012"}
     click_cell(40, 4, "tab")
     until(lambda: not state()["shown"], 20)
@@ -325,9 +375,31 @@ def strip_checks():
     step("toggle")
     until(lambda: size()[0] == "5", 20)
     check("... and the one after returns it to the strip", (state()["shown"], size()[0]), (False, "5"))
+
+    pid = log("drawer", "start")[-1].split()[0]
+    step("reload")
+    time.sleep(2)
+    check("a reload leaves its program alone", (alive(pid), len(log("drawer", "start"))), (True, 3))
+    other = WORK + "/another.py"
+    shutil.copy(HERE + "/program.py", other)
+    strip_program(other)
+    until(lambda: len(log("drawer", "start")) == 4 and size()[0] == "5", 30)
+    check("one that names another program ends it and starts that", (alive(pid), len(log("drawer", "start")), size()[0]), (False, 4, "5"))
+    strip_program(WORK + "/missing")
+    errors = lambda: [l for l in open(WORK + "/gui.log") if "ERROR" in l]
+    until(lambda: any("did not start" in l for l in errors()), 30)
+    shot("8-missing")
+    check("one that cannot start leaves the strip empty and says so in the log", len([l for l in errors() if "did not start" in l]), 1)
+    # The key shows why, and the message does not stay when it is hidden.
+    step("toggle")
+    shot("9-why")
+    check("... which the key shows", until(lambda: state()["shown"], 20))
+    step("toggle")
+    strip_program(other)
+    until(lambda: len(log("drawer", "start")) == 5, 30)
+    check("... and a reload that corrects it starts it", (len(log("drawer", "start")), state()["shown"]), (5, False))
     check("no program of a tab failed", [l for k in "012" for l in log("tab" + k, "failed")], [])
-    errors = [l for l in open(WORK + "/gui.log") if "ERROR" in l]
-    check("the GUI logged no error", errors[:3], [])
+    check("the GUI logged no other error", [l for l in errors() if "missing" not in l][:3], [])
 
 
 try:

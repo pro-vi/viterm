@@ -15,13 +15,24 @@ config.window_padding = { left = 10, right = 10, top = 0, bottom = 8 }
 config.unix_domains = { { name = 'probe', socket_path = os.getenv('PROBE_SOCK') } }
 config.default_prog = { here .. '/program.py', out, 'tab' }
 
+-- run.py names another program for the strip in strip.txt, for a reload.
+local program = here .. '/program.py'
+local named = io.open(out .. '/strip.txt')
+if named then
+  program = named:read('*l')
+  named:close()
+end
+local drawer = { args = { program, out, 'drawer' } }
 local strip = tonumber(os.getenv('PROBE_STRIP'))
 if strip then
-  config.command_drawer_strip = { cols = strip, command = { args = { here .. '/program.py', out, 'drawer' } } }
+  config.command_drawer_strip = { cols = strip, command = drawer }
 end
+-- While the leader is held, the cursor's cell has this color.
+config.leader = { key = 'a', mods = 'CTRL', timeout_milliseconds = 60000 }
+config.colors = { compose_cursor = '#ff00ff' }
 
 local function toggle(w)
-  w:perform_action(act.ToggleCommandDrawer { cols = 30, command = { args = { here .. '/program.py', out, 'drawer' } } }, w:active_pane())
+  w:perform_action(act.ToggleCommandDrawer { cols = 30, command = drawer }, w:active_pane())
 end
 local steps = {
   toggle = toggle,
@@ -29,6 +40,7 @@ local steps = {
   close = function(w) w:perform_action(act.CloseCurrentPane { confirm = false }, w:active_pane()) end,
   smaller = function(w) w:set_inner_size(1100, 700) end,
   fullscreen = function(w) w:toggle_fullscreen() end,
+  reload = function(w) w:perform_action(act.ReloadConfiguration, w:active_pane()) end,
   tab1 = function(w) w:perform_action(act.ActivateTab(0), w:active_pane()) end,
   tab2 = function(w) w:perform_action(act.ActivateTab(1), w:active_pane()) end,
 }
