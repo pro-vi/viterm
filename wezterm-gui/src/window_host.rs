@@ -1353,8 +1353,7 @@ impl WindowHost {
                 && self.boundary().is_ok()
                 && self.views.values().all(|view| {
                     view.term.upgrade().is_some_and(|term| {
-                        term.try_borrow()
-                            .is_ok_and(|tw| matches!(tw.resident_command(), Ok(None)))
+                        term.try_borrow().is_ok_and(|tw| !tw.has_commands_to_lose())
                     })
                 }),
         );
@@ -1398,7 +1397,7 @@ impl WindowHost {
             if term.mux_window_id != v.binding {
                 return Err("window binding changed");
             }
-            if let Some(owned) = term.resident_command()? {
+            for owned in term.resident_commands()? {
                 let index = commands
                     .iter()
                     .position(|p| Arc::ptr_eq(p, owned))
