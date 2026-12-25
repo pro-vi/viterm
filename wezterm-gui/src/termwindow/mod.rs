@@ -1476,7 +1476,6 @@ impl TermWindow {
                 if mux_window_id == current_mux_window_id
                     && self.effective_tab_bar_rows() != prev_rows
                 {
-                    self.tab_bar_fit.take();
                     self.invalidate_fancy_tab_bar();
                     let dimensions = self.dimensions;
                     if dimensions.pixel_width > 0 && dimensions.pixel_height > 0 {

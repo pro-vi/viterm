@@ -300,6 +300,9 @@ impl super::TermWindow {
         };
         self.resize_overlays();
         self.invalidate_fancy_tab_bar();
+        // The fit report was worked out before this change of size, font or
+        // configuration.
+        self.tab_bar_fit.take();
         self.update_title();
 
         window.set_resize_increments(if self.config.use_resize_increments {
