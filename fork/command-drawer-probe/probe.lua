@@ -41,6 +41,12 @@ local steps = {
   smaller = function(w) w:set_inner_size(1100, 700) end,
   fullscreen = function(w) w:toggle_fullscreen() end,
   reload = function(w) w:perform_action(act.ReloadConfiguration, w:active_pane()) end,
+  -- The text of the pane that has the keyboard, into text.txt.
+  text = function(w)
+    local f = io.open(out .. '/text.txt', 'w')
+    f:write(w:active_pane():get_lines_as_text())
+    f:close()
+  end,
   tab1 = function(w) w:perform_action(act.ActivateTab(0), w:active_pane()) end,
   tab2 = function(w) w:perform_action(act.ActivateTab(1), w:active_pane()) end,
 }

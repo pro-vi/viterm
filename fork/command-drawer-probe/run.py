@@ -91,9 +91,25 @@ def check(what, got, want=True):
 
 
 def shot(name):
+    """Picture the window, and return whether its image is alive.
+
+    In a VM the image of an unfocused window can stand still for a minute while the window goes on. The status
+    bar has a clock, so two pictures of a live one differ."""
     # A frame can take 2 s to draw in a VM on a busy Mac.
     time.sleep(6)
-    subprocess.run(["screencapture", "-x", "-o", "-l" + win, "%s/%s.png" % (OUT, name)])
+    # On the VM's own disk: a file made in the shared folder can be missing for a moment.
+    path, before = "%s/%s.png" % (WORK, name), None
+    for _ in range(20):
+        subprocess.run(["screencapture", "-x", "-o", "-l" + win, path])
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                now = f.read()
+            if before not in (None, now):
+                return True
+            before = now
+        time.sleep(1)
+    print("the image of the window stands still:", name, flush=True)
+    return False
 
 
 def click(cols, rows):
@@ -228,8 +244,9 @@ def press_a(flags=0):
 
 def leader_cells(name):
     """Picture the window, and count the leader's color in the strip's columns and right of them."""
-    shot(name)
-    subprocess.run(["sips", "-s", "format", "bmp", "%s/%s.png" % (OUT, name), "--out", WORK + "/shot.bmp"], stdout=subprocess.DEVNULL)
+    if not shot(name):
+        return "an old image", 0
+    subprocess.run(["sips", "-s", "format", "bmp", "%s/%s.png" % (WORK, name), "--out", WORK + "/shot.bmp"], stdout=subprocess.DEVNULL)
     data = open(WORK + "/shot.bmp", "rb").read()
     start, _, w, h, _, bits = struct.unpack("<IIiiHH", data[10:30])
     size, line = bits // 8, (w * bits // 8 + 3) // 4 * 4
@@ -393,7 +410,11 @@ def strip_checks():
     # The key shows why, and the message does not stay when it is hidden.
     step("toggle")
     check("... which the key shows", until(lambda: state()["shown"], 20))
-    time.sleep(1)
+    # Read, not pictured: an unfocused window can stand still in the VM.
+    step("text")
+    with open(WORK + "/text.txt") as f:
+        said = "".join(f.read().split())
+    check("... with the reason", "/missing" in said or said[:300])
     shot("9-why")
     step("toggle")
     strip_program(other)
