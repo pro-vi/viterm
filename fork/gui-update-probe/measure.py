@@ -506,7 +506,7 @@ def measure(root, app, gui, observe, first, clients, mode):
             )
             for prefix in ("RawKeyEvent", "KeyEvent"):
                 counts = [
-                    s.split()[-2]
+                    s.split()[4]
                     for s in perf
                     if s.startswith("Key(gui.event." + prefix + ")")
                 ]

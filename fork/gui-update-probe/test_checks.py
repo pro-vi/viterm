@@ -223,6 +223,18 @@ class Trials(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "final renderer"):
             frame_metrics(doc)
 
+    def test_timing_rows_with_counts_of_slow_values_are_read(self):
+        doc = self.sample()
+        doc["tables"] = ["Key(gui.paint.impl) 9ms 12ms 20ms 15 140ms 3 2 1"]
+        summary = frame_metrics(doc)
+        self.assertEqual(summary["launch_paint_impl_p95_ms"], 20)
+        self.assertEqual(summary["launch_paint_impl_samples"], 15)
+        self.assertEqual(summary["launch_paint_impl_invalid_rows"], 0)
+        doc["tables"] = ["Key(gui.paint.impl) 9ms 12ms 20ms 15 140ms 3 2"]
+        summary = frame_metrics(doc)
+        self.assertNotIn("launch_paint_impl_p95_ms", summary)
+        self.assertEqual(summary["launch_paint_impl_invalid_rows"], 1)
+
     def test_typing_cadence_uses_complete_frames_between_key_downs(self):
         doc = self.sample()
         self.assertEqual(frame_metrics(doc)["typing_frame_interval_ms"], 20)

@@ -94,11 +94,12 @@ def frame_metrics(doc):
         rows = [s.split() for s in doc["tables"] if s.startswith("Key(" + key + ")")]
         # Some archived trials multiplexed two processes onto stderr.
         # Never read a truncated or interleaved timing row as a percentile.
+        # Engines since 2026-12-24 add three counts of slow values to a row.
         values[prefix + "_invalid_rows"] = sum(
-            len(r) != 6 or not r[-2].isdigit() for r in rows
+            len(r) not in (6, 9) or not r[4].isdigit() for r in rows
         )
-        if rows and len(rows[-1]) == 6 and rows[-1][-2].isdigit():
-            values[prefix + "_samples"] = int(rows[-1][-2])
+        if rows and len(rows[-1]) in (6, 9) and rows[-1][4].isdigit():
+            values[prefix + "_samples"] = int(rows[-1][4])
             for field, cell in [("p50", rows[-1][1]), ("p95", rows[-1][3])]:
                 match = re.fullmatch(r"([\d.]+)(ns|µs|ms|s)", cell)
                 if match:
