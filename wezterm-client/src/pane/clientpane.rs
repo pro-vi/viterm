@@ -1144,8 +1144,8 @@ mod test {
     #[test]
     fn a_passive_client_keeps_its_focus_to_itself() {
         assert!(!announces_focus(true, None, 1));
-        // Nothing was recorded as announced, so the first paint after the
-        // promotion tells the server.
+        // The promotion clears the record, so the first paint after it tells
+        // the server.
         assert!(announces_focus(false, None, 1));
         assert!(!announces_focus(false, Some(1), 1));
         assert!(announces_focus(false, Some(2), 1));

@@ -818,6 +818,12 @@ impl ClientDomain {
             }
         }
         let _guard = PromoteGuard;
+        // While passive, this client recorded which pane another one focused,
+        // so as not to echo that. The server has no focus on record for this
+        // one, so the next paint must announce even that same pane.
+        if let Some(inner) = self.inner() {
+            inner.focused_remote_pane_id.lock().unwrap().take();
+        }
         let mut panes_to_reconcile = vec![];
         if let Some(mux) = Mux::try_get() {
             let domain_id = self.domain_id();
