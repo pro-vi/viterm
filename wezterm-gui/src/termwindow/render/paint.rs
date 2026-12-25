@@ -255,6 +255,8 @@ impl crate::TermWindow {
         // focused pane: the covered tab's pane keeps that, and gets no focus
         // events from being covered.
         let command_overlay_on_top = self.command_overlay_on_top().is_some();
+        let strip_in_view =
+            (0..panes.len()).any(|idx| is_raised(&panes, idx) && !panes[idx].is_active);
         for (idx, pos) in panes.iter().enumerate() {
             if pos.is_active {
                 self.update_text_cursor(pos);
@@ -275,9 +277,9 @@ impl crate::TermWindow {
                     .unwrap()
                     .layer_for_zindex(1)
                     .context("layer_for_zindex(1)")?;
-                self.paint_pane(pos, &mut layer.quad_allocator(), true)
+                self.paint_pane(pos, &mut layer.quad_allocator(), true, strip_in_view)
             } else {
-                self.paint_pane(pos, &mut layers, false)
+                self.paint_pane(pos, &mut layers, false, strip_in_view)
             }
             .context("paint_pane")?;
         }

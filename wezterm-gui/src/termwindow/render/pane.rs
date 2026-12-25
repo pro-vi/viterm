@@ -15,7 +15,6 @@ use mux::renderable::{RenderableDimensions, StableCursorPosition};
 use mux::tab::PositionedPane;
 use ordered_float::NotNan;
 use std::time::Instant;
-use termwiz::surface::CursorVisibility;
 use wezterm_dynamic::Value;
 use wezterm_term::color::{ColorAttribute, ColorPalette};
 use wezterm_term::{Line, StableRowIndex};
@@ -35,6 +34,7 @@ impl crate::TermWindow {
         pos: &PositionedPane,
         layers: &mut TripleLayerQuadAllocator,
         raised: bool,
+        strip_in_view: bool,
     ) -> anyhow::Result<()> {
         if self.config.use_box_model_render {
             return self.paint_pane_box_model(pos);
@@ -87,8 +87,9 @@ impl crate::TermWindow {
 
         let mut cursor = pos.pane.get_cursor_position();
         if in_strip {
-            // The strip never has the keyboard.
-            cursor.visibility = CursorVisibility::Hidden;
+            // The strip never has the keyboard: none of its rows is the
+            // cursor's, so text being composed is not drawn there.
+            cursor.y = StableRowIndex::MIN;
         }
         if pos.is_active {
             self.prev_cursor.update(&cursor);
@@ -122,9 +123,15 @@ impl crate::TermWindow {
         let background_rect = {
             // We want to fill out to the edges of the splits
             let (x, width_delta) = if pos.left == 0 {
+                // The strip covers the window up to its right edge.
+                let x = if strip_in_view && !raised {
+                    self.command_drawer_strip_right_edge()
+                } else {
+                    0.
+                };
                 (
-                    0.,
-                    padding_left + border.left.get() as f32 + (cell_width / 2.0),
+                    x,
+                    padding_left + border.left.get() as f32 + (cell_width / 2.0) - x,
                 )
             } else {
                 (

@@ -28,10 +28,7 @@ impl super::TermWindow {
         let x = event.coords.x;
         let y = event.coords.y;
         // The drawer covers the splits beneath it.
-        let covered = self
-            .command_drawer_right_edge()
-            .map_or(false, |edge| (x as f32) < edge)
-            || self.command_drawer_strip_at(event).is_some();
+        let covered = self.is_for_command_drawer(event);
         self.ui_items
             .iter()
             .rev()
@@ -87,7 +84,8 @@ impl super::TermWindow {
         // The strip takes the events over it and leaves the keyboard where it
         // is. The drawer's columns start where the strip's do.
         let strip = self.command_drawer_strip_at(&event);
-        if strip.is_some() || self.command_drawer_on_top().is_some() {
+        let for_drawer = self.is_for_command_drawer(&event);
+        if for_drawer {
             padding_left -= self.command_drawer_offset();
         }
         let pane = strip.unwrap_or(pane);
@@ -267,6 +265,7 @@ impl super::TermWindow {
                 event,
                 context,
                 capture_mouse,
+                for_drawer,
             );
         }
 
@@ -683,6 +682,7 @@ impl super::TermWindow {
         event: MouseEvent,
         context: &dyn WindowOps,
         capture_mouse: bool,
+        for_drawer: bool,
     ) {
         let mut is_click_to_focus_pane = false;
 
@@ -701,8 +701,9 @@ impl super::TermWindow {
         // The position is already the strip's own when the event is for it.
         let panes = match self.command_drawer_in_strip() {
             Some(strip) if strip.pane_id() == pane.pane_id() => vec![],
-            Some(_) => self.get_panes_in_tab_area(),
-            None => self.get_panes_to_render(),
+            None if for_drawer => self.get_panes_to_render(),
+            // Cells of the tab: the drawer's are counted from another column.
+            _ => self.get_panes_in_tab_area(),
         };
         // The last pane that holds a cell is the one drawn on top there.
         for pos in panes.into_iter().rev() {
