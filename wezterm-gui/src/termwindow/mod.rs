@@ -932,7 +932,7 @@ impl TermWindow {
             pixel_max: terminal_size.pixel_width as f32,
             pixel_cell: render_metrics.cell_size.width as f32,
         };
-        let padding_left = config.window_padding.left.evaluate_as_pixels(h_context) as usize;
+        let padding_left = resize::effective_left_padding(&config, h_context) as usize;
         let padding_right = resize::effective_right_padding(&config, h_context) as usize;
         let v_context = DimensionContext {
             dpi: dpi as f32,
@@ -1077,6 +1077,7 @@ impl TermWindow {
             myself.load_os_parameters();
             window.show();
             myself.subscribe_to_pane_updates();
+            myself.start_command_drawer_strip();
             myself.emit_window_event("window-config-reloaded", None);
             myself.emit_status_event();
         }
@@ -1694,7 +1695,7 @@ impl TermWindow {
 
                 self.clear_all_overlays();
                 self.hide_command_overlay();
-                self.hide_command_drawer();
+                self.command_drawer_window_changed();
                 self.current_highlight.take();
                 self.tab_bar_fit.take();
                 self.invalidate_fancy_tab_bar();
@@ -1786,11 +1787,12 @@ impl TermWindow {
     }
 
     fn is_pane_visible(&mut self, pane_id: PaneId) -> bool {
+        if self.is_command_drawer_pane(pane_id) {
+            return self.command_drawer_on_top().is_some()
+                || self.command_drawer_in_strip().is_some();
+        }
         if self.command_overlay_on_top().is_some() {
             return self.command_overlay.pane().map(|pane| pane.pane_id()) == Some(pane_id);
-        }
-        if self.is_command_drawer_pane(pane_id) {
-            return self.command_drawer_on_top().is_some();
         }
         let mux = Mux::get();
         let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
@@ -2260,6 +2262,7 @@ impl TermWindow {
             window.config_did_change(&config);
             window.invalidate();
         }
+        self.start_command_drawer_strip();
 
         // Do this after we've potentially adjusted scaling based on config/padding
         // and window size
@@ -3069,13 +3072,17 @@ impl TermWindow {
         pane_left: usize,
         pane_top: usize,
         rows: usize,
+        raised: bool,
     ) -> anyhow::Result<Rect> {
         let tab_bar_height = if self.show_tab_bar && !self.config.tab_bar_at_bottom {
             self.tab_bar_pixel_height()?
         } else {
             0.0
         };
-        let (padding_left, padding_top) = self.padding_left_top();
+        let (mut padding_left, padding_top) = self.padding_left_top();
+        if raised {
+            padding_left -= self.command_drawer_offset();
+        }
 
         let r = Rect::new(
             Point::new(
@@ -3099,6 +3106,7 @@ impl TermWindow {
                 pos.left,
                 pos.top,
                 pos.height,
+                self.command_drawer_on_top().is_some(),
             ) {
                 win.set_text_cursor_position(rect);
             }
@@ -4564,6 +4572,11 @@ impl TermWindow {
     }
 
     pub(crate) fn get_panes_to_render(&self) -> Vec<PositionedPane> {
+        let panes = self.get_panes_in_tab_area();
+        self.with_command_drawer(panes)
+    }
+
+    fn get_panes_in_tab_area(&self) -> Vec<PositionedPane> {
         if let Some(pane) = self.command_overlay_on_top() {
             let size = self.terminal_size;
             return vec![PositionedPane {
@@ -4579,7 +4592,7 @@ impl TermWindow {
                 pane,
             }];
         }
-        self.with_command_drawer(self.get_active_tab_panes())
+        self.get_active_tab_panes()
     }
 
     fn get_active_tab_panes(&self) -> Vec<PositionedPane> {

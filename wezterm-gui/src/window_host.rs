@@ -1060,7 +1060,12 @@ impl View {
             return Err((self.binding_revision, self.take_input(), entry));
         }
         if let Deferred::Pointer(click) = &entry.action {
-            if matches!(click.event.kind, window::MouseEventKind::Press(_)) {
+            // Typing after a press goes to the split it selected. A press on
+            // the strip selects none.
+            let on_strip = click
+                .source()
+                .is_some_and(|source| term.is_strip_pane(&source.owner));
+            if matches!(click.event.kind, window::MouseEventKind::Press(_)) && !on_strip {
                 // Resync can remove a split from the tab before its pane
                 // leaves the registry. Keep the tab that owned the press.
                 self.last_press = click.source().map(|source| {

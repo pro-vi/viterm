@@ -12,7 +12,8 @@ use crate::font::{
 };
 use crate::frontend::FrontEndSelection;
 use crate::keyassignment::{
-    KeyAssignment, KeyTable, KeyTableEntry, KeyTables, MouseEventTrigger, SpawnCommand,
+    CommandDrawerStrip, KeyAssignment, KeyTable, KeyTableEntry, KeyTables, MouseEventTrigger,
+    SpawnCommand,
 };
 use crate::keys::{Key, LeaderKey, Mouse};
 use crate::lua::make_lua_context;
@@ -608,6 +609,12 @@ pub struct Config {
     /// Controls the amount of padding to use around the terminal cell area
     #[dynamic(default)]
     pub window_padding: WindowPadding,
+
+    /// When set, the window keeps these columns free at its left edge and
+    /// shows the command in them while the ToggleCommandDrawer drawer is
+    /// closed.
+    #[dynamic(default)]
+    pub command_drawer_strip: Option<CommandDrawerStrip>,
 
     #[dynamic(default)]
     pub window_content_alignment: WindowContentAlignment,

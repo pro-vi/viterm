@@ -278,7 +278,8 @@ impl crate::TermWindow {
 
         if paint_terminal_background {
             // Regular window background color
-            let background = if panes.len() == 1 {
+            let beneath = (0..panes.len()).filter(|idx| !is_raised(&panes, *idx));
+            let background = if beneath.count() == 1 {
                 // If we're the only pane, use the pane's palette
                 // to draw the padding background
                 panes[0].pane.palette().background

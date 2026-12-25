@@ -1,5 +1,6 @@
 //! Immutable visible content for a renderer that has no live terminal,
 //! window or scripting context.
+use super::command_drawer::{covers_earlier, is_raised};
 use super::shadertoy::ShadertoyInputs;
 use super::webgpu::Effect;
 use super::{RenderContext, TermWindow, WebGpuState, ATLAS_SIZE};
@@ -262,6 +263,7 @@ rendering_fields!(
     enable_scroll_bar,
     min_scroll_bar_height,
     window_padding,
+    command_drawer_strip,
     window_content_alignment,
     window_background_opacity,
     foreground_text_hsb,
@@ -984,15 +986,21 @@ impl FrameLayout {
         if scene.show_tabs && !scene.tabs.group_members().eq(term.tab_bar.group_members()) {
             return false;
         }
-        let Some(active) = scene.panes.iter().find(|p| p.active) else {
+        let Some(index) = scene.panes.iter().position(|p| p.active) else {
             return false;
         };
+        let active = &scene.panes[index];
+        let cells = scene
+            .panes
+            .iter()
+            .map(|p| [p.left, p.top, p.width, p.height]);
         let Ok(expected) = term.cursor_rect(
             active.cursor,
             active.first(),
             active.left,
             active.top,
             active.height,
+            covers_earlier(cells, index),
         ) else {
             return false;
         };
@@ -1331,10 +1339,11 @@ impl ScenePainter {
                 break;
             }
         }
-        let source = positions
+        let index = positions
             .iter()
-            .find(|p| p.is_active)
+            .position(|p| p.is_active)
             .context("missing active pane")?;
+        let source = &positions[index];
         let rect = view.cursor_rect(
             source.pane.get_cursor_position(),
             view.get_viewport(source.pane.pane_id())
@@ -1342,6 +1351,7 @@ impl ScenePainter {
             source.left,
             source.top,
             source.height,
+            is_raised(&positions, index),
         )?;
         view.draw_into(target)?;
         let motion = if view.has_pane_shader() {
@@ -2776,7 +2786,13 @@ impl TermWindow {
             _ => false,
         };
         let captured = match &self.current_mouse_capture {
-            Some(super::MouseCapture::TerminalPane { owner, .. }) if continuing => Some(owner),
+            // A press on the strip made no pane active, so its release does
+            // not ask for one that is.
+            Some(super::MouseCapture::TerminalPane { owner, .. })
+                if continuing && !self.is_strip_pane(owner) =>
+            {
+                Some(owner)
+            }
             _ => None,
         };
         matches_layout(

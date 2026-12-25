@@ -117,7 +117,7 @@ impl TermWindow {
         }
         let x = (px / self.render_metrics.cell_size.width) as usize;
         let y = (py / self.render_metrics.cell_size.height) as usize;
-        let pos = self.get_panes_to_render().into_iter().rev().find(|p| {
+        let pos = self.panes_for_pointer(event).into_iter().rev().find(|p| {
             (p.left..p.left + p.width).contains(&x) && (p.top..p.top + p.height).contains(&y)
         })?;
         let pane = &*pos.pane;

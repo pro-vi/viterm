@@ -16,6 +16,7 @@ use mux::renderable::{RenderableDimensions, StableCursorPosition};
 use mux::tab::PositionedPane;
 use ordered_float::NotNan;
 use std::time::Instant;
+use termwiz::surface::CursorVisibility;
 use wezterm_term::color::{ColorAttribute, ColorPalette};
 use wezterm_term::{Line, StableRowIndex};
 use window::color::LinearRgba;
@@ -61,7 +62,13 @@ impl crate::TermWindow {
         let config = self.config.clone();
         let palette = pos.pane.palette();
 
-        let (padding_left, padding_top) = self.padding_left_top();
+        let (mut padding_left, padding_top) = self.padding_left_top();
+        let mut area_cols = self.terminal_size.cols as usize;
+        if raised {
+            padding_left -= self.command_drawer_offset();
+            area_cols = self.command_drawer_area().cols;
+        }
+        let in_strip = raised && !pos.is_active;
 
         let tab_bar_height = if self.show_tab_bar {
             self.tab_bar_pixel_height()
@@ -78,7 +85,11 @@ impl crate::TermWindow {
         let border = self.get_os_border();
         let top_pixel_y = top_bar_height + padding_top + border.top.get() as f32;
 
-        let cursor = pos.pane.get_cursor_position();
+        let mut cursor = pos.pane.get_cursor_position();
+        if in_strip {
+            // The strip never has the keyboard.
+            cursor.visibility = CursorVisibility::Hidden;
+        }
         if pos.is_active {
             self.prev_cursor.update(&cursor);
         }
@@ -138,7 +149,9 @@ impl crate::TermWindow {
                 x,
                 y,
                 // Go all the way to the right edge if we're right-most
-                if pos.left + pos.width >= self.terminal_size.cols as usize {
+                if in_strip {
+                    self.command_drawer_strip_right_edge()
+                } else if pos.left + pos.width >= area_cols {
                     self.dimensions.pixel_width as f32 - x
                 } else {
                     (pos.width as f32 * cell_width) + width_delta
@@ -350,6 +363,7 @@ impl crate::TermWindow {
                 dims: RenderableDimensions,
                 top_pixel_y: f32,
                 left_pixel_x: f32,
+                in_strip: bool,
                 pos: &'a PositionedPane,
                 pane_id: PaneId,
                 cursor: &'a StableCursorPosition,
@@ -382,6 +396,7 @@ impl crate::TermWindow {
                 dims,
                 top_pixel_y,
                 left_pixel_x,
+                in_strip,
                 pos,
                 pane_id,
                 cursor: &cursor,
@@ -449,8 +464,10 @@ impl crate::TermWindow {
 
                     let shape_hash = self.term_window.shape_hash_for_line(line);
 
-                    let visual_active =
-                        self.pos.is_active && !self.term_window.pane_unfocused_by_modal();
+                    // The strip is not a pane that lost the keyboard, so it
+                    // is not dimmed.
+                    let visual_active = self.in_strip
+                        || (self.pos.is_active && !self.term_window.pane_unfocused_by_modal());
                     let quad_key = LineQuadCacheKey {
                         pane_id: self.pane_id,
                         password_input,

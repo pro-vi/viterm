@@ -5,12 +5,18 @@
 //! active tab's panes stay drawn beside and beneath it, at the size they had.
 //! It stays shown when another tab is activated. Hiding it leaves its command
 //! running.
+//!
+//! With `command_drawer_strip` configured, the window keeps a few columns free
+//! at its left edge. The drawer's pane starts with the window and, while the
+//! drawer is hidden, is drawn there, that narrow and without the keyboard. The
+//! drawer's columns begin where the strip's do, so it covers the strip too.
 
 use super::command_overlay::{start_command, StartedPane};
-use super::{TermWindow, TermWindowNotif, UIItemType};
-use ::window::{MousePress, WindowOps};
-use config::keyassignment::CommandDrawer;
-use config::TermConfig;
+use super::resize::command_drawer_strip_width;
+use super::{MouseCapture, TermWindow, TermWindowNotif, UIItemType};
+use ::window::{MouseEvent, MousePress, WindowOps};
+use config::keyassignment::{CommandDrawer, SpawnCommand};
+use config::{DimensionContext, TermConfig};
 use mux::pane::{Pane, PaneId};
 use mux::tab::PositionedPane;
 use mux::Mux;
@@ -22,8 +28,10 @@ pub struct CommandDrawerState {
     pane: Option<Arc<dyn Pane>>,
     cols: usize,
     shown: bool,
-    /// The command is being started; a toggle meanwhile does nothing.
+    /// The command is being started.
     starting: bool,
+    /// Show the drawer once the command has started.
+    show_when_started: bool,
     /// The button whose press hid the drawer. Its release goes nowhere else.
     dismissed_by: Option<MousePress>,
 }
@@ -52,12 +60,21 @@ fn drawer_size(area: TerminalSize, cols: usize) -> TerminalSize {
 /// True if the pane at `index` covers cells of one listed before it. The
 /// panes of a tab never do.
 pub(crate) fn is_raised(panes: &[PositionedPane], index: usize) -> bool {
-    let cells = |p: &PositionedPane| (p.left, p.top, p.left + p.width, p.top + p.height);
-    let (left, top, right, bottom) = cells(&panes[index]);
-    panes[..index].iter().any(|below| {
-        let (l, t, r, b) = cells(below);
-        left < r && l < right && top < b && t < bottom
-    })
+    covers_earlier(
+        panes.iter().map(|p| [p.left, p.top, p.width, p.height]),
+        index,
+    )
+}
+
+/// The same for the left, top, width and height of each pane alone.
+pub(crate) fn covers_earlier(cells: impl Iterator<Item = [usize; 4]>, index: usize) -> bool {
+    let cells: Vec<_> = cells.take(index + 1).collect();
+    let Some(([left, top, width, height], below)) = cells.split_last() else {
+        return false;
+    };
+    below
+        .iter()
+        .any(|[l, t, w, h]| *left < l + w && *l < left + width && *top < t + h && *t < top + height)
 }
 
 impl TermWindow {
@@ -93,20 +110,76 @@ impl TermWindow {
         Some(pane_overlay.unwrap_or(pane))
     }
 
-    /// The panes to draw: those of the tab, and the drawer after them when it
-    /// is shown. The drawer is then the one active pane.
+    /// True for the strip's pane: a press on it moves no focus.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_strip_pane(&self, owner: &std::sync::Weak<dyn Pane>) -> bool {
+        self.command_drawer_in_strip()
+            .zip(owner.upgrade())
+            .is_some_and(|(strip, owner)| strip.pane_id() == owner.pane_id())
+    }
+
+    /// The drawer's pane while it is in the strip. One that exit_behavior kept
+    /// after its command ended is not shown there.
+    pub(super) fn command_drawer_in_strip(&self) -> Option<Arc<dyn Pane>> {
+        if self.command_drawer.shown || self.config.command_drawer_strip.is_none() {
+            return None;
+        }
+        let pane = self.command_drawer.pane.clone()?;
+        (!pane.is_dead()).then_some(pane)
+    }
+
+    /// How far the drawer's first column is to the left of the tab area's:
+    /// the room the strip takes, or nothing without one.
+    pub(super) fn command_drawer_offset(&self) -> f32 {
+        command_drawer_strip_width(
+            &self.config,
+            DimensionContext {
+                dpi: self.dimensions.dpi as f32,
+                pixel_max: self.terminal_size.pixel_width as f32,
+                pixel_cell: self.render_metrics.cell_size.width as f32,
+            },
+        )
+    }
+
+    /// The columns the drawer can cover: those of the tab area, and those
+    /// that fit in the strip's room.
+    pub(super) fn command_drawer_area(&self) -> TerminalSize {
+        let cell = self.render_metrics.cell_size.width as usize;
+        let more = self.command_drawer_offset() as usize / cell.max(1);
+        TerminalSize {
+            cols: self.terminal_size.cols + more,
+            pixel_width: self.terminal_size.pixel_width + more * cell,
+            ..self.terminal_size
+        }
+    }
+
+    fn command_drawer_size(&self) -> TerminalSize {
+        let cols = match &self.config.command_drawer_strip {
+            Some(strip) if !self.command_drawer.shown => strip.cols,
+            _ => self.command_drawer.cols,
+        };
+        drawer_size(self.command_drawer_area(), cols)
+    }
+
+    /// The panes to draw: those of the tab, and the drawer's after them while
+    /// it is in view. When the drawer is shown it is the one active pane; in
+    /// the strip it is not active.
     pub(super) fn with_command_drawer(
         &self,
         mut panes: Vec<PositionedPane>,
     ) -> Vec<PositionedPane> {
-        if let Some(pane) = self.command_drawer_on_top() {
-            for pos in &mut panes {
-                pos.is_active = false;
+        let on_top = self.command_drawer_on_top();
+        let is_active = on_top.is_some();
+        if let Some(pane) = on_top.or_else(|| self.command_drawer_in_strip()) {
+            if is_active {
+                for pos in &mut panes {
+                    pos.is_active = false;
+                }
             }
-            let size = drawer_size(self.terminal_size, self.command_drawer.cols);
+            let size = self.command_drawer_size();
             panes.push(PositionedPane {
                 index: panes.iter().map(|pos| pos.index + 1).max().unwrap_or(0),
-                is_active: true,
+                is_active,
                 is_zoomed: false,
                 left: 0,
                 top: 0,
@@ -132,8 +205,7 @@ impl TermWindow {
 
     pub(super) fn resize_command_drawer(&self) {
         if let Some(pane) = self.command_drawer.pane.as_ref() {
-            pane.resize(drawer_size(self.terminal_size, self.command_drawer.cols))
-                .ok();
+            pane.resize(self.command_drawer_size()).ok();
         }
     }
 
@@ -161,6 +233,27 @@ impl TermWindow {
             }
             self.close_command_drawer();
         }
+        self.command_drawer.cols = drawer.cols;
+        self.command_drawer.show_when_started = true;
+        self.start_command_drawer(drawer.command.clone());
+    }
+
+    /// Start the strip's command in the drawer, unless it has a pane or one is
+    /// being started. It is not started again by itself when it ends: a
+    /// command that fails at once would then be started without end. The next
+    /// toggle, or a reload of the config, starts it.
+    pub(super) fn start_command_drawer_strip(&mut self) {
+        if self.command_drawer.pane.is_some() || self.command_drawer.starting {
+            return;
+        }
+        if let Some(strip) = &self.config.command_drawer_strip {
+            let command = strip.command.clone();
+            self.command_drawer.show_when_started = false;
+            self.start_command_drawer(command);
+        }
+    }
+
+    fn start_command_drawer(&mut self, command: SpawnCommand) {
         if self.command_drawer.starting {
             return;
         }
@@ -169,9 +262,15 @@ impl TermWindow {
             None => return,
         };
         self.command_drawer.starting = true;
-        self.command_drawer.cols = drawer.cols;
-        let spawn = drawer.command.clone();
-        let size = drawer_size(self.terminal_size, drawer.cols);
+        let mut spawn = command.clone();
+        let mux_window_id = self.mux_window_id;
+        if self.config.command_drawer_strip.is_some() {
+            // Its pane is in no window, so the mux could not tell it.
+            spawn
+                .set_environment_variables
+                .insert("WEZTERM_WINDOW".to_string(), mux_window_id.to_string());
+        }
+        let size = self.command_drawer_size();
         let term_config = Arc::new(TermConfig::with_config(self.config.clone()));
         promise::spawn::spawn(async move {
             let started = start_command(spawn, size, term_config)
@@ -180,15 +279,25 @@ impl TermWindow {
             window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
                 tw.command_drawer.starting = false;
                 match started {
+                    // The command was told of a window that is no longer the
+                    // one shown here.
+                    Ok(_)
+                        if tw.mux_window_id != mux_window_id
+                            && tw.config.command_drawer_strip.is_some() =>
+                    {
+                        tw.start_command_drawer(command)
+                    }
                     Ok(pane) => {
-                        tw.hide_command_overlay();
                         tw.command_drawer.pane = Some(pane.take());
-                        tw.command_drawer.shown = true;
+                        if tw.command_drawer.show_when_started {
+                            tw.hide_command_overlay();
+                            tw.command_drawer.shown = true;
+                        }
                         // The window may have changed size while it started.
                         tw.resize_command_drawer();
                         tw.command_drawer_changed();
                     }
-                    Err(err) => log::error!("ToggleCommandDrawer: {:#}", err),
+                    Err(err) => log::error!("command drawer: {:#}", err),
                 }
             })));
         })
@@ -198,17 +307,29 @@ impl TermWindow {
     /// Hide the drawer, leaving its command running.
     pub(super) fn hide_command_drawer(&mut self) {
         if std::mem::take(&mut self.command_drawer.shown) {
+            self.resize_command_drawer();
             self.command_drawer_changed();
         }
     }
 
+    /// The window now shows another mux window. The strip's command is told
+    /// at its start which one it belongs to, so it is started again.
+    pub(super) fn command_drawer_window_changed(&mut self) {
+        self.hide_command_drawer();
+        if self.config.command_drawer_strip.is_some() {
+            self.close_command_drawer();
+            self.start_command_drawer_strip();
+        }
+    }
+
     /// If the drawer has the keyboard, end it and return true: a close action
-    /// then closes it, not the pane beside it.
+    /// then closes it, not the pane beside it. The strip gets a new one.
     pub(super) fn close_command_drawer_on_top(&mut self) -> bool {
         if self.command_drawer_on_top().is_none() {
             return false;
         }
         self.close_command_drawer();
+        self.start_command_drawer_strip();
         self.command_drawer_changed();
         true
     }
@@ -252,17 +373,56 @@ impl TermWindow {
     /// The x coordinate where the drawer ends, while it is shown.
     pub(super) fn command_drawer_right_edge(&self) -> Option<f32> {
         self.command_drawer_on_top()?;
-        let size = drawer_size(self.terminal_size, self.command_drawer.cols);
-        if size.cols >= self.terminal_size.cols {
+        let size = self.command_drawer_size();
+        if size.cols >= self.command_drawer_area().cols {
             // It is painted through the padding at the right as well.
             return Some(self.dimensions.pixel_width as f32);
         }
         Some(
-            self.get_os_border().left.get() as f32
-                + self.padding_left_top().0
+            self.get_os_border().left.get() as f32 + self.padding_left_top().0
+                - self.command_drawer_offset()
                 + size.pixel_width as f32
                 + self.render_metrics.cell_size.width as f32 / 2.,
         )
+    }
+
+    /// The x coordinate where the strip ends: half way through the padding
+    /// between it and the tab area.
+    pub(super) fn command_drawer_strip_right_edge(&self) -> f32 {
+        let cells = self.command_drawer_size().pixel_width as f32;
+        let start = self.get_os_border().left.get() as f32 + self.padding_left_top().0;
+        let offset = self.command_drawer_offset();
+        start - ((offset - cells) / 2.).max(0.)
+    }
+
+    /// The drawer's pane if a mouse event is for the strip: it is over the
+    /// strip, or it belongs to a press that was.
+    pub(super) fn command_drawer_strip_at(&self, event: &MouseEvent) -> Option<Arc<dyn Pane>> {
+        let pane = self.command_drawer_in_strip()?;
+        let inside = match self.current_mouse_capture {
+            Some(MouseCapture::TerminalPane { ref owner }) => owner
+                .upgrade()
+                .is_some_and(|owner| owner.pane_id() == pane.pane_id()),
+            Some(MouseCapture::UI) => false,
+            None => {
+                let bar = if self.show_tab_bar {
+                    self.tab_bar_pixel_height().unwrap_or(0.)
+                } else {
+                    0.
+                };
+                let height = self.dimensions.pixel_height as f32;
+                let rows = if self.config.tab_bar_at_bottom {
+                    0. ..height - bar
+                } else {
+                    bar..height
+                };
+                self.get_modal().is_none()
+                    && event.coords.x >= 0
+                    && (event.coords.x as f32) < self.command_drawer_strip_right_edge()
+                    && rows.contains(&(event.coords.y as f32))
+            }
+        };
+        inside.then_some(pane)
     }
 
     /// A press on the tab beside the drawer hides it and goes no further.
