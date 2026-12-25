@@ -70,7 +70,7 @@ impl PaneSelector {
         let border = term_window.get_os_border();
         let top_pixel_y = top_bar_height + padding_top + border.top.get() as f32;
 
-        let panes = term_window.get_panes_to_render();
+        let panes = term_window.get_panes_in_tab_area();
         let labels =
             crate::overlay::quickselect::compute_labels_for_alphabet(alphabet, panes.len());
 

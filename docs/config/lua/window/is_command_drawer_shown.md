@@ -17,3 +17,6 @@ end)
 
 return {}
 ```
+
+In the strip of [command_drawer_strip](../config/command_drawer_strip.md) the
+drawer counts as hidden.

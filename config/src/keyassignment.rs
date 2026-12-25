@@ -215,6 +215,19 @@ fn default_drawer_cols() -> usize {
     40
 }
 
+/// The `command_drawer_strip` config option.
+#[derive(Debug, Clone, PartialEq, FromDynamic, ToDynamic)]
+pub struct CommandDrawerStrip {
+    pub command: SpawnCommand,
+    /// How many columns the strip has.
+    #[dynamic(default = "default_strip_cols")]
+    pub cols: usize,
+}
+
+fn default_strip_cols() -> usize {
+    5
+}
+
 impl std::fmt::Debug for SpawnCommand {
     fn fmt(&self, fmt: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(fmt, "{}", self)

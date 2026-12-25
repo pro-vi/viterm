@@ -56,4 +56,7 @@ wezterm.on('user-var-changed', function(window, pane, name, value)
 end)
 ```
 
+Set [command_drawer_strip](../config/command_drawer_strip.md) to keep the
+drawer's program in view in a narrow strip while the drawer is closed.
+
 See also [window:is_command_drawer_shown()](../window/is_command_drawer_shown.md).

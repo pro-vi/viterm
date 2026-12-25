@@ -30,7 +30,8 @@ impl super::TermWindow {
         // The drawer covers the splits beneath it.
         let covered = self
             .command_drawer_right_edge()
-            .map_or(false, |edge| (x as f32) < edge);
+            .map_or(false, |edge| (x as f32) < edge)
+            || self.command_drawer_strip_at(event).is_some();
         self.ui_items
             .iter()
             .rev()
@@ -81,7 +82,15 @@ impl super::TermWindow {
             0
         } + border.top.get() as isize;
 
-        let (padding_left, padding_top) = self.padding_left_top();
+        let (mut padding_left, padding_top) = self.padding_left_top();
+
+        // The strip takes the events over it and leaves the keyboard where it
+        // is. The drawer's columns start where the strip's do.
+        let strip = self.command_drawer_strip_at(&event);
+        if strip.is_some() || self.command_drawer_on_top().is_some() {
+            padding_left -= self.command_drawer_offset();
+        }
+        let pane = strip.unwrap_or(pane);
 
         let y = (event
             .coords
@@ -689,8 +698,14 @@ impl super::TermWindow {
             Some(MouseCapture::TerminalPane(_))
         );
 
+        // The position is already the strip's own when the event is for it.
+        let panes = match self.command_drawer_in_strip() {
+            Some(strip) if strip.pane_id() == pane.pane_id() => vec![],
+            Some(_) => self.get_panes_in_tab_area(),
+            None => self.get_panes_to_render(),
+        };
         // The last pane that holds a cell is the one drawn on top there.
-        for pos in self.get_panes_to_render().into_iter().rev() {
+        for pos in panes.into_iter().rev() {
             if !is_already_captured
                 && row >= pos.top as i64
                 && row <= (pos.top + pos.height) as i64
