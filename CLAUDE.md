@@ -73,6 +73,12 @@ whose paths differ, and reuses the rest: on 2026-11-25 the GUI's debug build
 compiled 61 crates, 60 of them the workspace's own, in 2 min 26 s with
 `CARGO_BUILD_JOBS=1`.
 
+Before the first build with a cloned target, mark the new worktree's sources as
+newer: `git ls-files -z | xargs -0 touch -c`. Cargo compares file times, and a
+clone can be newer than the sources just checked out: on 2026-12-24 a build took
+the `config` crate of another branch from its cloned target as current. That one
+failed to compile; one that compiles would test the other branch's code.
+
 ```bash
 git worktree add -b unit/<slug> ~/Development/_worktrees/viterm-<slug> \
   $(git merge-base build upstream/main)      # or off the unit it truly needs
@@ -236,6 +242,7 @@ cp -R WezTerm-macos-<tag>/WezTerm.app "$e.new" &&
   mv "$e.new" "$e" &&
   rm -rf WezTerm-macos-<tag> WezTerm-macos-<tag>.zip
 viterm reload-gui --all                      # open windows move to the new engine, panes kept
+                                             # (refuses when the window host changed, see below)
 ```
 
 `~/.local/opt/viterm-engine.app` is the engine: the binaries ViTerm runs. It is
@@ -260,7 +267,14 @@ lists it under its new name (checked on macOS 26.7.1, 2026-10-19).
 code the GUI runs (the picker, the tab bar) loads without anyone quitting
 ViTerm; the mux server stays on the engine it started from until
 `viterm restart`, which ends every pane's program (bootstrap 481ea951,
-2026-12-10). Never keep a copy under `target/`, which `cargo clean` deletes.
+2026-12-10). It replaces the renderer inside each window's host process, so it
+answers `reopen_required` when the installed engine was built with a different
+host. Then run `viterm reload-gui --reopen`, which replaces the whole window
+process, keeps the panes of the mux server, and can lose state only the window
+held. It refuses while the window itself runs a program, such as one in an open
+command drawer: close that program first (read in bootstrap's
+`scripts/viterm-reload-gui.py` as of e01c7223, 2026-12-25). Never keep a
+rollback copy under `target/`, which `cargo clean` deletes.
 
 The engine is signed with the fixed local identity `provi-codesign` (a self-signed
 code-signing certificate in the login keychain, the one uttr's
