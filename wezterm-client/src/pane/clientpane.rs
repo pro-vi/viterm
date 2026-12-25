@@ -492,6 +492,13 @@ impl ClientPane {
     }
 }
 
+/// Whether to tell the server that `pane` has the focus. Painting a window
+/// asks as well as a change of focus, and a client that is attaching
+/// passively would move the tab of the one still in use.
+fn announces_focus(passive: bool, announced: Option<PaneId>, pane: PaneId) -> bool {
+    !passive && announced != Some(pane)
+}
+
 #[async_trait(?Send)]
 impl Pane for ClientPane {
     fn pane_id(&self) -> PaneId {
@@ -822,7 +829,11 @@ impl Pane for ClientPane {
 
     fn advise_focus(&self) {
         let mut focused_pane = self.client.focused_remote_pane_id.lock().unwrap();
-        if *focused_pane != Some(self.remote_pane_id) {
+        if announces_focus(
+            crate::passive::is_passive(),
+            *focused_pane,
+            self.remote_pane_id,
+        ) {
             focused_pane.replace(self.remote_pane_id);
             let client = Arc::clone(&self.client);
             let remote_pane_id = self.remote_pane_id;
@@ -1007,6 +1018,16 @@ mod test {
             Some(own),
             "the layout size, not the reported one"
         );
+    }
+
+    #[test]
+    fn a_passive_client_keeps_its_focus_to_itself() {
+        assert!(!announces_focus(true, None, 1));
+        // Nothing was recorded as announced, so the first paint after the
+        // promotion tells the server.
+        assert!(announces_focus(false, None, 1));
+        assert!(!announces_focus(false, Some(1), 1));
+        assert!(announces_focus(false, Some(2), 1));
     }
 
     #[test]
