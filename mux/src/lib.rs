@@ -1,4 +1,5 @@
 use crate::client::{ClientId, ClientInfo};
+use crate::lock::LendingMutex;
 use crate::pane::{CachePolicy, Pane, PaneId};
 use crate::ssh_agent::AgentProxy;
 use crate::tab::{NotifyMux, SplitRequest, Tab, TabId};
@@ -32,6 +33,7 @@ pub mod client;
 pub mod connui;
 pub mod domain;
 pub mod localpane;
+mod lock;
 pub mod pane;
 pub mod renderable;
 pub mod ssh;
@@ -500,7 +502,7 @@ fn read_from_pane_pty(
 }
 
 lazy_static::lazy_static! {
-    static ref MUX: Mutex<Option<Arc<Mux>>> = Mutex::new(None);
+    static ref MUX: LendingMutex<Option<Arc<Mux>>> = LendingMutex::new(None);
 }
 
 pub struct MuxWindowBuilder {

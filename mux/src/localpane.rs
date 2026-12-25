@@ -5,7 +5,7 @@ use crate::pane::{
 };
 use crate::renderable::*;
 use crate::tmux::{TmuxDomain, TmuxDomainState};
-use crate::{Domain, Mux, MuxNotification};
+use crate::{Domain, LendingMutex, Mux, MuxNotification};
 use anyhow::Error;
 use async_trait::async_trait;
 use config::keyassignment::ScrollbackEraseMode;
@@ -123,7 +123,7 @@ pub enum LocalPaneConnectionState {
 
 pub struct LocalPane {
     pane_id: PaneId,
-    terminal: Mutex<Terminal>,
+    terminal: LendingMutex<Terminal>,
     process: Mutex<ProcessState>,
     pty: Mutex<Box<dyn MasterPty>>,
     writer: Mutex<Box<dyn Write + Send>>,
@@ -133,7 +133,7 @@ pub struct LocalPane {
     tmux_domain: Mutex<Option<Arc<TmuxDomainState>>>,
     proc_list: Mutex<Option<CachedProcInfo>>,
     #[cfg(unix)]
-    leader: Arc<Mutex<Option<CachedLeaderInfo>>>,
+    leader: Arc<LendingMutex<Option<CachedLeaderInfo>>>,
     command_description: String,
 }
 
@@ -1051,7 +1051,7 @@ impl LocalPane {
 
         Self {
             pane_id,
-            terminal: Mutex::new(terminal),
+            terminal: LendingMutex::new(terminal),
             process: Mutex::new(ProcessState::Running {
                 child_waiter: process,
                 pid,
@@ -1066,7 +1066,7 @@ impl LocalPane {
             tmux_domain: Mutex::new(None),
             proc_list: Mutex::new(None),
             #[cfg(unix)]
-            leader: Arc::new(Mutex::new(None)),
+            leader: Arc::new(LendingMutex::new(None)),
             command_description,
         }
     }
