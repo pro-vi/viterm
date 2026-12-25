@@ -11,6 +11,14 @@ use std::time::{Duration, Instant};
 use tabout::{tabulate_output, Alignment, Column};
 
 static ENABLE_STAT_PRINT: AtomicBool = AtomicBool::new(true);
+
+/// A timing row counts the values that took longer than each of these.
+const SLOW_LIMITS: [Duration; 3] = [
+    Duration::from_millis(30),
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+];
+
 lazy_static::lazy_static! {
     static ref INNER: Arc<Mutex<Inner>> = make_inner();
 }
@@ -109,11 +117,13 @@ impl metrics::HistogramFn for Throughput {
 }
 
 /// The histogram keeps 2 significant digits and no sum, so the exact count
-/// and sum of what it accepted are kept beside it.
+/// and sum of what it accepted are kept beside it, as are the counts over
+/// `SLOW_LIMITS`, which mean nothing for a `.size` key.
 struct Recorded {
     hist: Histogram<u64>,
     count: u64,
     sum: u128,
+    slow: [u64; SLOW_LIMITS.len()],
 }
 
 struct ScaledHistogram {
@@ -128,6 +138,7 @@ impl ScaledHistogram {
                 hist: Histogram::new(2).expect("failed to create new Histogram"),
                 count: 0,
                 sum: 0,
+                slow: [0; SLOW_LIMITS.len()],
             }),
             scale,
         })
@@ -155,31 +166,41 @@ impl ScaledHistogram {
         (p50, p75, p95)
     }
 
-    /// The printed row: percentiles, count and total, each value in the
-    /// histogram's own unit (bytes for a `.size` key, else a duration).
+    /// The printed row, one cell for each of `histogram_columns`. Percentiles
+    /// and total are bytes for a `.size` key, else durations; a `.size` key
+    /// prints `-` for the slow counts.
     fn row(&self, key: &Key) -> Vec<String> {
-        let (count, sum) = self.totals();
+        // Read under one lock, so that the counts and the sum cover the same
+        // values.
+        let (count, sum, slow) = {
+            let recorded = self.hist.lock();
+            (recorded.count, recorded.sum, recorded.slow)
+        };
         if key.name().ends_with(".size") {
             let (p50, p75, p95) = self.percentiles();
-            vec![
+            let mut row = vec![
                 key.to_string(),
                 p50.to_string(),
                 p75.to_string(),
                 p95.to_string(),
                 count.to_string(),
                 sum.to_string(),
-            ]
+            ];
+            row.extend(SLOW_LIMITS.map(|_| "-".to_string()));
+            row
         } else {
             let (p50, p75, p95) = self.latency_percentiles();
             let total = Duration::from_nanos(sum.min(u64::MAX as u128) as u64);
-            vec![
+            let mut row = vec![
                 key.to_string(),
                 format!("{:.2?}", p50),
                 format!("{:.2?}", p75),
                 format!("{:.2?}", p95),
                 count.to_string(),
                 format!("{:.2?}", total),
-            ]
+            ];
+            row.extend(slow.map(|over| over.to_string()));
+            row
         }
     }
 }
@@ -191,8 +212,26 @@ impl metrics::HistogramFn for ScaledHistogram {
         if recorded.hist.record(value).is_ok() {
             recorded.count += 1;
             recorded.sum += value as u128;
+            let value = Duration::from_nanos(value);
+            for (over, limit) in recorded.slow.iter_mut().zip(SLOW_LIMITS) {
+                *over += u64::from(value > limit);
+            }
         }
     }
+}
+
+/// Each name is one word, as is each cell `row` prints after the key, so a
+/// reader can match the two by splitting on whitespace.
+fn histogram_columns() -> Vec<Column> {
+    ["STAT", "p50", "p75", "p95", "count", "total"]
+        .iter()
+        .map(|name| name.to_string())
+        .chain(SLOW_LIMITS.iter().map(|limit| format!(">{:?}", limit)))
+        .map(|name| Column {
+            name,
+            alignment: Alignment::Left,
+        })
+        .collect()
 }
 
 fn pctile_latency(histogram: &Histogram<u64>, p: f64) -> Duration {
@@ -248,32 +287,7 @@ impl Inner {
                 alignment: Alignment::Left,
             },
         ];
-        let cols = vec![
-            Column {
-                name: "STAT".to_string(),
-                alignment: Alignment::Left,
-            },
-            Column {
-                name: "p50".to_string(),
-                alignment: Alignment::Left,
-            },
-            Column {
-                name: "p75".to_string(),
-                alignment: Alignment::Left,
-            },
-            Column {
-                name: "p95".to_string(),
-                alignment: Alignment::Left,
-            },
-            Column {
-                name: "count".to_string(),
-                alignment: Alignment::Left,
-            },
-            Column {
-                name: "total".to_string(),
-                alignment: Alignment::Left,
-            },
-        ];
+        let cols = histogram_columns();
         let count_cols = vec![
             Column {
                 name: "STAT".to_string(),
@@ -630,6 +644,50 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use metrics::HistogramFn;
+    use tabout::tabulate_output_as_string;
+
+    #[test]
+    fn slow_counts_take_only_values_over_a_limit() {
+        let slow_counts = |durations: [Duration; 3]| {
+            let hist = ScaledHistogram::new(1_000_000_000.0);
+            for duration in durations {
+                hist.record(duration.as_secs_f64());
+            }
+            let recorded = hist.hist.lock();
+            recorded.slow
+        };
+        // Closer to each limit than the histogram's 2 significant digits.
+        let past = SLOW_LIMITS.map(|limit| limit + Duration::from_nanos(1));
+        assert_eq!(slow_counts(SLOW_LIMITS), [2, 1, 0]);
+        assert_eq!(slow_counts(past), [3, 2, 1]);
+        assert_eq!(slow_counts([Duration::from_secs(4); 3]), [3, 3, 3]);
+    }
+
+    #[test]
+    fn every_histogram_row_has_one_word_per_column() {
+        let timing = ScaledHistogram::new(1_000_000_000.0);
+        timing.record(0.150);
+        let size = ScaledHistogram::new(1.0);
+        size.record(200_000_000.0);
+        let table = tabulate_output_as_string(
+            &histogram_columns(),
+            &[
+                timing.row(&Key::from_name("rpc")),
+                size.row(&Key::from_name("pdu.size")),
+            ],
+        )
+        .unwrap();
+        let words: Vec<Vec<&str>> = table
+            .lines()
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+        assert_eq!(
+            words[0],
+            ["STAT", "p50", "p75", "p95", "count", "total", ">30ms", ">100ms", ">250ms"]
+        );
+        assert_eq!(words[1][4..], ["1", "150.00ms", "1", "1", "0"]);
+        assert_eq!(words[2][4..], ["1", "200000000", "-", "-", "-"]);
+    }
 
     #[test]
     fn latency_row_has_exact_count_and_total() {
@@ -650,14 +708,14 @@ mod tests {
         hist.record(10.0);
         hist.record(20.0);
         let row = hist.row(&Key::from_name("pdu.encode.size"));
-        assert_eq!(row[1..], ["10", "20", "20", "2", "30"]);
+        assert_eq!(row[1..], ["10", "20", "20", "2", "30", "-", "-", "-"]);
     }
 
     #[test]
     fn empty_histogram_row_is_zero() {
         let hist = ScaledHistogram::new(1_000_000_000.0);
         let row = hist.row(&Key::from_name("gui.tabbar.rebuild"));
-        assert_eq!(row[4..], ["0", "0.00ns"]);
+        assert_eq!(row[4..], ["0", "0.00ns", "0", "0", "0"]);
     }
 
     #[test]
