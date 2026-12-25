@@ -1,4 +1,4 @@
-use crate::domain::DomainId;
+use crate::domain::{raise_writing_thread, DomainId};
 use crate::localpane::LocalPane;
 use crate::pane::{alloc_pane_id, PaneId};
 use crate::tab::{NotifyMux, SplitDirection, SplitRequest, SplitSize, Tab, TabId};
@@ -214,7 +214,7 @@ impl TmuxDomainState {
             std::sync::Arc::new(config::TermConfig::new()),
             "WezTerm",
             config::wezterm_version(),
-            pane_pty.take_writer()?,
+            raise_writing_thread(pane_pty.take_writer()?),
         );
 
         Ok(Arc::new(LocalPane::new(

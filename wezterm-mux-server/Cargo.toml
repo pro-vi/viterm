@@ -28,6 +28,9 @@ wezterm-stats.workspace = true
 wezterm-gui-subcommands.workspace = true
 wezterm-term.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [target."cfg(windows)".dependencies]
 winapi = { workspace=true, features = [ "winuser" ]}
 

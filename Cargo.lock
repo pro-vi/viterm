@@ -7250,6 +7250,7 @@ dependencies = [
  "openssl",
  "portable-pty",
  "promise",
+ "tempfile",
  "umask",
  "wezterm-blob-leases",
  "wezterm-gui-subcommands",

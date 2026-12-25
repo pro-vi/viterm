@@ -1,5 +1,5 @@
 use crate::connui::ConnectionUI;
-use crate::domain::{alloc_domain_id, Domain, DomainId, DomainState};
+use crate::domain::{alloc_domain_id, raise_writing_thread, Domain, DomainId, DomainState};
 use crate::localpane::LocalPane;
 use crate::pane::{alloc_pane_id, Pane, PaneId};
 use crate::Mux;
@@ -762,7 +762,7 @@ impl Domain for RemoteSshDomain {
             std::sync::Arc::new(config::TermConfig::new()),
             "WezTerm",
             config::wezterm_version(),
-            writer,
+            raise_writing_thread(writer),
         );
 
         let pane: Arc<dyn Pane> = Arc::new(LocalPane::new(

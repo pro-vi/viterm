@@ -110,9 +110,9 @@ pub struct Mux {
     default_domain: RwLock<Option<Arc<dyn Domain>>>,
     domains: RwLock<HashMap<DomainId, Arc<dyn Domain>>>,
     domains_by_name: RwLock<HashMap<String, Arc<dyn Domain>>>,
-    subscribers: RwLock<HashMap<usize, Box<dyn Fn(MuxNotification) -> bool + Send + Sync>>>,
+    subscribers: LendingMutex<HashMap<usize, Box<dyn Fn(MuxNotification) -> bool + Send + Sync>>>,
     banner: RwLock<Option<String>>,
-    clients: RwLock<HashMap<ClientId, ClientInfo>>,
+    clients: LendingMutex<HashMap<ClientId, ClientInfo>>,
     identity: RwLock<Option<Arc<ClientId>>>,
     num_panes_by_workspace: RwLock<HashMap<String, usize>>,
     main_thread_id: std::thread::ThreadId,
@@ -579,9 +579,9 @@ impl Mux {
             default_domain: RwLock::new(default_domain),
             domains_by_name: RwLock::new(domains_by_name),
             domains: RwLock::new(domains),
-            subscribers: RwLock::new(HashMap::new()),
+            subscribers: LendingMutex::new(HashMap::new()),
             banner: RwLock::new(None),
-            clients: RwLock::new(HashMap::new()),
+            clients: LendingMutex::new(HashMap::new()),
             identity: RwLock::new(None),
             num_panes_by_workspace: RwLock::new(HashMap::new()),
             main_thread_id: std::thread::current().id(),
@@ -620,7 +620,7 @@ impl Mux {
     }
 
     pub fn client_had_input(&self, client_id: &ClientId) {
-        if let Some(info) = self.clients.write().get_mut(client_id) {
+        if let Some(info) = self.clients.lock().get_mut(client_id) {
             info.update_last_input();
         }
         if let Some(agent) = &self.agent {
@@ -644,14 +644,14 @@ impl Mux {
         &self,
         client_id: &ClientId,
     ) -> Option<(DomainId, WindowId, TabId, PaneId)> {
-        let pane_id = self.clients.read().get(client_id)?.focused_pane_id?;
+        let pane_id = self.clients.lock().get(client_id)?.focused_pane_id?;
         let (domain, window, tab) = self.resolve_pane_id(pane_id)?;
         Some((domain, window, tab, pane_id))
     }
 
     pub fn record_focus_for_client(&self, client_id: &ClientId, pane_id: PaneId) {
         let mut prior = None;
-        if let Some(info) = self.clients.write().get_mut(client_id) {
+        if let Some(info) = self.clients.lock().get_mut(client_id) {
             prior = info.focused_pane_id;
             info.update_focused_pane(pane_id);
         }
@@ -707,13 +707,13 @@ impl Mux {
 
     pub fn register_client(&self, client_id: Arc<ClientId>) {
         self.clients
-            .write()
+            .lock()
             .insert((*client_id).clone(), ClientInfo::new(client_id));
     }
 
     pub fn iter_clients(&self) -> Vec<ClientInfo> {
         self.clients
-            .read()
+            .lock()
             .values()
             .map(|info| info.clone())
             .collect()
@@ -751,7 +751,7 @@ impl Mux {
             .as_ref()
             .and_then(|ident| {
                 self.clients
-                    .read()
+                    .lock()
                     .get(&ident)
                     .and_then(|info| info.active_workspace.clone())
             })
@@ -760,15 +760,19 @@ impl Mux {
 
     /// Returns the effective active workspace name for a given client
     pub fn active_workspace_for_client(&self, ident: &Arc<ClientId>) -> String {
-        self.clients
-            .read()
-            .get(&ident)
-            .and_then(|info| info.active_workspace.clone())
-            .unwrap_or_else(|| self.get_default_workspace())
+        let workspace = self
+            .clients
+            .lock()
+            .get(ident)
+            .and_then(|info| info.active_workspace.clone());
+        // This locks the config.  A thread that loads a config holds that lock and
+        // can then lock `clients`, to read the active workspace.  Holding both here
+        // could deadlock with it.
+        workspace.unwrap_or_else(|| self.get_default_workspace())
     }
 
     pub fn set_active_workspace_for_client(&self, ident: &Arc<ClientId>, workspace: &str) {
-        let mut clients = self.clients.write();
+        let mut clients = self.clients.lock();
         if let Some(info) = clients.get_mut(&ident) {
             info.active_workspace.replace(workspace.to_string());
             self.notify(MuxNotification::ActiveWorkspaceChanged(ident.clone()));
@@ -822,7 +826,7 @@ impl Mux {
         for window_id in moved {
             self.notify(MuxNotification::WindowWorkspaceChanged(window_id));
         }
-        for client in self.clients.write().values_mut() {
+        for client in self.clients.lock().values_mut() {
             if client.active_workspace.as_deref() == Some(old_workspace) {
                 client.active_workspace.replace(new_workspace.to_string());
                 self.notify(MuxNotification::ActiveWorkspaceChanged(
@@ -852,7 +856,7 @@ impl Mux {
     }
 
     pub fn unregister_client(&self, client_id: &ClientId) {
-        self.clients.write().remove(client_id);
+        self.clients.lock().remove(client_id);
     }
 
     pub fn subscribe<F>(&self, subscriber: F)
@@ -860,13 +864,11 @@ impl Mux {
         F: Fn(MuxNotification) -> bool + 'static + Send + Sync,
     {
         let sub_id = LAST_SUBSCRIBER_ID.fetch_add(1, Ordering::Relaxed);
-        self.subscribers
-            .write()
-            .insert(sub_id, Box::new(subscriber));
+        self.subscribers.lock().insert(sub_id, Box::new(subscriber));
     }
 
     pub fn notify(&self, notification: MuxNotification) {
-        let mut subscribers = self.subscribers.write();
+        let mut subscribers = self.subscribers.lock();
         subscribers.retain(|_, notify| notify(notification.clone()));
     }
 

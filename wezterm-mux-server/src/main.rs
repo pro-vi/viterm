@@ -7,7 +7,7 @@ use portable_pty::cmdbuilder::CommandBuilder;
 use std::ffi::OsString;
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use wezterm_gui_subcommands::*;
 use wezterm_mux_server_impl::update_mux_domains_for_server;
@@ -238,6 +238,13 @@ fn run() -> anyhow::Result<()> {
         e
     })?;
 
+    let _config_subscription = config::subscribe_to_config_reload(|| {
+        // The config is locked now, so read it later.
+        promise::spawn::spawn_into_main_thread(async { update_priority() }).detach();
+        true
+    });
+    update_priority();
+
     let activity = Activity::new();
 
     promise::spawn::spawn(async move {
@@ -251,6 +258,45 @@ fn run() -> anyhow::Result<()> {
     loop {
         executor.tick()?;
     }
+}
+
+/// A keystroke and its echo pass through this thread, and through the one on which
+/// async-io waits for sockets.  On macOS, let both run ahead of ordinary programs if
+/// the config says so.  The role set here also lets the threads that write to a pty
+/// raise themselves.  Call this on the main thread, outside `block_on`.
+fn update_priority() {
+    use promise::priority::{
+        lower_reactor_thread, lower_this_thread, raise_reactor_thread, raise_this_thread,
+        set_app_role,
+    };
+
+    // Another process can change the role of this one.  A reload that does not
+    // change this option must not undo that.
+    static APPLIED: Mutex<Option<bool>> = Mutex::new(None);
+    let on = configuration().mux_server_interactive_priority;
+    if APPLIED.lock().unwrap().replace(on) == Some(on) {
+        return;
+    }
+
+    let role = set_app_role(on);
+    let (this_thread, reactor_thread) = if on {
+        (raise_this_thread(), raise_reactor_thread())
+    } else {
+        (lower_this_thread(), lower_reactor_thread())
+    };
+    let mut report = vec![];
+    for (name, value) in [
+        ("role", role),
+        ("main thread priority", this_thread),
+        ("async-io", reactor_thread),
+    ] {
+        match value {
+            Ok(Some(value)) => report.push(format!("{name} {value}")),
+            Ok(None) => return, // not on this system
+            Err(err) => log::warn!("scheduling: {name}: {err:#}"),
+        }
+    }
+    log::info!("scheduling: {}", report.join(", "));
 }
 
 async fn trigger_mux_startup(lua: Option<Rc<mlua::Lua>>) -> anyhow::Result<()> {
