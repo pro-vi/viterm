@@ -117,9 +117,14 @@ impl TermWindow {
         }
         let x = (px / self.render_metrics.cell_size.width) as usize;
         let y = (py / self.render_metrics.cell_size.height) as usize;
-        let pos = self.panes_for_pointer(event).into_iter().rev().find(|p| {
-            (p.left..p.left + p.width).contains(&x) && (p.top..p.top + p.height).contains(&y)
-        })?;
+        let for_drawer = self.is_for_command_drawer(event);
+        let pos = self
+            .panes_for_pointer(for_drawer)
+            .into_iter()
+            .rev()
+            .find(|p| {
+                (p.left..p.left + p.width).contains(&x) && (p.top..p.top + p.height).contains(&y)
+            })?;
         let pane = &*pos.pane;
         let domain = Mux::get().get_domain(pane.domain_id())?;
         if !config.domains.iter().any(|d| d == domain.domain_name()) {

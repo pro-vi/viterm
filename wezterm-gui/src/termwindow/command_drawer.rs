@@ -34,6 +34,8 @@ pub struct CommandDrawerState {
     show_when_started: bool,
     /// The button whose press hid the drawer. Its release goes nowhere else.
     dismissed_by: Option<MousePress>,
+    /// The command the pane was started with, if it was the strip's.
+    strip_command: Option<SpawnCommand>,
 }
 
 impl CommandDrawerState {
@@ -61,6 +63,20 @@ impl CommandDrawerState {
             ..Default::default()
         }
     }
+
+    /// True if the pane was started for the strip and `configured`, the
+    /// command that the config now has for it, is another or none. An open
+    /// drawer is in use, and stays.
+    fn is_outdated_strip(&self, configured: Option<&SpawnCommand>) -> bool {
+        !self.shown && self.strip_command.is_some() && self.strip_command.as_ref() != configured
+    }
+}
+
+/// True if the command ended and its pane is not yet removed, or if it could
+/// not be started: of local panes, only that one, which holds the reason, has
+/// an exit behavior of its own.
+fn has_ended(pane: &Arc<dyn Pane>) -> bool {
+    pane.is_dead() || pane.exit_behavior().is_some()
 }
 
 /// The size of a drawer `cols` wide in a tab area of size `area`.
@@ -134,14 +150,14 @@ impl TermWindow {
             .is_some_and(|(strip, owner)| strip.pane_id() == owner.pane_id())
     }
 
-    /// The drawer's pane while it is in the strip. One that exit_behavior kept
-    /// after its command ended is not shown there.
+    /// The drawer's pane while it is in the strip. One whose command has ended
+    /// is not shown there.
     pub(super) fn command_drawer_in_strip(&self) -> Option<Arc<dyn Pane>> {
         if self.command_drawer.shown || self.config.command_drawer_strip.is_none() {
             return None;
         }
         let pane = self.command_drawer.pane.clone()?;
-        (!pane.is_dead()).then_some(pane)
+        (!has_ended(&pane)).then_some(pane)
     }
 
     /// How far the drawer's first column is to the left of the tab area's:
@@ -230,11 +246,10 @@ impl TermWindow {
     pub(super) fn toggle_command_drawer(&mut self, drawer: &CommandDrawer) {
         if let Some(pane) = self.command_drawer.pane.clone() {
             let show = !self.command_drawer.shown;
-            // A command that ended and whose pane exit_behavior kept is
-            // closed by a toggle that hides it, and started again by one
-            // that shows it.
-            if !pane.is_dead() || !show {
-                if pane.is_dead() {
+            // A pane whose command has ended is closed by a toggle that hides
+            // it, and the command is started again by one that shows it.
+            if !has_ended(&pane) || !show {
+                if has_ended(&pane) {
                     self.close_command_drawer();
                 } else {
                     self.command_drawer.cols = drawer.cols;
@@ -254,16 +269,30 @@ impl TermWindow {
         self.start_command_drawer(drawer.command.clone());
     }
 
-    /// Start the strip's command in the drawer, unless it has a pane or one is
-    /// being started. It is not started again by itself when it ends: a
-    /// command that fails at once would then be started without end. The next
-    /// toggle, or a reload of the config, starts it.
+    fn configured_strip_command(&self) -> Option<&SpawnCommand> {
+        self.config
+            .command_drawer_strip
+            .as_ref()
+            .map(|strip| &strip.command)
+    }
+
+    /// Bring a closed drawer in line with the config: end a strip's command
+    /// that it no longer asks for, and start its own unless the drawer has a
+    /// live pane. A command is not started again by itself when it ends: one
+    /// that fails at once would then be started without end. The next toggle,
+    /// or a reload of the config, starts it.
     pub(super) fn start_command_drawer_strip(&mut self) {
-        if self.command_drawer.pane.is_some() || self.command_drawer.starting {
+        if self.command_drawer.shown || self.command_drawer.starting {
             return;
         }
-        if let Some(strip) = &self.config.command_drawer_strip {
-            let command = strip.command.clone();
+        let command = self.configured_strip_command().cloned();
+        if let Some(pane) = &self.command_drawer.pane {
+            if !has_ended(pane) && !self.command_drawer.is_outdated_strip(command.as_ref()) {
+                return;
+            }
+            self.close_command_drawer();
+        }
+        if let Some(command) = command {
             self.command_drawer.show_when_started = false;
             self.start_command_drawer(command);
         }
@@ -304,13 +333,30 @@ impl TermWindow {
                         tw.start_command_drawer(command)
                     }
                     Ok(pane) => {
-                        tw.command_drawer.pane = Some(pane.take());
+                        let pane = pane.take();
+                        if !tw.command_drawer.show_when_started && has_ended(&pane) {
+                            log::error!(
+                                "command_drawer_strip: {:?} did not start, or ended at once",
+                                command.args
+                            );
+                        }
+                        tw.command_drawer.pane = Some(pane);
+                        tw.command_drawer.strip_command = (!tw.command_drawer.show_when_started
+                            || tw.configured_strip_command() == Some(&command))
+                        .then_some(command);
                         if tw.command_drawer.show_when_started {
                             tw.hide_command_overlay();
                             tw.command_drawer.shown = true;
                         }
-                        // The window may have changed size while it started.
+                        // The window may have changed size while it started,
+                        // and the config the strip.
                         tw.resize_command_drawer();
+                        if tw
+                            .command_drawer
+                            .is_outdated_strip(tw.configured_strip_command())
+                        {
+                            tw.start_command_drawer_strip();
+                        }
                         tw.command_drawer_changed();
                     }
                     Err(err) => log::error!("command drawer: {:#}", err),
@@ -432,13 +478,27 @@ impl TermWindow {
                 } else {
                     bar..height
                 };
-                self.get_modal().is_none()
-                    && event.coords.x >= 0
+                event.coords.x >= 0
                     && (event.coords.x as f32) < self.command_drawer_strip_right_edge()
                     && rows.contains(&(event.coords.y as f32))
             }
         };
         inside.then_some(pane)
+    }
+
+    /// True if a mouse event's column counts from the drawer's first one: the
+    /// event is for the strip, or the drawer is shown and is under the event
+    /// or had the press it belongs to.
+    pub(super) fn is_for_command_drawer(&self, event: &MouseEvent) -> bool {
+        match (self.command_drawer_on_top(), &self.current_mouse_capture) {
+            (Some(pane), Some(MouseCapture::TerminalPane { owner })) => owner
+                .upgrade()
+                .is_some_and(|owner| owner.pane_id() == pane.pane_id()),
+            (Some(_), _) => self
+                .command_drawer_right_edge()
+                .is_some_and(|edge| (event.coords.x as f32) < edge),
+            (None, _) => self.command_drawer_strip_at(event).is_some(),
+        }
     }
 
     /// A press on the tab beside the drawer hides it and goes no further.
@@ -521,6 +581,29 @@ mod test {
         ];
         let raised: Vec<bool> = (0..4).map(|i| is_raised(&panes, i)).collect();
         assert_eq!(raised, [false, false, false, true]);
+    }
+
+    #[test]
+    fn a_strip_is_outdated_once_the_config_asks_for_another() {
+        let command = |arg: &str| SpawnCommand {
+            args: Some(vec![arg.to_string()]),
+            ..Default::default()
+        };
+        let (a, b) = (command("a"), command("b"));
+        let running = |strip_command: Option<&SpawnCommand>, shown| CommandDrawerState {
+            strip_command: strip_command.cloned(),
+            shown,
+            ..Default::default()
+        };
+        assert!(!running(Some(&a), false).is_outdated_strip(Some(&a)));
+        assert!(running(Some(&a), false).is_outdated_strip(Some(&b)));
+        assert!(running(Some(&a), false).is_outdated_strip(None));
+        assert!(
+            !running(Some(&a), true).is_outdated_strip(Some(&b)),
+            "in use"
+        );
+        // A key started this one, and it may have work in it.
+        assert!(!running(None, false).is_outdated_strip(Some(&b)));
     }
 
     #[test]

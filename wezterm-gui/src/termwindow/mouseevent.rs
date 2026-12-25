@@ -28,10 +28,7 @@ impl super::TermWindow {
         let x = event.coords.x;
         let y = event.coords.y;
         // The drawer covers the splits beneath it.
-        let covered = self
-            .command_drawer_right_edge()
-            .map_or(false, |edge| (x as f32) < edge)
-            || self.command_drawer_strip_at(event).is_some();
+        let covered = self.is_for_command_drawer(event);
         self.ui_items
             .iter()
             .rev()
@@ -144,7 +141,7 @@ impl super::TermWindow {
         let (mut padding_left, padding_top) = self.padding_left_top();
 
         // The drawer's columns start where the strip's do.
-        if self.command_drawer_strip_at(event).is_some() || self.command_drawer_on_top().is_some() {
+        if self.is_for_command_drawer(event) {
             padding_left -= self.command_drawer_offset();
         }
 
@@ -154,13 +151,16 @@ impl super::TermWindow {
         )
     }
 
-    /// The panes that `content_pixels` can place an event in: over the strip
-    /// its own alone, and elsewhere all the others.
-    pub(super) fn panes_for_pointer(&self, event: &MouseEvent) -> Vec<PositionedPane> {
+    /// The panes that `content_pixels` can place an event in: the drawer's
+    /// alone if the event is for it, and otherwise all but that one, whose
+    /// columns are counted from another place.
+    pub(super) fn panes_for_pointer(&self, for_drawer: bool) -> Vec<PositionedPane> {
         let mut panes = self.get_panes_to_render();
-        if let Some(strip) = self.command_drawer_in_strip() {
-            let over = self.command_drawer_strip_at(event).is_some();
-            panes.retain(|pos| (pos.pane.pane_id() == strip.pane_id()) == over);
+        let drawer = self
+            .command_drawer_on_top()
+            .or_else(|| self.command_drawer_in_strip());
+        if let Some(drawer) = drawer {
+            panes.retain(|pos| (pos.pane.pane_id() == drawer.pane_id()) == for_drawer);
         }
         panes
     }
@@ -178,7 +178,7 @@ impl super::TermWindow {
         let follows_pointer = matches!(event.kind, WMEK::Press(_) | WMEK::VertWheel(_))
             || (event.kind == WMEK::Move && self.config.pane_focus_follows_mouse);
         let destination = if follows_pointer && self.current_mouse_capture.is_none() {
-            self.pane_at_cell(event, x as usize, y)
+            self.pane_at_cell(self.is_for_command_drawer(event), x as usize, y)
         } else {
             None
         };
@@ -222,8 +222,9 @@ impl super::TermWindow {
             .or_else(|| prior.and_then(|p| p.upgrade()))
             .or_else(|| self.get_active_pane_or_overlay())?;
         let (position, destination) = self.mouse_position(event, &pane);
+        let for_drawer = self.is_for_command_drawer(event);
         let pos =
-            destination.or_else(|| self.pane_at_cell(event, position.column, position.row))?;
+            destination.or_else(|| self.pane_at_cell(for_drawer, position.column, position.row))?;
         let column = position.column.saturating_sub(pos.left);
         let row = (position.row as usize).saturating_sub(pos.top);
         Some(super::scene::PointerCell {
@@ -264,7 +265,11 @@ impl super::TermWindow {
         up.modifiers = event.modifiers;
         let (position, _) = self.mouse_position(event, &pane);
         if let Some(pos) = self
-            .pane_at_cell(event, position.column, position.row)
+            .pane_at_cell(
+                self.is_for_command_drawer(event),
+                position.column,
+                position.row,
+            )
             .filter(|pos| Arc::ptr_eq(&pane, &pos.pane))
         {
             up.x = position.column.saturating_sub(pos.left);
@@ -293,6 +298,8 @@ impl super::TermWindow {
 
         // The strip takes the events over it and leaves the keyboard where it is.
         let pane = self.command_drawer_strip_at(&event).unwrap_or(pane);
+        // A release ends the capture that this depends on.
+        let for_drawer = self.is_for_command_drawer(&event);
         let (position, destination) = self.mouse_position(&event, &pane);
         let ClickPosition {
             column: x,
@@ -490,6 +497,7 @@ impl super::TermWindow {
                 event,
                 context,
                 capture_mouse,
+                for_drawer,
             );
         }
 
@@ -1108,14 +1116,17 @@ impl super::TermWindow {
         }
     }
 
-    fn pane_at_cell(&self, event: &MouseEvent, column: usize, row: i64) -> Option<PositionedPane> {
+    fn pane_at_cell(&self, for_drawer: bool, column: usize, row: i64) -> Option<PositionedPane> {
         // The last pane that holds a cell is the one drawn on top there.
-        self.panes_for_pointer(event).into_iter().rev().find(|pos| {
-            row >= pos.top as i64
-                && row <= (pos.top + pos.height) as i64
-                && column >= pos.left
-                && column <= pos.left + pos.width
-        })
+        self.panes_for_pointer(for_drawer)
+            .into_iter()
+            .rev()
+            .find(|pos| {
+                row >= pos.top as i64
+                    && row <= (pos.top + pos.height) as i64
+                    && column >= pos.left
+                    && column <= pos.left + pos.width
+            })
     }
 
     fn mouse_event_terminal(
@@ -1126,6 +1137,7 @@ impl super::TermWindow {
         event: MouseEvent,
         context: &dyn WindowOps,
         capture_mouse: bool,
+        for_drawer: bool,
     ) {
         let mut is_click_to_focus_pane = false;
 
@@ -1147,7 +1159,7 @@ impl super::TermWindow {
                     .into_iter()
                     .find(|pos| pane.pane_id() == pos.pane.pane_id())
             } else {
-                self.pane_at_cell(&event, column, row)
+                self.pane_at_cell(for_drawer, column, row)
             }
         });
         if let Some(pos) = destination {
