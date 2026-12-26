@@ -447,6 +447,41 @@ fn set_window_position(window: *mut Object, coords: ScreenPoint) {
 }
 
 impl Window {
+    /// True only on the main thread with a live, borrowable view and no
+    /// unfinished IME operation. A nested AppKit dispatch is not a boundary.
+    pub fn input_is_settled(&self) -> bool {
+        let Some(conn) = Connection::get() else {
+            return false;
+        };
+        let Ok(windows) = conn.windows.try_borrow() else {
+            return false;
+        };
+        let Some(w) = windows.get(&self.id) else {
+            return false;
+        };
+        let Ok(inner) = w.try_borrow() else {
+            return false;
+        };
+        let Some(view) = WindowView::get_this(unsafe { &**inner.view }) else {
+            return false;
+        };
+        let Ok(state) = view.inner.try_borrow() else {
+            return false;
+        };
+        state.ime_text.is_empty() && state.dead_pending.is_none() && !state.live_resizing
+    }
+
+    /// The caller explicitly requested a normal window. The user could
+    /// already have left fullscreen between queuing and dispatch.
+    pub fn leave_fullscreen(&self) {
+        Connection::with_window_inner(self.id, move |inner| {
+            if !inner.exit_native_fullscreen() {
+                inner.exit_simple_fullscreen();
+            }
+            Ok(())
+        });
+    }
+
     pub async fn new_window<F>(
         _class_name: &str,
         name: &str,
@@ -514,6 +549,7 @@ impl Window {
                 key_is_down: None,
                 dead_pending: None,
                 fullscreen: None,
+                changing_simple_fullscreen: false,
                 config: config.clone(),
                 ime_state: ImeDisposition::None,
                 ime_last_event: None,
@@ -1082,6 +1118,13 @@ impl WindowInner {
         }
     }
 
+    /// Whether this window is currently in simple (borderless) full screen mode.
+    pub(crate) fn is_simple_fullscreen(&self) -> bool {
+        WindowView::get_this(unsafe { &**self.view }).map_or(false, |window_view| {
+            window_view.inner.borrow().fullscreen.is_some()
+        })
+    }
+
     /// If we were in simple full screen mode, exit it and return true.
     /// Otherwise, return false
     fn exit_simple_fullscreen(&mut self) -> bool {
@@ -1097,25 +1140,35 @@ impl WindowInner {
     }
 
     fn toggle_simple_fullscreen(&mut self) {
-        let current_app = unsafe { NSApplication::sharedApplication(nil) };
-
         if let Some(window_view) = WindowView::get_this(unsafe { &**self.view }) {
-            let fullscreen = window_view.inner.borrow_mut().fullscreen.take();
+            // Changing the title bar can synchronously report the scale of a
+            // different display. A resize for that intermediate frame would
+            // queue a second size change after we restore the saved frame.
+            let fullscreen = {
+                let mut inner = window_view.inner.borrow_mut();
+                inner.changing_simple_fullscreen = true;
+                inner.fullscreen.take()
+            };
             match fullscreen {
                 Some(saved_rect) => unsafe {
-                    // Restore prior dimensions
-                    self.window.orderOut_(nil);
+                    // Restoring a background window must not bring it forward.
+                    let key: BOOL = msg_send![*self.window, isKeyWindow];
+                    if key == YES {
+                        self.window.orderOut_(nil);
+                    }
                     apply_decorations_to_window(
                         &self.window,
                         self.config.window_decorations,
                         self.config.integrated_title_button_style,
                     );
                     self.window.setFrame_display_(saved_rect, YES);
-                    self.window.makeKeyAndOrderFront_(nil);
+                    if key == YES {
+                        self.window.makeKeyAndOrderFront_(nil);
+                    }
                     self.window.setOpaque_(NO);
-                    current_app.setPresentationOptions_(
-                        NSApplicationPresentationOptions::NSApplicationPresentationDefault,
-                    );
+                    if key == YES {
+                        window_view.update_application_presentation(true);
+                    }
                 },
                 None => unsafe {
                     // Go full screen
@@ -1126,20 +1179,41 @@ impl WindowInner {
                         .fullscreen
                         .replace(saved_rect);
 
-                    let main_screen = NSScreen::mainScreen(nil);
-                    let screen_rect = NSScreen::frame(main_screen);
+                    let screen = NSWindow::screen(*self.window);
+                    let screen_rect = NSScreen::frame(if screen == nil {
+                        NSScreen::mainScreen(nil)
+                    } else {
+                        screen
+                    });
 
-                    self.window.orderOut_(nil);
+                    // Keep a background window in the same stacking order.
+                    let key: BOOL = msg_send![*self.window, isKeyWindow];
+                    if key == YES {
+                        self.window.orderOut_(nil);
+                    }
                     self.window
                         .setStyleMask_(NSWindowStyleMask::NSBorderlessWindowMask);
                     self.window.setFrame_display_(screen_rect, YES);
-                    self.window.makeKeyAndOrderFront_(nil);
+                    if key == YES {
+                        self.window.makeKeyAndOrderFront_(nil);
+                    }
                     self.window.setOpaque_(YES);
-                    current_app.setPresentationOptions_(
-                        NSApplicationPresentationOptions:: NSApplicationPresentationAutoHideMenuBar
-                            | NSApplicationPresentationOptions::NSApplicationPresentationAutoHideDock
-                    );
+                    // Changing application-wide presentation options for a
+                    // background window can reposition the key window.
+                    if key == YES {
+                        window_view.update_application_presentation(true);
+                    }
+                    // AppKit can restore the old lower left corner when the
+                    // window becomes key or its presentation options change.
+                    let origin = NSWindow::frame(*self.window).origin;
+                    if origin.x != screen_rect.origin.x || origin.y != screen_rect.origin.y {
+                        NSWindow::setFrameOrigin_(*self.window, screen_rect.origin);
+                    }
                 },
+            }
+            window_view.inner.borrow_mut().changing_simple_fullscreen = false;
+            unsafe {
+                WindowView::did_resize(&mut **self.view, sel!(windowDidResize:), nil);
             }
         }
     }
@@ -1628,6 +1702,7 @@ struct Inner {
     /// When using simple fullscreen mode, this tracks
     /// the window dimensions that need to be restored
     fullscreen: Option<NSRect>,
+    changing_simple_fullscreen: bool,
 
     config: ConfigHandle,
 
@@ -2068,6 +2143,7 @@ impl WindowView {
         astring: id,
         replacement_range: NSRange,
     ) {
+        let _dispatch = super::input_state::Dispatch::enter();
         let s = unsafe { nsstring_to_str(astring) };
         log::trace!(
             "insert_text_replacement_range {} {:?}",
@@ -2107,6 +2183,7 @@ impl WindowView {
         selected_range: NSRange,
         replacement_range: NSRange,
     ) {
+        let _dispatch = super::input_state::Dispatch::enter();
         let s = unsafe { nsstring_to_str(astring) };
         log::trace!(
             "set_marked_text_selected_range_replacement_range {} {:?} {:?}",
@@ -2134,6 +2211,7 @@ impl WindowView {
     }
 
     extern "C" fn unmark_text(this: &mut Object, _sel: Sel) {
+        let _dispatch = super::input_state::Dispatch::enter();
         log::trace!("unmarkText");
         if let Some(myself) = Self::get_this(this) {
             let mut inner = myself.inner.borrow_mut();
@@ -2357,6 +2435,7 @@ impl WindowView {
         _sel: Sel,
         menu_item: *mut Object,
     ) {
+        let _dispatch = super::input_state::Dispatch::enter();
         let menu_item = MenuItem::with_menu_item(menu_item);
         // Safe because weztermPerformKeyAssignment: is only used with KeyAssignment
         let action = menu_item.get_represented_item();
@@ -2408,6 +2487,7 @@ impl WindowView {
     }
 
     fn mouse_common(this: &mut Object, nsevent: id, kind: MouseEventKind) {
+        let _dispatch = super::input_state::Dispatch::enter();
         let view = this as id;
         let coords;
         let mouse_buttons;
@@ -2565,6 +2645,7 @@ impl WindowView {
     }
 
     fn key_common(this: &mut Object, nsevent: id, key_is_down: bool) {
+        let _dispatch = super::input_state::Dispatch::enter();
         let is_a_repeat = from_yes_no(unsafe { nsevent.isARepeat() });
         let chars = unsafe { nsstring_to_str(nsevent.characters()) };
         let unmod = unsafe { nsstring_to_str(nsevent.charactersIgnoringModifiers()) };
@@ -2953,6 +3034,7 @@ impl WindowView {
     }
 
     extern "C" fn flags_changed(this: &mut Object, _sel: Sel, nsevent: id) {
+        let _dispatch = super::input_state::Dispatch::enter();
         let modifier_flags = unsafe { nsevent.modifierFlags() };
         let modifiers = key_modifiers(modifier_flags);
         let leds = if modifier_flags.bits() & (1 << 16) != 0 {
@@ -3008,6 +3090,9 @@ impl WindowView {
 
             if let Some(gl_context_pair) = inner.gl_context_pair.as_ref() {
                 gl_context_pair.backend.update();
+            }
+            if inner.changing_simple_fullscreen {
+                return;
             }
         }
 
@@ -3145,15 +3230,16 @@ impl WindowView {
             let mut inner = this.inner.borrow_mut();
 
             if inner.screen_changed {
-                // If the screen resolution changed (which can also
-                // happen if the window was dragged to another monitor
-                // with different dpi), then we treat this as a resize
-                // event that will in turn trigger an invalidation
-                // and a repaint.
+                // Refresh the scale before painting. A screen notification
+                // can report unchanged dimensions, in which case resize
+                // won't request a new draw for the pending damage.
                 inner.screen_changed = false;
                 drop(inner);
                 Self::did_resize(view, sel, nil);
-                return;
+                let Some(this) = Self::get_this(view) else {
+                    return;
+                };
+                inner = this.inner.borrow_mut();
             }
 
             if inner.paint_throttled {

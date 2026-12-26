@@ -78,6 +78,13 @@ impl GuiFrontEnd {
                     .detach();
                 }
                 MuxNotification::PaneFocused(pane_id) => {
+                    // During synchronous delivery the window has just applied
+                    // this focus. Replaying it in a later task would undo a
+                    // subsequent tab switch in the same batch.
+                    #[cfg(target_os = "macos")]
+                    if crate::window_host::dispatching_input() {
+                        return true;
+                    }
                     // Skip panes the mux has already destroyed (e.g. backlog
                     // draining after a domain detach), so we don't flood the UI
                     // thread with no-op reconciliation tasks.
@@ -94,8 +101,10 @@ impl GuiFrontEnd {
                 }
                 MuxNotification::TabTitleChanged { .. } => {}
                 MuxNotification::WindowTitleChanged { .. } => {}
+                MuxNotification::WindowNameChanged { .. } => {}
                 MuxNotification::TabResized(_) => {}
                 MuxNotification::TabAddedToWindow { .. } => {}
+                MuxNotification::WindowTabOrderChanged(_) => {}
                 MuxNotification::PaneRemoved(_) => {}
                 MuxNotification::WindowInvalidated(_) => {}
                 MuxNotification::PaneOutput(_) => {}
@@ -356,6 +365,8 @@ impl GuiFrontEnd {
             .map(|(window, &mux_window_id)| GuiWin {
                 mux_window_id,
                 window: window.clone(),
+                modal_revision: None,
+                triggering_event: None,
             })
             .collect();
         windows.sort_by(|a, b| a.window.cmp(&b.window));
@@ -502,6 +513,8 @@ impl GuiFrontEnd {
                 return Some(GuiWin {
                     mux_window_id,
                     window: window.clone(),
+                    modal_revision: None,
+                    triggering_event: None,
                 });
             }
         }

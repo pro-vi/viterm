@@ -1,4 +1,5 @@
 use crate::tabbar::TabBarItem;
+use crate::termwindow::tabgrouppopup::{press_on_popup, PressOnPopup};
 use crate::termwindow::{
     GuiWin, MouseCapture, PositionedSplit, ScrollHit, TermWindowNotif, UIItem, UIItemType, TMB,
 };
@@ -9,11 +10,10 @@ use ::window::{
 use config::keyassignment::{KeyAssignment, MouseEventTrigger, SpawnTabDomain};
 use config::MouseEventAltScreen;
 use mux::pane::{Pane, WithPaneLines};
-use mux::tab::SplitDirection;
+use mux::tab::{PositionedPane, SplitDirection};
 use mux::Mux;
 use mux_lua::MuxPane;
 use std::convert::TryInto;
-use std::ops::Sub;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,49 +24,112 @@ use wezterm_term::input::{MouseButton, MouseEventKind as TMEK};
 use wezterm_term::{ClickPosition, LastMouseClick, StableRowIndex};
 
 impl super::TermWindow {
-    fn resolve_ui_item(&self, event: &MouseEvent) -> Option<UIItem> {
+    pub(crate) fn resolve_ui_item(&self, event: &MouseEvent) -> Option<UIItem> {
         let x = event.coords.x;
         let y = event.coords.y;
+        // The drawer covers the splits beneath it.
+        let covered = self.is_for_command_drawer(event);
         self.ui_items
             .iter()
             .rev()
-            .find(|item| item.hit_test(x, y))
+            .find(|item| {
+                item.hit_test(x, y) && !(covered && matches!(item.item_type, UIItemType::Split(_)))
+            })
             .cloned()
+    }
+
+    // A press can close its panel or activate another tab. Its release
+    // must still end local capture without clicking through to a new target.
+    pub(crate) fn finish_mouse_release(&mut self, press: &MousePress) -> bool {
+        self.current_mouse_capture = None;
+        self.current_mouse_buttons.retain(|p| p != press);
+        #[cfg(target_os = "macos")]
+        self.reported_buttons
+            .retain(|(_, event)| event.button != mouse_press_to_tmb(press));
+        if self.popup_dismiss_press == Some(*press) {
+            // The press that closed a tab group popup went no further,
+            // and neither does its release.
+            self.popup_dismiss_press = None;
+            return true;
+        }
+        if self.take_command_drawer_release(press) {
+            return true;
+        }
+        if self.picker_dismiss_press.as_ref() == Some(press) {
+            self.picker_dismiss_press = None;
+            return true;
+        }
+        if press == &MousePress::Left && self.window_drag_position.take().is_some() {
+            // Completed a window drag
+            return true;
+        }
+        if press == &MousePress::Left && self.dragging.take().is_some() {
+            // Completed a drag
+            return true;
+        }
+        false
     }
 
     fn leave_ui_item(&mut self, item: &UIItem) {
         match item.item_type {
-            UIItemType::TabBar(_) => {
-                self.update_title_post_status();
-            }
-            UIItemType::CloseTab(_)
+            UIItemType::TabBar(_)
+            | UIItemType::TabGroupPopup(_)
+            | UIItemType::CloseTab(_)
             | UIItemType::AboveScrollThumb
             | UIItemType::BelowScrollThumb
             | UIItemType::ScrollThumb
-            | UIItemType::Split(_) => {}
+            | UIItemType::Split(_)
+            | UIItemType::PickerScrim
+            | UIItemType::PickerModal
+            | UIItemType::PickerRow(_)
+            | UIItemType::CardGridScrim
+            | UIItemType::CardGridModal
+            | UIItemType::CardGridFilter
+            | UIItemType::CardGridCard(_)
+            | UIItemType::CardGridCardAction(_)
+            | UIItemType::CardGridHeaderAction(_)
+            | UIItemType::CardGridDockItem(_)
+            | UIItemType::CardGridPageNav(_) => {}
         }
     }
 
     fn enter_ui_item(&mut self, item: &UIItem) {
         match item.item_type {
             UIItemType::TabBar(_) => {}
-            UIItemType::CloseTab(_)
+            UIItemType::TabGroupPopup(_)
+            | UIItemType::CloseTab(_)
             | UIItemType::AboveScrollThumb
             | UIItemType::BelowScrollThumb
             | UIItemType::ScrollThumb
-            | UIItemType::Split(_) => {}
+            | UIItemType::Split(_)
+            | UIItemType::PickerScrim
+            | UIItemType::PickerModal
+            | UIItemType::PickerRow(_)
+            | UIItemType::CardGridScrim
+            | UIItemType::CardGridModal
+            | UIItemType::CardGridFilter
+            | UIItemType::CardGridCard(_)
+            | UIItemType::CardGridCardAction(_)
+            | UIItemType::CardGridHeaderAction(_)
+            | UIItemType::CardGridDockItem(_)
+            | UIItemType::CardGridPageNav(_) => {}
         }
     }
 
-    pub fn mouse_event_impl(&mut self, event: MouseEvent, context: &dyn WindowOps) {
-        log::trace!("{:?}", event);
-        let pane = match self.get_active_pane_or_overlay() {
-            Some(pane) => pane,
-            None => return,
-        };
+    pub(crate) fn focus_pointer_split(&self, index: usize) {
+        if let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) {
+            // The drawer has an index that belongs to no pane of the tab, and
+            // the tab stores whatever it is given.
+            if self.command_drawer_on_top().is_none()
+                && tab.iter_panes().iter().any(|pos| pos.index == index)
+            {
+                tab.set_active_idx(index);
+            }
+        }
+    }
 
-        self.current_mouse_event.replace(event.clone());
-
+    /// Location relative to terminal content, before rounding for text selection.
+    pub(super) fn content_pixels(&self, event: &MouseEvent) -> (isize, isize) {
         let border = self.get_os_border();
 
         let first_line_offset = if self.show_tab_bar && !self.config.tab_bar_at_bottom {
@@ -75,47 +138,175 @@ impl super::TermWindow {
             0
         } + border.top.get() as isize;
 
-        let (padding_left, padding_top) = self.padding_left_top();
+        let (mut padding_left, padding_top) = self.padding_left_top();
 
-        let y = (event
-            .coords
-            .y
-            .sub(padding_top as isize)
-            .sub(first_line_offset)
-            .max(0)
-            / self.render_metrics.cell_size.height) as i64;
-
-        let x = (event
-            .coords
-            .x
-            .sub((padding_left + border.left.get() as f32) as isize)
-            .max(0) as f32)
-            / self.render_metrics.cell_size.width as f32;
-        let x = if !pane.is_mouse_grabbed() {
-            // Round the x coordinate so that we're a bit more forgiving of
-            // the horizontal position when selecting cells
-            x.round()
-        } else {
-            x
+        // The drawer's columns start where the strip's do.
+        if self.is_for_command_drawer(event) {
+            padding_left -= self.command_drawer_offset();
         }
-        .trunc() as usize;
 
-        let mut y_pixel_offset = event
-            .coords
-            .y
-            .sub(padding_top as isize)
-            .sub(first_line_offset);
+        (
+            event.coords.x - (padding_left + border.left.get() as f32) as isize,
+            event.coords.y - padding_top as isize - first_line_offset,
+        )
+    }
+
+    /// The panes that `content_pixels` can place an event in: the drawer's
+    /// alone if the event is for it, and otherwise all but that one, whose
+    /// columns are counted from another place.
+    pub(super) fn panes_for_pointer(&self, for_drawer: bool) -> Vec<PositionedPane> {
+        let mut panes = self.get_panes_to_render();
+        let drawer = self
+            .command_drawer_on_top()
+            .or_else(|| self.command_drawer_in_strip());
+        if let Some(drawer) = drawer {
+            panes.retain(|pos| (pos.pane.pane_id() == drawer.pane_id()) == for_drawer);
+        }
+        panes
+    }
+
+    fn mouse_position(
+        &self,
+        event: &MouseEvent,
+        pane: &Arc<dyn Pane>,
+    ) -> (ClickPosition, Option<PositionedPane>) {
+        let (px, py) = self.content_pixels(event);
+        let y = (py.max(0) / self.render_metrics.cell_size.height) as i64;
+        let x = px.max(0) as f32 / self.render_metrics.cell_size.width as f32;
+        // A click can activate another split. Its mouse mode determines
+        // whether to round for selection or report the exact cell.
+        let follows_pointer = matches!(event.kind, WMEK::Press(_) | WMEK::VertWheel(_))
+            || (event.kind == WMEK::Move && self.config.pane_focus_follows_mouse);
+        let destination = if follows_pointer && self.current_mouse_capture.is_none() {
+            self.pane_at_cell(self.is_for_command_drawer(event), x as usize, y)
+        } else {
+            None
+        };
+        let x = mouse_column(
+            x,
+            destination
+                .as_ref()
+                .map_or(pane, |p| &p.pane)
+                .is_mouse_grabbed(),
+        );
+
+        let mut y_pixel_offset = py;
         if y > 0 {
             y_pixel_offset = y_pixel_offset.max(0) % self.render_metrics.cell_size.height;
         }
 
-        let mut x_pixel_offset = event
-            .coords
-            .x
-            .sub((padding_left + border.left.get() as f32) as isize);
+        let mut x_pixel_offset = px;
         if x > 0 {
             x_pixel_offset = x_pixel_offset.max(0) % self.render_metrics.cell_size.width;
         }
+
+        (
+            ClickPosition {
+                column: x,
+                row: y,
+                x_pixel_offset,
+                y_pixel_offset,
+            },
+            destination,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pointer_cell(
+        &self,
+        event: &MouseEvent,
+        prior: Option<&std::sync::Weak<dyn Pane>>,
+    ) -> Option<super::scene::PointerCell> {
+        let pane = self
+            .command_drawer_strip_at(event)
+            .or_else(|| prior.and_then(|p| p.upgrade()))
+            .or_else(|| self.get_active_pane_or_overlay())?;
+        let (position, destination) = self.mouse_position(event, &pane);
+        let for_drawer = self.is_for_command_drawer(event);
+        let pos =
+            destination.or_else(|| self.pane_at_cell(for_drawer, position.column, position.row))?;
+        let column = position.column.saturating_sub(pos.left);
+        let row = (position.row as usize).saturating_sub(pos.top);
+        Some(super::scene::PointerCell {
+            index: pos.index,
+            column,
+            row,
+            reporting: pos.pane.is_mouse_grabbed(),
+        })
+    }
+
+    // A stale hit cannot run the action under the new pointer. If the
+    // application already got down, finish its gesture directly instead.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn discard_pointer(&mut self, event: &MouseEvent) {
+        let WMEK::Release(button) = &event.kind else {
+            return;
+        };
+        self.release_reported_button(button, event);
+        self.finish_mouse_release(button);
+    }
+
+    // Pair a delivered press before local release bindings can consume
+    // the event. The terminal also clears its button state when reporting
+    // was switched off after the press.
+    #[cfg(target_os = "macos")]
+    fn release_reported_button(
+        &self,
+        button: &MousePress,
+        event: &MouseEvent,
+    ) -> Option<&std::sync::Weak<dyn Pane>> {
+        let (owner, mut up) = self
+            .reported_buttons
+            .iter()
+            .find_map(|(owner, last)| Some((owner, captured_release(*last, button)?)))?;
+        let Some(pane) = owner.upgrade() else {
+            return Some(owner);
+        };
+        up.modifiers = event.modifiers;
+        let (position, _) = self.mouse_position(event, &pane);
+        if let Some(pos) = self
+            .pane_at_cell(
+                self.is_for_command_drawer(event),
+                position.column,
+                position.row,
+            )
+            .filter(|pos| Arc::ptr_eq(&pane, &pos.pane))
+        {
+            up.x = position.column.saturating_sub(pos.left);
+            up.y = position.row.saturating_sub(pos.top as i64);
+            up.x_pixel_offset = position.x_pixel_offset;
+            up.y_pixel_offset = position.y_pixel_offset;
+        }
+        if pane.mouse_event(up).is_err() {
+            log::warn!("Could not release the original terminal button");
+        }
+        Some(owner)
+    }
+
+    pub fn mouse_event_impl(&mut self, event: MouseEvent, context: &dyn WindowOps) {
+        log::trace!("{:?}", event);
+        let pane = match self.get_active_pane_or_overlay() {
+            Some(pane) => pane,
+            None => {
+                #[cfg(target_os = "macos")]
+                self.discard_pointer(&event);
+                return;
+            }
+        };
+
+        self.current_mouse_event.replace(event.clone());
+
+        // The strip takes the events over it and leaves the keyboard where it is.
+        let pane = self.command_drawer_strip_at(&event).unwrap_or(pane);
+        // A release ends the capture that this depends on.
+        let for_drawer = self.is_for_command_drawer(&event);
+        let (position, destination) = self.mouse_position(&event, &pane);
+        let ClickPosition {
+            column: x,
+            row: y,
+            x_pixel_offset,
+            y_pixel_offset,
+        } = position;
 
         self.last_mouse_coords = (x, y);
 
@@ -123,20 +314,29 @@ impl super::TermWindow {
 
         match event.kind {
             WMEK::Release(ref press) => {
-                self.current_mouse_capture = None;
-                self.current_mouse_buttons.retain(|p| p != press);
-                if press == &MousePress::Left && self.window_drag_position.take().is_some() {
-                    // Completed a window drag
+                // A control or newly focused pane must not take the button
+                // up from an application that received the button down.
+                #[cfg(target_os = "macos")]
+                if self
+                    .release_reported_button(press, &event)
+                    .is_some_and(|owner| {
+                        self.focused.is_none()
+                            || !owner.ptr_eq(&Arc::downgrade(&pane))
+                            || self.resolve_ui_item(&event).is_some()
+                    })
+                {
+                    self.finish_mouse_release(press);
+                    context.invalidate();
                     return;
                 }
-                if press == &MousePress::Left && self.dragging.take().is_some() {
-                    // Completed a drag
+                if self.finish_mouse_release(press) {
                     return;
                 }
             }
 
             WMEK::Press(ref press) => {
                 capture_mouse = true;
+                self.forget_command_drawer_press();
 
                 // Perform click counting
                 let button = mouse_press_to_tmb(press);
@@ -216,6 +416,66 @@ impl super::TermWindow {
             None
         };
 
+        // A press outside an open tab group popup closes it. In the tab bar it
+        // then acts as it would with no popup, and a press on a group's item
+        // toggles that group's popup instead; anywhere else it goes no
+        // further, and neither does its release.
+        if let WMEK::Press(press) = &event.kind {
+            // A press while tab group hints are shown closes them, then acts
+            // as it would without them.
+            self.close_tab_group_hints();
+            if let Some(open_tab) = self.open_popup_tab() {
+                let toggles_open_expanded_group = self.config.tab_group_expand_active
+                    && matches!(press, MousePress::Left)
+                    && matches!(
+                        ui_item.as_ref().map(|item| &item.item_type),
+                        Some(UIItemType::TabBar(TabBarItem::Tab {
+                            tab_idx,
+                            active: true,
+                        })) if self
+                            .tab_bar
+                            .folded_group_of(open_tab)
+                            .map_or(false, |g| self.tab_bar.folded()[g].tabs.contains(tab_idx))
+                    );
+                let action = if toggles_open_expanded_group {
+                    PressOnPopup::Keep
+                } else {
+                    press_on_popup(ui_item.as_ref().map(|item| &item.item_type))
+                };
+                match action {
+                    PressOnPopup::Keep => {}
+                    PressOnPopup::CloseAndAct => self.close_tab_group_popup(),
+                    PressOnPopup::CloseOnly => {
+                        self.close_tab_group_popup();
+                        self.popup_dismiss_press = Some(*press);
+                        // Nor does it count toward a double click.
+                        self.last_mouse_click = None;
+                        return;
+                    }
+                }
+            }
+            if self.has_picker_modal() || self.has_card_grid_modal() {
+                if let Some(item) = &ui_item {
+                    if matches!(
+                        item.item_type,
+                        UIItemType::TabBar(_) | UIItemType::CloseTab(_)
+                    ) {
+                        self.close_picker();
+                        self.close_card_grid();
+                    }
+                }
+            }
+            if self.dismiss_command_drawer(
+                *press,
+                event.coords.x,
+                ui_item.as_ref().map(|i| &i.item_type),
+            ) {
+                // Nor does it count toward a double click.
+                self.last_mouse_click = None;
+                return;
+            }
+        }
+
         if let Some(item) = ui_item.clone() {
             if capture_mouse {
                 self.current_mouse_capture = Some(MouseCapture::UI);
@@ -223,10 +483,11 @@ impl super::TermWindow {
             self.mouse_event_ui_item(item, pane, y, event, context);
         } else if matches!(
             self.current_mouse_capture,
-            None | Some(MouseCapture::TerminalPane(_))
+            None | Some(MouseCapture::TerminalPane { .. })
         ) {
             self.mouse_event_terminal(
                 pane,
+                destination,
                 ClickPosition {
                     column: x,
                     row: y,
@@ -236,17 +497,27 @@ impl super::TermWindow {
                 event,
                 context,
                 capture_mouse,
+                for_drawer,
             );
         }
 
-        if prior_ui_item != ui_item {
+        // Fancy tab bar hover styling is painted from current_mouse_event via
+        // Element::hover_colors, and moving over modals/popups or non-tab-bar
+        // items in retro mode changes nothing in the tab bar.
+        if should_rebuild_tab_bar_for_mouse_hover(
+            self.config.use_fancy_tab_bar,
+            prior_ui_item.as_ref().map(|item| &item.item_type),
+            ui_item.as_ref().map(|item| &item.item_type),
+        ) {
             self.update_title_post_status();
         }
     }
 
     pub fn mouse_leave_impl(&mut self, context: &dyn WindowOps) {
         self.current_mouse_event = None;
-        self.update_title();
+        if !self.config.use_fancy_tab_bar {
+            self.update_title_post_status();
+        }
         context.set_cursor(Some(CursorIcon::Default));
         context.invalidate();
     }
@@ -356,12 +627,29 @@ impl super::TermWindow {
 
     fn mouse_event_ui_item(
         &mut self,
-        item: UIItem,
+        mut item: UIItem,
         pane: Arc<dyn Pane>,
         _y: i64,
         event: MouseEvent,
         context: &dyn WindowOps,
     ) {
+        // Resolve the object behind the visible label, including when a
+        // later tab has already occupied its previous slot.
+        if let UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. }) | UIItemType::CloseTab(tab_idx) =
+            &mut item.item_type
+        {
+            let target = self.displayed_tab_ids.get(*tab_idx).copied();
+            let now = target.and_then(|id| {
+                mux::Mux::get()
+                    .get_window(self.mux_window_id)
+                    .and_then(|window| window.get_tab_idx_for_id(id))
+            });
+            let Some(index) = now else {
+                context.invalidate();
+                return;
+            };
+            *tab_idx = index;
+        }
         self.last_ui_item.replace(item.clone());
         match item.item_type {
             UIItemType::TabBar(item) => {
@@ -382,6 +670,150 @@ impl super::TermWindow {
             UIItemType::CloseTab(idx) => {
                 self.mouse_event_close_tab(idx, event, context);
             }
+            UIItemType::TabGroupPopup(entry) => {
+                match event.kind {
+                    WMEK::Press(MousePress::Left) => {
+                        if let Some(tab_idx) = entry {
+                            self.pick_group_member(tab_idx);
+                        }
+                    }
+                    WMEK::VertWheel(n) if n != 0 => {
+                        if let Some(modal) = self.get_modal() {
+                            if let Some(popup) =
+                                modal.downcast_ref::<super::tabgrouppopup::TabGroupPopup>()
+                            {
+                                popup.scroll_by(if n < 0 { 1 } else { -1 }, self);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::PickerScrim => {
+                if let WMEK::Press(press) = &event.kind {
+                    self.close_picker();
+                    self.picker_dismiss_press = Some(*press);
+                    self.last_mouse_click = None;
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::PickerModal => {
+                if let WMEK::VertWheel(n) = event.kind {
+                    if let Some(modal) = self.get_modal() {
+                        if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>() {
+                            picker.scroll_by(if n < 0 { 1 } else { -1 }, self);
+                        }
+                    }
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::PickerRow(hit) => {
+                match event.kind {
+                    WMEK::Press(MousePress::Left) => {
+                        if let Some(modal) = self.get_modal() {
+                            if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>()
+                            {
+                                picker.activate_display_row(hit, self);
+                            }
+                        }
+                    }
+                    WMEK::VertWheel(n) => {
+                        if let Some(modal) = self.get_modal() {
+                            if let Some(picker) = modal.downcast_ref::<super::picker::PickerModal>()
+                            {
+                                picker.scroll_by(if n < 0 { 1 } else { -1 }, self);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridScrim => {
+                if let WMEK::Press(press) = &event.kind {
+                    self.close_card_grid();
+                    self.picker_dismiss_press = Some(*press);
+                    self.last_mouse_click = None;
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridModal => {
+                if let WMEK::VertWheel(n) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| {
+                        grid.step_page(if n < 0 { 1 } else { -1 }, tw)
+                    });
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridFilter => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| grid.focus_filter(tw));
+                }
+                context.set_cursor(Some(CursorIcon::Text));
+            }
+            UIItemType::CardGridCard(hit) => {
+                match event.kind {
+                    WMEK::Press(MousePress::Left) => {
+                        self.with_card_grid_modal(|grid, tw| grid.activate_card(hit, tw));
+                        self.swallow_closed_card_grid_release(MousePress::Left);
+                    }
+                    WMEK::VertWheel(n) => {
+                        self.with_card_grid_modal(|grid, tw| {
+                            grid.step_page(if n < 0 { 1 } else { -1 }, tw)
+                        });
+                    }
+                    _ => {}
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridCardAction(hit) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| grid.activate_card_action(hit, tw));
+                    self.swallow_closed_card_grid_release(MousePress::Left);
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridHeaderAction(idx) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| grid.activate_header_action(idx, tw));
+                    self.swallow_closed_card_grid_release(MousePress::Left);
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridDockItem(idx) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| grid.activate_dock_item(idx, tw));
+                    self.swallow_closed_card_grid_release(MousePress::Left);
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+            UIItemType::CardGridPageNav(delta) => {
+                if let WMEK::Press(MousePress::Left) = event.kind {
+                    self.with_card_grid_modal(|grid, tw| grid.step_page(delta, tw));
+                }
+                context.set_cursor(Some(CursorIcon::Default));
+            }
+        }
+    }
+
+    fn with_card_grid_modal(
+        &mut self,
+        f: impl FnOnce(&super::card_grid::CardGridModal, &mut Self),
+    ) {
+        if let Some(modal) = self.get_modal() {
+            if let Some(grid) = modal.downcast_ref::<super::card_grid::CardGridModal>() {
+                f(grid, self);
+            }
+        }
+    }
+
+    /// Swallow the matching mouse release whenever a press inside CardGridModal
+    /// closed the modal so the release cannot leak into the pane underneath.
+    fn swallow_closed_card_grid_release(&mut self, press: MousePress) {
+        if !self.has_card_grid_modal() {
+            self.picker_dismiss_press = Some(press);
+            self.last_mouse_click = None;
         }
     }
 
@@ -439,6 +871,7 @@ impl super::TermWindow {
             if let (true, Some(assignment)) = (default_action, action) {
                 window.window.notify(TermWindowNotif::PerformAssignment {
                     pane_id: pane.0,
+                    owner: None,
                     assignment,
                     tx: None,
                 });
@@ -459,10 +892,39 @@ impl super::TermWindow {
         event: MouseEvent,
         context: &dyn WindowOps,
     ) {
+        if matches!(event.kind, WMEK::Press(MousePress::Left)) && !self.displayed_groups_match() {
+            context.invalidate();
+            return;
+        }
         match event.kind {
             WMEK::Press(MousePress::Left) => match item {
-                TabBarItem::Tab { tab_idx, .. } => {
+                TabBarItem::Tab { tab_idx, active } => {
+                    if active && self.config.tab_group_expand_active {
+                        if let Some(group_idx) = self
+                            .tab_bar
+                            .folded()
+                            .iter()
+                            .position(|g| g.tabs.contains(&tab_idx))
+                        {
+                            self.click_tab_group_stub(group_idx, None);
+                            return;
+                        }
+                    }
                     self.activate_tab(tab_idx as isize).ok();
+                }
+                TabBarItem::TabGroup { group_idx, .. } => {
+                    self.click_tab_group(group_idx);
+                }
+                TabBarItem::CommandOverlay { .. } => {
+                    if let Some(spawn) = self.config.command_overlay_tab.clone() {
+                        self.toggle_command_overlay(&spawn);
+                    }
+                }
+                TabBarItem::TabGroupStub {
+                    group_idx,
+                    scroll_to_end,
+                } => {
+                    self.click_tab_group_stub(group_idx, scroll_to_end);
                 }
                 TabBarItem::NewTabButton { .. } => {
                     self.do_new_tab_button_click(MousePress::Left);
@@ -517,19 +979,25 @@ impl super::TermWindow {
                 TabBarItem::NewTabButton { .. } => {
                     self.do_new_tab_button_click(MousePress::Middle);
                 }
-                TabBarItem::None
+                TabBarItem::TabGroup { .. }
+                | TabBarItem::TabGroupStub { .. }
+                | TabBarItem::CommandOverlay { .. }
+                | TabBarItem::None
                 | TabBarItem::LeftStatus(_)
                 | TabBarItem::RightStatus(_)
                 | TabBarItem::WindowButton(_) => {}
             },
             WMEK::Press(MousePress::Right) => match item {
-                TabBarItem::Tab { .. } => {
+                TabBarItem::Tab { .. }
+                | TabBarItem::TabGroup { .. }
+                | TabBarItem::TabGroupStub { .. } => {
                     self.show_tab_navigator();
                 }
                 TabBarItem::NewTabButton { .. } => {
                     self.do_new_tab_button_click(MousePress::Right);
                 }
-                TabBarItem::None
+                TabBarItem::CommandOverlay { .. }
+                | TabBarItem::None
                 | TabBarItem::LeftStatus(_)
                 | TabBarItem::RightStatus(_)
                 | TabBarItem::WindowButton(_) => {}
@@ -550,6 +1018,9 @@ impl super::TermWindow {
                 }
                 TabBarItem::WindowButton(_)
                 | TabBarItem::Tab { .. }
+                | TabBarItem::TabGroup { .. }
+                | TabBarItem::TabGroupStub { .. }
+                | TabBarItem::CommandOverlay { .. }
                 | TabBarItem::NewTabButton { .. } => {}
             },
             WMEK::VertWheel(n) => {
@@ -645,13 +1116,28 @@ impl super::TermWindow {
         }
     }
 
+    fn pane_at_cell(&self, for_drawer: bool, column: usize, row: i64) -> Option<PositionedPane> {
+        // The last pane that holds a cell is the one drawn on top there.
+        self.panes_for_pointer(for_drawer)
+            .into_iter()
+            .rev()
+            .find(|pos| {
+                row >= pos.top as i64
+                    && row <= (pos.top + pos.height) as i64
+                    && column >= pos.left
+                    && column <= pos.left + pos.width
+            })
+    }
+
     fn mouse_event_terminal(
         &mut self,
         mut pane: Arc<dyn Pane>,
+        destination: Option<PositionedPane>,
         position: ClickPosition,
         event: MouseEvent,
         context: &dyn WindowOps,
         capture_mouse: bool,
+        for_drawer: bool,
     ) {
         let mut is_click_to_focus_pane = false;
 
@@ -664,32 +1150,36 @@ impl super::TermWindow {
 
         let is_already_captured = matches!(
             self.current_mouse_capture,
-            Some(MouseCapture::TerminalPane(_))
+            Some(MouseCapture::TerminalPane { .. })
         );
 
-        for pos in self.get_panes_to_render() {
-            if !is_already_captured
-                && row >= pos.top as i64
-                && row <= (pos.top + pos.height) as i64
-                && column >= pos.left
-                && column <= pos.left + pos.width
-            {
+        let destination = destination.or_else(|| {
+            if is_already_captured {
+                self.get_panes_to_render()
+                    .into_iter()
+                    .find(|pos| pane.pane_id() == pos.pane.pane_id())
+            } else {
+                self.pane_at_cell(for_drawer, column, row)
+            }
+        });
+        if let Some(pos) = destination {
+            if !is_already_captured {
                 if pane.pane_id() != pos.pane.pane_id() {
                     // We're over a pane that isn't active
                     match &event.kind {
                         WMEK::Press(_) => {
-                            let mux = Mux::get();
-                            mux.get_active_tab_for_window(self.mux_window_id)
-                                .map(|tab| tab.set_active_idx(pos.index));
+                            self.focus_pointer_split(pos.index);
 
                             pane = Arc::clone(&pos.pane);
                             is_click_to_focus_pane = true;
                         }
+                        WMEK::Move if self.is_command_drawer_pane(pane.pane_id()) => {
+                            // Its program would take the position for its own.
+                            return;
+                        }
                         WMEK::Move => {
                             if self.config.pane_focus_follows_mouse {
-                                let mux = Mux::get();
-                                mux.get_active_tab_for_window(self.mux_window_id)
-                                    .map(|tab| tab.set_active_idx(pos.index));
+                                self.focus_pointer_split(pos.index);
 
                                 pane = Arc::clone(&pos.pane);
                                 context.invalidate();
@@ -706,8 +1196,7 @@ impl super::TermWindow {
                 }
                 column = column.saturating_sub(pos.left);
                 row = row.saturating_sub(pos.top as i64);
-                break;
-            } else if is_already_captured && pane.pane_id() == pos.pane.pane_id() {
+            } else {
                 column = column.saturating_sub(pos.left);
                 row = row.saturating_sub(pos.top as i64).max(0);
 
@@ -719,13 +1208,13 @@ impl super::TermWindow {
                     y_pixel_offset -= self.render_metrics.cell_size.height
                         * (pos.top as isize - position.row as isize);
                 }
-
-                break;
             }
         }
 
         if capture_mouse {
-            self.current_mouse_capture = Some(MouseCapture::TerminalPane(pane.pane_id()));
+            self.current_mouse_capture = Some(MouseCapture::TerminalPane {
+                owner: Arc::downgrade(&pane),
+            });
         }
 
         let is_focused = if let Some(focused) = self.focused.as_ref() {
@@ -1029,10 +1518,30 @@ impl super::TermWindow {
             modifiers: event.modifiers,
         };
 
+        // On macOS a matching release went to its original recipient
+        // before dispatch. Never send a second one to the current pane.
         if allow_action
+            && !(cfg!(target_os = "macos") && mouse_event.kind == TMEK::Release)
             && !(self.config.swallow_mouse_click_on_pane_focus && is_click_to_focus_pane)
         {
-            pane.mouse_event(mouse_event).ok();
+            if pane.mouse_event(mouse_event).is_ok() {
+                #[cfg(target_os = "macos")]
+                if matches!(event.kind, WMEK::Press(_)) {
+                    self.reported_buttons
+                        .retain(|(_, last)| last.button != mouse_event.button);
+                    self.reported_buttons
+                        .push((Arc::downgrade(&pane), mouse_event));
+                } else if mouse_event.kind == TMEK::Move {
+                    if let Some((_, last)) =
+                        self.reported_buttons.iter_mut().find(|(owner, last)| {
+                            last.button == mouse_event.button
+                                && owner.ptr_eq(&Arc::downgrade(&pane))
+                        })
+                    {
+                        *last = mouse_event;
+                    }
+                }
+            }
         }
 
         match event.kind {
@@ -1044,10 +1553,142 @@ impl super::TermWindow {
     }
 }
 
+/// Whether moving the pointer between `prior` and `current` UI items requires
+/// rebuilding `TabBarState`.
+///
+/// In the fancy tab bar, hover colors are evaluated at paint time from
+/// `current_mouse_event` via `Element::hover_colors` after `context.invalidate()`,
+/// so hovering across tab bar items needs no tab bar rebuild.
+///
+/// In the retro tab bar, hover cells are baked into `TabBarState::line`, so any
+/// move that enters, leaves, or crosses within a `TabBar` item rebuilds once
+/// (and non-tab-bar UI items such as splits or scrollbars never do).
+fn should_rebuild_tab_bar_for_mouse_hover(
+    use_fancy_tab_bar: bool,
+    prior: Option<&UIItemType>,
+    current: Option<&UIItemType>,
+) -> bool {
+    if use_fancy_tab_bar {
+        return false;
+    }
+    matches!(prior, Some(UIItemType::TabBar(_))) || matches!(current, Some(UIItemType::TabBar(_)))
+}
+
+#[cfg(target_os = "macos")]
+fn captured_release(
+    last: wezterm_term::MouseEvent,
+    button: &MousePress,
+) -> Option<wezterm_term::MouseEvent> {
+    (last.button == mouse_press_to_tmb(button)).then_some(wezterm_term::MouseEvent {
+        kind: TMEK::Release,
+        ..last
+    })
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_stale_release_completes_only_its_reported_button() {
+    let motion = wezterm_term::MouseEvent {
+        kind: TMEK::Move,
+        x: 11,
+        y: 6,
+        x_pixel_offset: 2,
+        y_pixel_offset: 3,
+        button: TMB::Left,
+        modifiers: window::Modifiers::NONE,
+    };
+    assert_eq!(captured_release(motion, &MousePress::Right), None);
+    assert_eq!(
+        captured_release(motion, &MousePress::Left),
+        Some(wezterm_term::MouseEvent {
+            kind: TMEK::Release,
+            ..motion
+        })
+    );
+}
+
+fn mouse_column(x: f32, reporting: bool) -> usize {
+    if reporting {
+        x as usize
+    } else {
+        x.round() as usize
+    }
+}
+
+#[test]
+fn selection_can_round_to_the_next_column_but_mouse_reports_stay_in_the_cell() {
+    assert_eq!(mouse_column(17.75, false), 18);
+    assert_eq!(mouse_column(17.75, true), 17);
+    assert_eq!(mouse_column(17.5, true), 17);
+    assert_eq!(mouse_column(18.0, true), 18);
+}
+
 fn mouse_press_to_tmb(press: &MousePress) -> TMB {
     match press {
         MousePress::Left => TMB::Left,
         MousePress::Right => TMB::Right,
         MousePress::Middle => TMB::Middle,
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn fancy_tab_bar_never_rebuilds_on_hover_transitions() {
+        let tab0 = UIItemType::TabBar(TabBarItem::Tab {
+            tab_idx: 0,
+            active: true,
+        });
+        let tab1 = UIItemType::TabBar(TabBarItem::Tab {
+            tab_idx: 1,
+            active: false,
+        });
+        assert!(!should_rebuild_tab_bar_for_mouse_hover(
+            true,
+            Some(&tab0),
+            Some(&tab1),
+        ));
+        assert!(!should_rebuild_tab_bar_for_mouse_hover(
+            true,
+            Some(&tab0),
+            None,
+        ));
+        assert!(!should_rebuild_tab_bar_for_mouse_hover(
+            true,
+            None,
+            Some(&tab1),
+        ));
+    }
+
+    #[test]
+    fn retro_tab_bar_rebuilds_only_when_hover_touches_tab_bar() {
+        let bar = UIItemType::TabBar(TabBarItem::Tab {
+            tab_idx: 0,
+            active: false,
+        });
+        let thumb = UIItemType::ScrollThumb;
+        assert!(should_rebuild_tab_bar_for_mouse_hover(
+            false,
+            Some(&bar),
+            Some(&bar),
+        ));
+        assert!(should_rebuild_tab_bar_for_mouse_hover(
+            false,
+            Some(&bar),
+            None,
+        ));
+        assert!(should_rebuild_tab_bar_for_mouse_hover(
+            false,
+            None,
+            Some(&bar),
+        ));
+        assert!(!should_rebuild_tab_bar_for_mouse_hover(
+            false,
+            Some(&thumb),
+            None,
+        ));
+        assert!(!should_rebuild_tab_bar_for_mouse_hover(false, None, None));
     }
 }

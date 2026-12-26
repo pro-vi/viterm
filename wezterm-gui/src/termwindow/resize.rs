@@ -1,7 +1,7 @@
 use crate::resize_increment_calculator::ResizeIncrementCalculator;
 use crate::utilsprites::RenderMetrics;
 use ::window::{Dimensions, ResizeIncrement, Window, WindowOps, WindowState};
-use config::{ConfigHandle, DimensionContext};
+use config::{Config, ConfigHandle, DimensionContext};
 use mux::Mux;
 use std::rc::Rc;
 use wezterm_font::FontConfiguration;
@@ -195,7 +195,7 @@ impl super::TermWindow {
                 pixel_max: size.pixel_height as f32,
                 pixel_cell: self.render_metrics.cell_size.height as f32,
             };
-            let padding_left = config.window_padding.left.evaluate_as_pixels(h_context) as usize;
+            let padding_left = effective_left_padding(&config, h_context) as usize;
             let padding_top = config.window_padding.top.evaluate_as_pixels(v_context) as usize;
             let padding_bottom =
                 config.window_padding.bottom.evaluate_as_pixels(v_context) as usize;
@@ -241,7 +241,7 @@ impl super::TermWindow {
                 pixel_max: self.terminal_size.pixel_height as f32,
                 pixel_cell: self.render_metrics.cell_size.height as f32,
             };
-            let padding_left = config.window_padding.left.evaluate_as_pixels(h_context) as usize;
+            let padding_left = effective_left_padding(&config, h_context) as usize;
             let padding_top = config.window_padding.top.evaluate_as_pixels(v_context) as usize;
             let padding_bottom =
                 config.window_padding.bottom.evaluate_as_pixels(v_context) as usize;
@@ -300,6 +300,9 @@ impl super::TermWindow {
         };
         self.resize_overlays();
         self.invalidate_fancy_tab_bar();
+        // The fit report was worked out before this change of size, font or
+        // configuration.
+        self.tab_bar_fit.take();
         self.update_title();
 
         window.set_resize_increments(if self.config.use_resize_increments {
@@ -505,7 +508,7 @@ impl super::TermWindow {
             pixel_max: self.dimensions.pixel_height as f32,
             pixel_cell: render_metrics.cell_size.height as f32,
         };
-        let padding_left = config.window_padding.left.evaluate_as_pixels(h_context) as usize;
+        let padding_left = effective_left_padding(&config, h_context) as usize;
         let padding_top = config.window_padding.top.evaluate_as_pixels(v_context) as usize;
         let padding_bottom = config.window_padding.bottom.evaluate_as_pixels(v_context) as usize;
 
@@ -555,6 +558,21 @@ impl super::TermWindow {
     }
 }
 
+/// The room that `command_drawer_strip` takes at the left edge: its columns,
+/// and the window's left padding once more between them and the tab area.
+pub fn command_drawer_strip_width(config: &Config, context: DimensionContext) -> f32 {
+    config.command_drawer_strip.as_ref().map_or(0., |strip| {
+        strip.cols.max(1) as f32 * context.pixel_cell
+            + config.window_padding.left.evaluate_as_pixels(context)
+    })
+}
+
+/// How far the tab area is from the window's left edge.
+pub fn effective_left_padding(config: &Config, context: DimensionContext) -> f32 {
+    config.window_padding.left.evaluate_as_pixels(context)
+        + command_drawer_strip_width(config, context)
+}
+
 /// Computes the effective padding for the RHS.
 /// This is needed because the default is 0, but if the user has
 /// enabled the scroll bar then they will expect it to have a reasonable
@@ -564,5 +582,38 @@ pub fn effective_right_padding(config: &ConfigHandle, context: DimensionContext)
         context.pixel_cell as usize
     } else {
         config.window_padding.right.evaluate_as_pixels(context) as usize
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use config::keyassignment::CommandDrawerStrip;
+    use config::Dimension;
+
+    #[test]
+    fn the_tab_area_starts_after_the_strip_and_a_second_padding() {
+        let context = DimensionContext {
+            dpi: 144.,
+            pixel_max: 2000.,
+            pixel_cell: 22.,
+        };
+        let mut config = Config::default_config();
+        config.window_padding.left = Dimension::Pixels(10.);
+        assert_eq!(effective_left_padding(&config, context), 10.);
+        assert_eq!(command_drawer_strip_width(&config, context), 0.);
+
+        let mut strip = CommandDrawerStrip {
+            command: Default::default(),
+            cols: 5,
+        };
+        config.command_drawer_strip = Some(strip.clone());
+        assert_eq!(command_drawer_strip_width(&config, context), 120.);
+        assert_eq!(effective_left_padding(&config, context), 130.);
+
+        // As the drawer, it has at least one column.
+        strip.cols = 0;
+        config.command_drawer_strip = Some(strip);
+        assert_eq!(effective_left_padding(&config, context), 42.);
     }
 }

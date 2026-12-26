@@ -6,7 +6,6 @@ use async_trait::async_trait;
 use codec::*;
 use config::{configuration, SshDomain, TlsDomainClient, UnixDomain, UnixTarget};
 use filedescriptor::FileDescriptor;
-use futures::FutureExt;
 use mux::client::ClientId;
 use mux::connui::ConnectionUI;
 use mux::domain::DomainId;
@@ -43,17 +42,86 @@ struct Timeout;
 #[error("ChannelSendError")]
 struct ChannelSendError;
 
+pub(crate) use wezterm_term::InputCharge;
+
+fn reserve_input(
+    total: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pdu: &Pdu,
+) -> anyhow::Result<Option<InputCharge>> {
+    if !cfg!(target_os = "macos") || InputReceipts::target(pdu).is_none() {
+        return Ok(None);
+    }
+    let payload = match pdu {
+        Pdu::WriteToPane(write) => write.data.capacity(),
+        Pdu::SendPaste(paste) => paste.data.capacity(),
+        _ => 0,
+    };
+    Ok(Some(InputCharge::reserve::<ReaderMessage>(total, payload)?))
+}
+
 enum ReaderMessage {
     SendPdu {
         pdu: Pdu,
         promise: Sender<anyhow::Result<Pdu>>,
+        charge: Option<InputCharge>,
     },
-    Readable,
+}
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// Reconnection reuses a Client and its local pane map. Only the transport
+/// loop knows when that map can no longer identify a live attachment.
+#[derive(Clone)]
+struct ConnectionEpoch(Arc<AtomicU64>);
+
+impl ConnectionEpoch {
+    fn allocate(ready: bool) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(2);
+        NEXT.fetch_add(2, Ordering::Relaxed) | u64::from(ready)
+    }
+
+    fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(Self::allocate(true))))
+    }
+
+    fn disconnected(&self) -> u64 {
+        let syncing = Self::allocate(false);
+        self.0.store(syncing, Ordering::Release);
+        syncing
+    }
+
+    fn synchronized(&self, syncing: u64) {
+        // The transport may already have failed again while list_panes
+        // was running. Its reply cannot revive a newer connection.
+        let _ = self
+            .0
+            .compare_exchange(syncing, syncing | 1, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    fn current(&self) -> Option<u64> {
+        let value = self.0.load(Ordering::Acquire);
+        (value & 1 != 0).then_some(value)
+    }
+}
+
+#[test]
+fn a_delayed_resync_cannot_reopen_a_disconnected_transport() {
+    let state = ConnectionEpoch::new();
+    let first = state.current().unwrap();
+    let stale = state.disconnected();
+    let next = state.disconnected();
+    state.synchronized(stale);
+    assert!(state.current().is_none());
+    state.synchronized(next);
+    assert_ne!(state.current().unwrap(), first);
 }
 
 #[derive(Clone)]
 pub struct Client {
+    connection_epoch: ConnectionEpoch,
     sender: Sender<ReaderMessage>,
+    input_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     local_domain_id: Option<DomainId>,
     pub client_id: ClientId,
     client_domain_config: ClientDomainConfig,
@@ -78,6 +146,20 @@ pub struct IncompatibleVersionError {
 }
 
 macro_rules! rpc {
+    // Pane input must enter the transport in dispatch order. The pane
+    // schedules only the reply, while ordinary callers retain the async API.
+    ($method_name:ident, $request_type:ident, UnitResponse, $dispatch:ident) => {
+        pub(crate) fn $dispatch(&self, pdu: $request_type) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<UnitResponse>> + 'static> {
+            let pdu = Pdu::$request_type(pdu);
+            let charge = reserve_input(&self.input_bytes, &pdu)?;
+            self.send_input(pdu, charge, stringify!($method_name))
+        }
+
+        pub async fn $method_name(&self, pdu: $request_type) -> anyhow::Result<UnitResponse> {
+            self.$dispatch(pdu)?.await
+        }
+    };
+
     ($method_name:ident, $request_type:ident, $response_type:ident) => {
         pub async fn $method_name(&self, pdu: $request_type) -> anyhow::Result<$response_type> {
             let start = std::time::Instant::now();
@@ -230,9 +312,7 @@ fn process_unilateral(
                 let local_window_id = client_domain
                     .remote_to_local_window_id(window_id)
                     .ok_or_else(|| anyhow!("no local window for remote window id {}", window_id))?;
-                if let Some(mut window) = mux.get_window_mut(local_window_id) {
-                    window.set_workspace(&workspace);
-                }
+                mux.set_window_workspace(local_window_id, &workspace);
 
                 anyhow::Result::<()>::Ok(())
             })
@@ -336,10 +416,38 @@ fn process_unilateral(
     Ok(())
 }
 
+/// A keystroke and its echo pass through this connection's thread, and often
+/// through the one on which async-io waits for sockets.  On macOS, give both the
+/// user-interactive class, which the main thread has.  Without it, each waits
+/// for a CPU on a busy machine while the window in front waits for the echo.
+fn raise_connection_threads() {
+    use promise::priority::{raise_reactor_thread, raise_this_thread};
+    for (thread, raised) in [
+        ("connection", raise_this_thread()),
+        ("async-io", raise_reactor_thread()),
+    ] {
+        match raised {
+            Ok(Some(priority)) => {
+                log::debug!("mux client: {thread} thread has priority {priority}")
+            }
+            Ok(None) => {}
+            Err(err) => log::warn!("mux client: could not raise the {thread} thread: {err:#}"),
+        }
+    }
+}
+
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 enum NotReconnectableError {
     #[error("Client was destroyed")]
     ClientWasDestroyed,
+}
+
+// Dropping just the receiver leaves queued promises alive inside the
+// channel while the window still holds a client. Stop admission first,
+// then release every request which the transport did not take.
+fn finish_requests(receiver: Receiver<ReaderMessage>) {
+    receiver.close();
+    while receiver.try_recv().is_ok() {}
 }
 
 fn client_thread(
@@ -350,92 +458,289 @@ fn client_thread(
     block_on(client_thread_async(reconnectable, local_domain_id, rx))
 }
 
+// Some servers deliver keys, mouse reports and pastes on a different
+// thread from raw writes. Keep raw bytes behind the earlier receipts of
+// that pane. A receipt alone cannot certify consumption by an older PTY.
+#[derive(Default)]
+struct PaneInput {
+    outstanding: usize,
+    queued: std::collections::VecDeque<ReaderMessage>,
+}
+
+#[derive(Default)]
+struct Outstanding {
+    serials: HashMap<u64, (PaneId, Option<InputCharge>)>,
+    panes: HashMap<PaneId, PaneInput>,
+    deferred: usize,
+    barrier: Option<ReaderMessage>,
+}
+
+struct InputReceipts {
+    state: std::cell::RefCell<Outstanding>,
+    wake: Sender<PaneId>,
+    ready: Receiver<PaneId>,
+}
+
+impl InputReceipts {
+    fn new() -> Self {
+        let (wake, ready) = unbounded();
+        Self {
+            state: Default::default(),
+            wake,
+            ready,
+        }
+    }
+
+    fn target(pdu: &Pdu) -> Option<PaneId> {
+        match pdu {
+            Pdu::WriteToPane(WriteToPane { pane_id, .. })
+            | Pdu::SendMouseEvent(SendMouseEvent { pane_id, .. })
+            | Pdu::SendKeyDown(SendKeyDown { pane_id, .. })
+            | Pdu::SendPaste(SendPaste { pane_id, .. }) => Some(*pane_id),
+            _ => None,
+        }
+    }
+
+    fn raw(message: &ReaderMessage) -> bool {
+        matches!(
+            message,
+            ReaderMessage::SendPdu {
+                pdu: Pdu::WriteToPane(_),
+                ..
+            }
+        )
+    }
+
+    fn admit(&self, serial: u64, mut msg: ReaderMessage) -> Option<ReaderMessage> {
+        let ReaderMessage::SendPdu { pdu, .. } = &msg;
+        let mut state = self.state.borrow_mut();
+        let Some(id) = Self::target(pdu) else {
+            // A change of focus or topology must stay ordered. Background
+            // queries read the current state and must not stop unrelated
+            // panes behind a stalled writer.
+            let read = matches!(
+                pdu,
+                Pdu::Ping(_)
+                    | Pdu::GetLines(_)
+                    | Pdu::GetImageCell(_)
+                    | Pdu::GetPaneRenderableDimensions(_)
+                    | Pdu::GetPaneRenderChanges(_)
+                    | Pdu::GetPaneDirection(_)
+                    | Pdu::ListPanes(_)
+                    | Pdu::GetClientList(_)
+                    | Pdu::GetCodecVersion(_)
+                    | Pdu::SearchScrollbackRequest(_)
+            );
+            if state.deferred > 0 && !read {
+                state.barrier = Some(msg);
+                return None;
+            }
+            return Some(msg);
+        };
+        let pane = state.panes.entry(id).or_default();
+        if !pane.queued.is_empty() || (pane.outstanding > 0 && Self::raw(&msg)) {
+            pane.queued.push_back(msg);
+            state.deferred += 1;
+            return None;
+        }
+        pane.outstanding += 1;
+        let ReaderMessage::SendPdu { charge, .. } = &mut msg;
+        state.serials.insert(serial, (id, charge.take()));
+        Some(msg)
+    }
+
+    fn resume(&self, serial: u64, id: PaneId) -> ReaderMessage {
+        let mut state = self.state.borrow_mut();
+        let pane = state.panes.get_mut(&id).unwrap();
+        let mut msg = pane.queued.pop_front().unwrap();
+        pane.outstanding += 1;
+        // Only a raw head waits on receipts. Other heads resume immediately,
+        // even if the preceding response arrives before the next poll.
+        if pane.queued.front().is_some_and(|m| !Self::raw(m)) {
+            self.wake.try_send(id).unwrap();
+        }
+        let ReaderMessage::SendPdu { charge, .. } = &mut msg;
+        state.serials.insert(serial, (id, charge.take()));
+        state.deferred -= 1;
+        msg
+    }
+
+    async fn next(
+        &self,
+        serial: u64,
+        rx: &Receiver<ReaderMessage>,
+    ) -> anyhow::Result<ReaderMessage> {
+        use futures::{future::Either, FutureExt};
+        loop {
+            let (waiting, barrier) = {
+                let mut state = self.state.borrow_mut();
+                if state.deferred == 0 {
+                    if let Some(msg) = state.barrier.take() {
+                        return Ok(msg);
+                    }
+                }
+                (state.deferred > 0, state.barrier.is_some())
+            };
+            let request = if barrier {
+                Either::Left(self.ready.recv().await)
+            } else if waiting {
+                smol::future::or(
+                    self.ready.recv().map(Either::Left),
+                    rx.recv().map(Either::Right),
+                )
+                .await
+            } else {
+                Either::Right(rx.recv().await)
+            };
+            match request {
+                Either::Left(Ok(id)) => return Ok(self.resume(serial, id)),
+                Either::Right(Ok(msg)) => {
+                    if let Some(msg) = self.admit(serial, msg) {
+                        return Ok(msg);
+                    }
+                }
+                _ => return Err(NotReconnectableError::ClientWasDestroyed.into()),
+            }
+        }
+    }
+
+    fn received(&self, serial: u64) {
+        let mut state = self.state.borrow_mut();
+        let Some((id, _charge)) = state.serials.remove(&serial) else {
+            return;
+        };
+        let pane = state.panes.get_mut(&id).unwrap();
+        pane.outstanding -= 1;
+        if pane.outstanding == 0 {
+            match pane.queued.front() {
+                None => {
+                    state.panes.remove(&id);
+                }
+                Some(head) if Self::raw(head) => self.wake.try_send(id).unwrap(),
+                Some(_) => {}
+            }
+        }
+    }
+}
+
 async fn client_thread_async(
     reconnectable: &mut Reconnectable,
     local_domain_id: Option<DomainId>,
     rx: &mut Receiver<ReaderMessage>,
 ) -> anyhow::Result<()> {
-    let mut next_serial = 1u64;
+    let stream = reconnectable.take_stream().unwrap();
+    let (reader, writer) = futures::AsyncReadExt::split(stream);
 
-    struct Promises {
-        map: HashMap<u64, Sender<anyhow::Result<Pdu>>>,
-    }
+    // Channel for writer to register promises with the reader task.
+    // Writer sends (serial, promise_sender) before writing the PDU to the socket,
+    // so the reader always has the promise registered before the response can arrive.
+    let (promise_tx, promise_rx) = smol::channel::unbounded::<(u64, Sender<anyhow::Result<Pdu>>)>();
 
-    impl Promises {
-        fn fail_all(&mut self, reason: &str) {
-            log::trace!("failing all promises: {}", reason);
-            for (_, promise) in self.map.drain() {
-                let _ = promise.try_send(Err(anyhow!("{}", reason)));
-            }
+    let inputs = InputReceipts::new();
+    let writer_fut = async {
+        let mut writer = writer;
+        let mut next_serial = 1u64;
+
+        loop {
+            let serial = next_serial;
+            let ReaderMessage::SendPdu { pdu, promise, .. } = if cfg!(target_os = "macos") {
+                inputs.next(serial, rx).await?
+            } else {
+                rx.recv()
+                    .await
+                    .map_err(|_| NotReconnectableError::ClientWasDestroyed)?
+            };
+            next_serial += 1;
+            // Register before writing: the reader may see a reply immediately.
+            promise_tx
+                .send((serial, promise))
+                .await
+                .map_err(|_| anyhow!("reader task gone"))?;
+            pdu.encode_async(&mut writer, serial)
+                .await
+                .context("encoding a PDU to send to the server")?;
+            writer.flush().await.context("flushing PDU to server")?;
         }
-    }
-
-    impl Drop for Promises {
-        fn drop(&mut self) {
-            self.fail_all("Client was destroyed");
-        }
-    }
-    let mut promises = Promises {
-        map: HashMap::new(),
     };
 
-    let mut stream = reconnectable.take_stream().unwrap();
+    let reader_fut = async {
+        let mut reader = reader;
+        let mut promises = PromiseMap::new();
 
-    loop {
-        let rx_msg = rx.recv();
-        let wait_for_read = stream
-            .wait_for_readable()
-            .map(|_| Ok(ReaderMessage::Readable));
+        loop {
+            // Pass None for max_serial: with split read/write, the reader cannot
+            // track the writer's next_serial without a race condition, since new
+            // serials may be assigned while decode_async is awaiting.
+            match Pdu::decode_async(&mut reader, None).await {
+                Ok(decoded) => {
+                    log::debug!(
+                        "decoded serial {} {}",
+                        decoded.serial,
+                        decoded.pdu.pdu_name()
+                    );
 
-        match smol::future::or(rx_msg, wait_for_read).await {
-            Ok(ReaderMessage::SendPdu { pdu, promise }) => {
-                let serial = next_serial;
-                next_serial += 1;
-                promises.map.insert(serial, promise);
-
-                pdu.encode_async(&mut stream, serial)
-                    .await
-                    .context("encoding a PDU to send to the server")?;
-                stream.flush().await.context("flushing PDU to server")?;
-            }
-            Ok(ReaderMessage::Readable) => {
-                match Pdu::decode_async(&mut stream, Some(next_serial)).await {
-                    Ok(decoded) => {
-                        log::debug!(
-                            "decoded serial {} {}",
-                            decoded.serial,
-                            decoded.pdu.pdu_name()
-                        );
-                        if decoded.serial == 0 {
-                            process_unilateral(local_domain_id, decoded)
-                                .context("processing unilateral PDU from server")
-                                .map_err(|e| {
-                                    log::error!("process_unilateral: {:?}", e);
-                                    e
-                                })?;
-                        } else if let Some(promise) = promises.map.remove(&decoded.serial) {
-                            if promise.try_send(Ok(decoded.pdu)).is_err() {
-                                return Err(NotReconnectableError::ClientWasDestroyed.into());
-                            }
-                        } else {
-                            let reason =
-                                format!("got serial {:?} without a corresponding promise", decoded);
-                            promises.fail_all(&reason);
-                            anyhow::bail!("{}", reason);
-                        }
+                    // Drain any newly registered promises from the writer
+                    while let Ok((serial, promise)) = promise_rx.try_recv() {
+                        promises.map.insert(serial, promise);
                     }
-                    Err(err) => {
-                        let reason = format!("Error while decoding response pdu: {:#}", err);
-                        log::error!("{}", reason);
+
+                    if decoded.serial == 0 {
+                        process_unilateral(local_domain_id, decoded)
+                            .context("processing unilateral PDU from server")
+                            .map_err(|e| {
+                                log::error!("process_unilateral: {:?}", e);
+                                e
+                            })?;
+                    } else if let Some(promise) = promises.map.remove(&decoded.serial) {
+                        if cfg!(target_os = "macos") {
+                            inputs.received(decoded.serial);
+                        }
+                        if promise.try_send(Ok(decoded.pdu)).is_err() {
+                            return Err(NotReconnectableError::ClientWasDestroyed.into());
+                        }
+                    } else {
+                        let reason =
+                            format!("got serial {:?} without a corresponding promise", decoded);
                         promises.fail_all(&reason);
-                        return Err(err).context("Error while decoding response pdu");
+                        anyhow::bail!("{}", reason);
                     }
                 }
-            }
-            Err(_) => {
-                return Err(NotReconnectableError::ClientWasDestroyed.into());
+                Err(err) => {
+                    let reason = format!("Error while decoding response pdu: {:#}", err);
+                    log::error!("{}", reason);
+                    promises.fail_all(&reason);
+                    return Err(err).context("Error while decoding response pdu");
+                }
             }
         }
+    };
+
+    // Run both tasks concurrently; first error terminates both
+    smol::future::race(writer_fut, reader_fut).await
+}
+
+struct PromiseMap {
+    map: HashMap<u64, Sender<anyhow::Result<Pdu>>>,
+}
+
+impl PromiseMap {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+        }
+    }
+
+    fn fail_all(&mut self, reason: &str) {
+        log::trace!("failing all promises: {}", reason);
+        for (_, promise) in self.map.drain() {
+            let _ = promise.try_send(Err(anyhow!("{}", reason)));
+        }
+    }
+}
+
+impl Drop for PromiseMap {
+    fn drop(&mut self) {
+        self.fail_all("Client was destroyed");
     }
 }
 
@@ -1042,21 +1347,118 @@ impl Reconnectable {
     }
 }
 
+/// The requests sent through a client made by `Client::dummy`.
+#[cfg(test)]
+pub(crate) struct SentRequests(Receiver<ReaderMessage>);
+
+#[cfg(test)]
+impl SentRequests {
+    /// The requests sent since the last call, oldest first.
+    pub(crate) fn take(&self) -> Vec<Pdu> {
+        let mut pdus = vec![];
+        while let Ok(message) = self.0.try_recv() {
+            let ReaderMessage::SendPdu { pdu, .. } = message;
+            pdus.push(pdu);
+        }
+        pdus
+    }
+
+    /// Answer each request sent since the last call with `respond`, and
+    /// return the requests, oldest first.
+    pub(crate) fn answer(&self, respond: impl Fn(&Pdu) -> anyhow::Result<Pdu>) -> Vec<Pdu> {
+        let mut pdus = vec![];
+        while let Ok(message) = self.0.try_recv() {
+            let ReaderMessage::SendPdu {
+                pdu,
+                promise,
+                charge: _charge,
+            } = message;
+            promise.try_send(respond(&pdu)).ok();
+            pdus.push(pdu);
+        }
+        pdus
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_test_client_releases_input_when_answered_or_discarded() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (client, requests) = Client::dummy();
+    let send = || {
+        client
+            .enqueue_write_to_pane(WriteToPane {
+                pane_id: 7,
+                data: b"input".to_vec(),
+            })
+            .unwrap()
+    };
+
+    let first = send();
+    assert!(client.input_bytes.load(Relaxed) > 0);
+    let answered = requests.answer(|_| {
+        assert!(client.input_bytes.load(Relaxed) > 0);
+        Ok(Pdu::UnitResponse(UnitResponse {}))
+    });
+    assert_eq!(answered.len(), 1);
+    block_on(first).unwrap();
+    assert_eq!(client.input_bytes.load(Relaxed), 0);
+
+    let second = send();
+    assert_eq!(requests.take().len(), 1);
+    assert!(block_on(second).is_err());
+    assert_eq!(client.input_bytes.load(Relaxed), 0);
+}
+
 impl Client {
+    /// A client with no connection: no server answers its requests; the
+    /// returned `SentRequests` reads each one back and can answer it.
+    #[cfg(test)]
+    pub(crate) fn dummy() -> (Self, SentRequests) {
+        let (sender, receiver) = unbounded();
+        let client = Self {
+            connection_epoch: ConnectionEpoch::new(),
+            sender,
+            input_bytes: Default::default(),
+            local_domain_id: None,
+            client_id: ClientId::new(),
+            client_domain_config: ClientDomainConfig::Unix(UnixDomain::default()),
+            is_reconnectable: false,
+            is_local: false,
+        };
+        (client, SentRequests(receiver))
+    }
+
+    /// A non-reused identifier, absent while the connection is down or
+    /// resynchronizing. Scope it to this client process.
+    pub fn connection_epoch(&self) -> Option<u64> {
+        self.connection_epoch.current()
+    }
+
     fn new(local_domain_id: Option<DomainId>, mut reconnectable: Reconnectable) -> Self {
         let client_domain_config = reconnectable.config.clone();
         let is_reconnectable = reconnectable.reconnectable();
         let is_local = reconnectable.is_local();
         let (sender, mut receiver) = unbounded();
         let client_id = ClientId::new();
+        let connection_epoch = ConnectionEpoch::new();
+        let epoch = connection_epoch.clone();
 
         thread::spawn(move || {
+            // Only a domain's connection carries keys.  A command such as
+            // `wezterm cli` has no domain, and should not wait for the raise.
+            if local_domain_id.is_some() {
+                raise_connection_threads();
+            }
+
             const BASE_INTERVAL: Duration = Duration::from_secs(1);
             const MAX_INTERVAL: Duration = Duration::from_secs(10);
 
             let mut backoff = BASE_INTERVAL;
             loop {
-                if let Err(e) = client_thread(&mut reconnectable, local_domain_id, &mut receiver) {
+                let result = client_thread(&mut reconnectable, local_domain_id, &mut receiver);
+                let syncing = epoch.disconnected();
+                if let Err(e) = result {
                     if !reconnectable.reconnectable() || local_domain_id.is_none() {
                         log::debug!("client thread ended: {}", e);
                         break;
@@ -1092,8 +1494,11 @@ impl Client {
                             Ok(_) => {
                                 backoff = BASE_INTERVAL;
                                 log::error!("Reconnected!");
+                                let epoch = epoch.clone();
                                 promise::spawn::spawn_into_main_thread(async move {
-                                    ClientDomain::reattach(local_domain_id, ui).await.ok();
+                                    if ClientDomain::reattach(local_domain_id, ui).await.is_ok() {
+                                        epoch.synchronized(syncing);
+                                    }
                                 })
                                 .detach();
                                 break;
@@ -1112,6 +1517,8 @@ impl Client {
                     break;
                 }
             }
+
+            finish_requests(receiver);
 
             async fn detach(local_domain_id: DomainId) -> anyhow::Result<()> {
                 if let Some(mux) = Mux::try_get() {
@@ -1137,7 +1544,9 @@ impl Client {
         });
 
         Self {
+            connection_epoch,
             sender,
+            input_bytes: Default::default(),
             local_domain_id,
             is_reconnectable,
             is_local,
@@ -1307,13 +1716,33 @@ impl Client {
     }
 
     pub async fn send_pdu(&self, pdu: Pdu) -> anyhow::Result<Pdu> {
+        Self::enqueue_pdu(&self.sender, &self.input_bytes, pdu)?.await
+    }
+
+    fn enqueue_pdu(
+        sender: &Sender<ReaderMessage>,
+        input_bytes: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        pdu: Pdu,
+    ) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<Pdu>> + 'static> {
+        let charge = reserve_input(input_bytes, &pdu)?;
+        Self::queue(sender, pdu, charge)
+    }
+
+    fn queue(
+        sender: &Sender<ReaderMessage>,
+        pdu: Pdu,
+        charge: Option<InputCharge>,
+    ) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<Pdu>> + 'static> {
         let (promise, rx) = bounded(1);
-        self.sender
-            .send(ReaderMessage::SendPdu { pdu, promise })
-            .await
+        sender
+            .try_send(ReaderMessage::SendPdu {
+                pdu,
+                promise,
+                charge,
+            })
             .map_err(|_| ChannelSendError)
             .context("send_pdu send")?;
-        rx.recv().await.context("send_pdu recv")?
+        Ok(async move { rx.recv().await.context("send_pdu recv")? })
     }
 
     pub async fn resolve_pane_id(&self, pane_id: Option<PaneId>) -> anyhow::Result<PaneId> {
@@ -1352,10 +1781,71 @@ impl Client {
         MovePaneToNewTab,
         MovePaneToNewTabResponse
     );
-    rpc!(write_to_pane, WriteToPane, UnitResponse);
-    rpc!(send_paste, SendPaste, UnitResponse);
-    rpc!(key_down, SendKeyDown, UnitResponse);
-    rpc!(mouse_event, SendMouseEvent, UnitResponse);
+    rpc!(
+        write_to_pane,
+        WriteToPane,
+        UnitResponse,
+        enqueue_write_to_pane
+    );
+    rpc!(send_paste, SendPaste, UnitResponse, enqueue_send_paste);
+    rpc!(key_down, SendKeyDown, UnitResponse, enqueue_key_down);
+    pub(crate) fn enqueue_gui_write(
+        &self,
+        write: WriteToPane,
+        relay: Option<&std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<UnitResponse>> + 'static>
+    {
+        let pdu = Pdu::WriteToPane(write);
+        let charge = reserve_input(relay.unwrap_or(&self.input_bytes), &pdu)?;
+        self.send_input(pdu, charge, "write_to_pane")
+    }
+
+    fn send_input(
+        &self,
+        pdu: Pdu,
+        charge: Option<InputCharge>,
+        method: &'static str,
+    ) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<UnitResponse>> + 'static>
+    {
+        let start = std::time::Instant::now();
+        let reply = Self::queue(&self.sender, pdu, charge)?;
+        Ok(async move {
+            let result = reply.await;
+            metrics::histogram!("rpc", "method" => method).record(start.elapsed());
+            metrics::counter!("rpc.count", "method" => method).increment(1);
+            match result? {
+                Pdu::UnitResponse(response) => Ok(response),
+                Pdu::ErrorResponse(ErrorResponse { reason }) => bail!("{}", reason),
+                _ => bail!("unexpected input response"),
+            }
+        })
+    }
+
+    pub(crate) fn reserve_mouse(&self) -> anyhow::Result<Option<InputCharge>> {
+        if cfg!(target_os = "macos") {
+            Ok(Some(InputCharge::reserve::<ReaderMessage>(
+                &self.input_bytes,
+                0,
+            )?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn enqueue_mouse_event(
+        &self,
+        event: SendMouseEvent,
+        charge: Option<InputCharge>,
+    ) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<UnitResponse>> + 'static>
+    {
+        self.send_input(Pdu::SendMouseEvent(event), charge, "mouse_event")
+    }
+
+    pub async fn mouse_event(&self, event: SendMouseEvent) -> anyhow::Result<UnitResponse> {
+        self.enqueue_mouse_event(event, self.reserve_mouse()?)?
+            .await
+    }
+
     rpc!(resize, Resize, UnitResponse);
     rpc!(set_zoomed, SetPaneZoomed, UnitResponse);
     rpc!(activate_pane_direction, ActivatePaneDirection, UnitResponse);
@@ -1381,11 +1871,18 @@ impl Client {
     rpc!(set_client_id, SetClientId, UnitResponse);
     rpc!(list_clients, GetClientList = (), GetClientListResponse);
     rpc!(set_window_workspace, SetWindowWorkspace, UnitResponse);
+    rpc!(set_window_tab_order, SetWindowTabOrder, UnitResponse);
     rpc!(set_focused_pane_id, SetFocusedPane, UnitResponse);
     rpc!(get_image_cell, GetImageCell, GetImageCellResponse);
     rpc!(set_configured_palette_for_pane, SetPalette, UnitResponse);
     rpc!(set_tab_title, TabTitleChanged, UnitResponse);
     rpc!(set_window_title, WindowTitleChanged, UnitResponse);
+    rpc!(set_window_name, SetWindowName, UnitResponse);
+    rpc!(
+        list_window_names,
+        ListWindowNames = (),
+        ListWindowNamesResponse
+    );
     rpc!(rename_workspace, RenameWorkspace, UnitResponse);
     rpc!(erase_scrollback, EraseScrollbackRequest, UnitResponse);
     rpc!(
@@ -1394,4 +1891,519 @@ impl Client {
         GetPaneDirectionResponse
     );
     rpc!(adjust_pane_size, AdjustPaneSize, UnitResponse);
+}
+
+#[test]
+fn reads_and_sibling_input_can_pass_a_stalled_write() {
+    use futures::FutureExt;
+    let (tx, rx) = unbounded();
+    let inputs = InputReceipts::new();
+    let raw = |pane_id| {
+        Pdu::WriteToPane(WriteToPane {
+            pane_id,
+            data: vec![65],
+        })
+    };
+    let poll = || Pdu::GetPaneRenderChanges(GetPaneRenderChanges { pane_id: 2 });
+    let lines = || {
+        Pdu::GetLines(GetLines {
+            pane_id: 2,
+            lines: vec![1..4],
+        })
+    };
+    let focus = || Pdu::SetFocusedPane(SetFocusedPane { pane_id: 2 });
+    for pdu in [
+        raw(1),
+        raw(1),
+        poll(),
+        lines(),
+        raw(2),
+        Pdu::Ping(Ping {}),
+        focus(),
+    ] {
+        let (promise, _) = bounded(1);
+        tx.try_send(ReaderMessage::SendPdu {
+            pdu,
+            promise,
+            charge: None,
+        })
+        .unwrap();
+    }
+    let next = |serial| {
+        inputs.next(serial, &rx).now_or_never().map(|r| {
+            let ReaderMessage::SendPdu { pdu, .. } = r.unwrap();
+            pdu
+        })
+    };
+    assert_eq!(next(1), Some(raw(1)));
+    assert_eq!(next(2), Some(poll()));
+    assert_eq!(next(3), Some(lines()));
+    assert_eq!(next(4), Some(raw(2)));
+    assert_eq!(next(5), Some(Pdu::Ping(Ping {})));
+    assert!(next(6).is_none());
+    inputs.received(1);
+    assert_eq!(next(6), Some(raw(1)));
+    assert_eq!(next(7), Some(focus()));
+}
+
+#[test]
+fn a_raw_command_preserves_the_server_write_error() {
+    let (sender, rx) = unbounded();
+    let client = Client {
+        connection_epoch: ConnectionEpoch::new(),
+        sender,
+        input_bytes: Default::default(),
+        local_domain_id: None,
+        client_id: ClientId::new(),
+        client_domain_config: ClientDomainConfig::Unix(UnixDomain::default()),
+        is_reconnectable: false,
+        is_local: false,
+    };
+    let reply = client
+        .enqueue_write_to_pane(WriteToPane {
+            pane_id: 2,
+            data: vec![1],
+        })
+        .unwrap();
+    let ReaderMessage::SendPdu { promise, .. } = rx.try_recv().unwrap();
+    let reason = "terminal closed during write";
+    promise
+        .try_send(Ok(Pdu::ErrorResponse(ErrorResponse {
+            reason: reason.into(),
+        })))
+        .unwrap();
+    assert_eq!(block_on(reply).unwrap_err().to_string(), reason);
+
+    #[cfg(target_os = "macos")]
+    {
+        let relay = Default::default();
+        let _busy = InputCharge::reserve::<ReaderMessage>(&relay, InputCharge::LIMIT).unwrap();
+        let input = || WriteToPane {
+            pane_id: 2,
+            data: "你好".as_bytes().to_vec(),
+        };
+        assert!(client.enqueue_gui_write(input(), Some(&relay)).is_err());
+        let typed = client.enqueue_gui_write(input(), None).unwrap();
+        let ReaderMessage::SendPdu { pdu, promise, .. } = rx.try_recv().unwrap();
+        assert!(matches!(pdu, Pdu::WriteToPane(p) if p.data == "你好".as_bytes()));
+        promise
+            .try_send(Ok(Pdu::UnitResponse(UnitResponse {})))
+            .unwrap();
+        block_on(typed).unwrap();
+    }
+}
+
+#[test]
+fn raw_writes_follow_all_input_receipts_for_the_same_pane() {
+    use futures::FutureExt;
+    let receipts = InputReceipts::new();
+    let paste = |pane_id| {
+        Pdu::SendPaste(SendPaste {
+            pane_id,
+            data: String::new(),
+        })
+    };
+    let raw = |pane_id| {
+        Pdu::WriteToPane(WriteToPane {
+            pane_id,
+            data: vec![0xff],
+        })
+    };
+    let (tx, rx) = unbounded();
+    let send = |pdu| {
+        let (promise, _) = bounded(1);
+        tx.try_send(ReaderMessage::SendPdu {
+            pdu,
+            promise,
+            charge: None,
+        })
+        .unwrap();
+    };
+    let take = |serial| {
+        receipts.next(serial, &rx).now_or_never().map(|item| {
+            let ReaderMessage::SendPdu { pdu, .. } = item.unwrap();
+            pdu
+        })
+    };
+
+    for (serial, pane) in [(1, 3), (2, 5), (3, 3)] {
+        send(paste(pane));
+        assert_eq!(take(serial), Some(paste(pane)));
+    }
+    send(raw(3));
+    assert_eq!(take(4), None);
+    receipts.received(3);
+    receipts.received(9);
+    assert_eq!(take(4), None);
+    receipts.received(1);
+    assert_eq!(take(4), Some(raw(3)));
+    send(raw(5));
+    assert_eq!(take(5), None);
+    receipts.received(2);
+    assert_eq!(take(5), Some(raw(5)));
+    receipts.received(4);
+    receipts.received(5);
+    assert!(receipts.state.borrow().panes.is_empty());
+
+    // A withheld response must not block a sibling or a ping. The next
+    // paste in the same pane still belongs after the raw bytes. Even an
+    // immediate receipt cannot schedule that paste twice.
+    for pdu in [
+        paste(3),
+        raw(3),
+        paste(3),
+        raw(3),
+        raw(5),
+        Pdu::Ping(Ping {}),
+    ] {
+        send(pdu);
+    }
+    assert_eq!(take(6), Some(paste(3)));
+    assert_eq!(take(7), Some(raw(5)));
+    assert_eq!(take(8), Some(Pdu::Ping(Ping {})));
+    assert_eq!(take(9), None);
+    receipts.received(6);
+    assert_eq!(take(9), Some(raw(3)));
+    receipts.received(9);
+    assert_eq!(take(10), Some(paste(3)));
+    assert_eq!(take(11), None);
+    receipts.received(10);
+    assert_eq!(take(11), Some(raw(3)));
+    assert_eq!(take(12), None);
+    receipts.received(11);
+    receipts.received(7);
+    assert!(receipts.state.borrow().panes.is_empty());
+    assert!(receipts.ready.is_empty());
+
+    send(paste(3));
+    send(raw(3));
+    send(Pdu::SetFocusedPane(SetFocusedPane { pane_id: 5 }));
+    send(paste(5));
+    assert_eq!(take(12), Some(paste(3)));
+    assert_eq!(take(13), None);
+    receipts.received(12);
+    assert_eq!(take(13), Some(raw(3)));
+    assert_eq!(
+        take(14),
+        Some(Pdu::SetFocusedPane(SetFocusedPane { pane_id: 5 }))
+    );
+    assert_eq!(take(15), Some(paste(5)));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_queued_input_holds_its_budget_until_the_reply_or_disconnect() {
+    use futures::FutureExt;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::Arc;
+    let bytes = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = unbounded();
+    let receipts = InputReceipts::new();
+    let raw = |size| {
+        Pdu::WriteToPane(WriteToPane {
+            pane_id: 7,
+            data: vec![0; size],
+        })
+    };
+    let first = Client::enqueue_pdu(&tx, &bytes, raw(133)).unwrap();
+    let charge = bytes.load(Relaxed);
+    assert!(charge >= 133);
+    drop(first);
+    let message = receipts.next(1, &rx).now_or_never().unwrap().unwrap();
+    drop(message);
+    assert_eq!(bytes.load(Relaxed), charge);
+    let next = Client::enqueue_pdu(&tx, &bytes, raw(133)).unwrap();
+    assert!(receipts.next(2, &rx).now_or_never().is_none());
+    assert_eq!(bytes.load(Relaxed), 2 * charge);
+    receipts.received(1);
+    assert_eq!(bytes.load(Relaxed), charge);
+    drop(receipts);
+    assert_eq!(bytes.load(Relaxed), 0);
+    assert!(block_on(next).is_err());
+
+    bytes.store(InputCharge::LIMIT - charge, Relaxed);
+    let last = Client::enqueue_pdu(&tx, &bytes, raw(133)).unwrap();
+    assert_eq!(bytes.load(Relaxed), InputCharge::LIMIT);
+    assert!(Client::enqueue_pdu(&tx, &bytes, raw(1)).is_err());
+    assert_eq!(rx.len(), 1);
+    finish_requests(rx);
+    assert!(tx.is_closed() && tx.is_empty());
+    assert!(block_on(last).is_err());
+    assert_eq!(bytes.load(Relaxed), InputCharge::LIMIT - charge);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_button_cannot_take_the_last_slot_without_its_release() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use wezterm_term::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let (sender, _rx) = unbounded();
+    let client = Client {
+        connection_epoch: ConnectionEpoch::new(),
+        sender,
+        input_bytes: Default::default(),
+        local_domain_id: None,
+        client_id: ClientId::new(),
+        client_domain_config: ClientDomainConfig::Unix(UnixDomain::default()),
+        is_reconnectable: false,
+        is_local: false,
+    };
+    let charge = std::mem::size_of::<ReaderMessage>();
+    let bytes = client.input_bytes.clone();
+    let event = |kind| MouseEvent {
+        kind,
+        button: MouseButton::Left,
+        x: 9,
+        y: 3,
+        x_pixel_offset: 0,
+        y_pixel_offset: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+    let mut mouse = crate::pane::mousestate::MouseState::new(1, client.clone());
+    let right = |kind| MouseEvent {
+        button: MouseButton::Right,
+        ..event(kind)
+    };
+    // The right button owns two records. The rejected left press must
+    // not turn into a drag or an extra release when capacity returns.
+    bytes.store(InputCharge::LIMIT - 3 * charge, Relaxed);
+    mouse.append(right(MouseEventKind::Press)).unwrap();
+    assert_eq!(bytes.load(Relaxed), InputCharge::LIMIT - charge);
+    assert!(mouse.append(event(MouseEventKind::Press)).is_err());
+    assert_eq!(bytes.load(Relaxed), InputCharge::LIMIT - charge);
+    bytes.store(2 * charge, Relaxed);
+    let motion = mouse.append(event(MouseEventKind::Move));
+    let release = mouse.append(event(MouseEventKind::Release));
+    mouse.append(right(MouseEventKind::Release)).unwrap();
+    assert_eq!(
+        (motion.is_err(), release.is_err(), bytes.load(Relaxed)),
+        (true, true, 2 * charge)
+    );
+    drop(mouse);
+    assert_eq!(bytes.load(Relaxed), 0);
+
+    let mut mouse = crate::pane::mousestate::MouseState::new(1, client);
+    bytes.store(InputCharge::LIMIT - charge, Relaxed);
+    assert!(mouse.append(event(MouseEventKind::Press)).is_err());
+    assert_eq!(bytes.load(Relaxed), InputCharge::LIMIT - charge);
+    bytes.store(InputCharge::LIMIT - 2 * charge, Relaxed);
+    mouse.append(event(MouseEventKind::Press)).unwrap();
+    assert_eq!(bytes.load(Relaxed), InputCharge::LIMIT);
+    assert!(mouse.append(event(MouseEventKind::Move)).is_err());
+    mouse.append(event(MouseEventKind::Release)).unwrap();
+    assert_eq!(bytes.load(Relaxed), InputCharge::LIMIT);
+    drop(mouse);
+    assert_eq!(bytes.load(Relaxed), InputCharge::LIMIT - 2 * charge);
+}
+
+#[test]
+fn a_backlog_releases_one_wakeup_per_pane() {
+    use futures::FutureExt;
+    let receipts = InputReceipts::new();
+    let (tx, rx) = unbounded();
+    let send = |pdu| {
+        let (promise, _) = bounded(1);
+        tx.try_send(ReaderMessage::SendPdu {
+            pdu,
+            promise,
+            charge: None,
+        })
+        .unwrap();
+    };
+    for serial in 1..=1024 {
+        send(Pdu::SendPaste(SendPaste {
+            pane_id: 3,
+            data: String::new(),
+        }));
+        assert!(receipts.next(serial, &rx).now_or_never().unwrap().is_ok());
+    }
+    for pane_id in 4..=1027 {
+        send(Pdu::WriteToPane(WriteToPane {
+            pane_id,
+            data: vec![1],
+        }));
+        assert!(receipts
+            .next(pane_id as u64 + 1021, &rx)
+            .now_or_never()
+            .unwrap()
+            .is_ok());
+    }
+    send(Pdu::WriteToPane(WriteToPane {
+        pane_id: 3,
+        data: vec![2],
+    }));
+    assert!(receipts.next(2049, &rx).now_or_never().is_none());
+    for serial in (2..=2048).rev() {
+        receipts.received(serial);
+        assert!(receipts.ready.is_empty());
+    }
+    receipts.received(1);
+    assert_eq!(receipts.ready.len(), 1);
+    assert!(receipts.next(2049, &rx).now_or_never().unwrap().is_ok());
+    receipts.received(2049);
+    assert!(receipts.state.borrow().panes.is_empty());
+}
+
+#[test]
+fn pointer_and_key_enter_the_transport_before_polling_any_reply() {
+    use wezterm_term::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let (writer, reader) = unbounded();
+    let button = |kind| {
+        Pdu::SendMouseEvent(SendMouseEvent {
+            pane_id: 3,
+            event: MouseEvent {
+                kind,
+                x: 4,
+                y: 7,
+                x_pixel_offset: 0,
+                y_pixel_offset: 0,
+                modifiers: KeyModifiers::NONE,
+                button: MouseButton::Left,
+            },
+        })
+    };
+    let key = || {
+        Pdu::SendKeyDown(SendKeyDown {
+            pane_id: 3,
+            input_serial: InputSerial::empty(),
+            event: termwiz::input::KeyEvent {
+                key: KeyCode::Char('x'),
+                modifiers: KeyModifiers::NONE,
+            },
+        })
+    };
+    let mut replies = Vec::new();
+    let mut promises = Vec::new();
+    for event in [
+        button(MouseEventKind::Press),
+        button(MouseEventKind::Release),
+        key(),
+    ] {
+        replies.push(Client::enqueue_pdu(&writer, &Default::default(), event).unwrap());
+    }
+    for expected in [
+        button(MouseEventKind::Press),
+        button(MouseEventKind::Release),
+        key(),
+    ] {
+        let ReaderMessage::SendPdu { pdu, promise, .. } = reader.try_recv().unwrap();
+        assert_eq!(pdu, expected);
+        promises.push(promise);
+    }
+    assert!(reader.try_recv().is_err());
+    // The last request can finish first. This must never change input order.
+    for (n, promise) in promises.into_iter().enumerate().rev() {
+        promise
+            .try_send(Ok(Pdu::SendPaste(SendPaste {
+                pane_id: n,
+                data: String::new(),
+            })))
+            .unwrap();
+    }
+    for (n, reply) in replies.into_iter().enumerate() {
+        assert!(matches!(block_on(reply).unwrap(),Pdu::SendPaste(r) if r.pane_id==n));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod priority_tests {
+    use super::*;
+    use libc::qos_class_t::*;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Wake};
+
+    fn this_thread_class() -> u32 {
+        let mut class = QOS_CLASS_UNSPECIFIED;
+        let mut relative = 0;
+        let err = unsafe {
+            libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut relative)
+        };
+        assert_eq!(err, 0);
+        class as u32
+    }
+
+    /// The client's end of a connection.  It reports the class of the thread
+    /// that reads from it.
+    #[derive(Debug)]
+    struct Watched(std::os::unix::net::UnixStream, Sender<u32>);
+    unsafe impl async_io::IoSafe for Watched {}
+
+    impl AsFd for Watched {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.0.as_fd()
+        }
+    }
+
+    impl Read for Watched {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.1.try_send(this_thread_class()).ok();
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for Watched {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    fn connection_thread_class(local_domain_id: Option<DomainId>) -> u32 {
+        let (tx, rx) = unbounded();
+        let (near, mut far) = std::os::unix::net::UnixStream::pair().unwrap();
+        let stream = Async::new(Watched(near, tx)).unwrap();
+        let config = ClientDomainConfig::Unix(UnixDomain::default());
+        let client = Client::new(
+            local_domain_id,
+            Reconnectable::new(config, Some(Box::new(stream))),
+        );
+        // The first byte of a length, with more to follow, so the client reads
+        // it and then waits for the rest.
+        far.write_all(&[0x80]).unwrap();
+        let class = rx.recv_blocking().unwrap();
+        // Leave the connection open: closing it queues work for a main thread,
+        // which this test does not have.
+        std::mem::forget((client, far));
+        class
+    }
+
+    /// The class of the thread that async-io starts for itself.
+    fn reactor_thread_class() -> u32 {
+        struct Report(Sender<Option<u32>>);
+        impl Wake for Report {
+            fn wake(self: Arc<Self>) {
+                let reactor = thread::current().name() == Some("async-io");
+                self.0.try_send(reactor.then(this_thread_class)).ok();
+            }
+        }
+        for _ in 0..100 {
+            let (tx, rx) = unbounded();
+            let waker = Arc::new(Report(tx)).into();
+            let mut timer = smol::Timer::after(Duration::from_millis(1));
+            // A timer that was due before the poll calls no waker.
+            if Pin::new(&mut timer)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+            {
+                if let Some(class) = rx.recv_blocking().unwrap() {
+                    return class;
+                }
+            }
+        }
+        panic!("no timer fired on the thread of async-io");
+    }
+
+    #[test]
+    fn a_domain_raises_the_threads_of_its_connection() {
+        assert_eq!(connection_thread_class(None), QOS_CLASS_DEFAULT as u32);
+        assert_eq!(reactor_thread_class(), QOS_CLASS_DEFAULT as u32);
+
+        let raised = QOS_CLASS_USER_INTERACTIVE as u32;
+        assert_eq!(connection_thread_class(Some(0)), raised);
+        assert_eq!(reactor_thread_class(), raised);
+        assert_eq!(connection_thread_class(Some(1)), raised);
+    }
 }

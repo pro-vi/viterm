@@ -38,8 +38,12 @@ mod colorease;
 mod commands;
 mod customglyph;
 mod download;
+#[cfg(target_os = "macos")]
+mod engine_protocol;
 mod frontend;
 mod glyphcache;
+#[cfg(target_os = "macos")]
+mod gui_engine;
 mod inputmap;
 mod overlay;
 mod quad;
@@ -50,13 +54,15 @@ mod scrollbar;
 mod selection;
 mod shapecache;
 mod spawn;
-mod stats;
 mod tabbar;
 mod termwindow;
+mod text_targets;
 mod unicode_names;
 mod uniforms;
 mod update;
 mod utilsprites;
+#[cfg(target_os = "macos")]
+mod window_host;
 
 #[cfg(feature = "dhat-heap")]
 #[global_allocator]
@@ -314,6 +320,8 @@ async fn spawn_tab_in_domain_if_mux_is_empty(
     config.update_ulimit()?;
 
     domain.attach(Some(window_id)).await?;
+    #[cfg(target_os = "macos")]
+    window_host::publish_attachment();
 
     if have_panes_in_domain_and_ws(&domain, &workspace) {
         trigger_and_log_gui_attached(MuxDomain(domain.domain_id())).await;
@@ -775,7 +783,20 @@ fn run_terminal_gui(opts: StartCommand, default_domain_name: Option<String>) -> 
         return Ok(());
     }
 
+    if wezterm_client::passive::is_passive() {
+        ::window::set_start_as_accessory(true);
+    }
+
     let gui = crate::frontend::try_new()?;
+    wezterm_client::passive::spawn_deadline_watchdog();
+    #[cfg(target_os = "macos")]
+    if opts.attach && matches!(config.front_end, config::FrontEndSelection::WebGpu) {
+        if let Some(domain) = default_domain_name.as_deref() {
+            if let Err(err) = window_host::initialize(domain) {
+                log::error!("Could not start window host: {err:#}");
+            }
+        }
+    }
     let activity = Activity::new();
 
     promise::spawn::spawn(async move {
@@ -827,6 +848,14 @@ fn terminate_with_error(err: anyhow::Error) -> ! {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if let Some(result) = gui_engine::entry() {
+        if let Err(err) = result {
+            eprintln!("GUI engine: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();
 
@@ -1212,9 +1241,9 @@ fn run() -> anyhow::Result<()> {
     // headless mux server.
     config::lua::add_context_setup_func(window_funcs::register);
     config::lua::add_context_setup_func(crate::scripting::register);
-    config::lua::add_context_setup_func(crate::stats::register);
+    config::lua::add_context_setup_func(wezterm_stats::register);
 
-    stats::Stats::init()?;
+    wezterm_stats::Stats::init("gui")?;
     let _saver = umask::UmaskSaver::new();
 
     config::common_init(

@@ -87,6 +87,12 @@ As features stabilize some brief notes about them will accumulate here.
   shape, spacing and active-tab marker of the fancy tab bar's tabs, and
   whether a background color set by `format-tab-title` fills the tab or
   colors its title.
+* Kitty graphics protocol: support for [Unicode
+  placeholders](https://sw.kovidgoyal.net/kitty/graphics-protocol/#unicode-placeholders):
+  virtual placements (`U=1`) and `U+10EEEE` placeholder cells. Programs that
+  position images through the text grid (eg: `textual-image`, `ratatui-image`)
+  now display them in the right place instead of at the cursor position, and
+  the placeholder character is no longer passed through to font rendering.
 * [command_palette_line_height](config/lua/config/command_palette_line_height.md)
   option to scale the vertical spacing of rows in the command palette,
   independently of [line_height](config/lua/config/line_height.md) which is for terminal cells only.
@@ -168,6 +174,10 @@ As features stabilize some brief notes about them will accumulate here.
   search matching. Thanks to @mrdziuban! #7385
 * The line editor used by prompt overlays and the debug overlay now supports
   `CTRL-u` to kill back to the start of the line. Thanks to @bew! #8013
+* macOS: the mux server now lets the threads that a key press passes through, and the
+  program that you type into, run ahead of ordinary programs, so that a key waits
+  less on a busy machine. See
+  [mux_server_interactive_priority](config/lua/config/mux_server_interactive_priority.md).
 
 #### Fixed
 * mux: `wezterm cli split-pane --move-pane-id` now translates the pane id when
@@ -178,6 +188,25 @@ As features stabilize some brief notes about them will accumulate here.
 - The mux server observes client EOF before queued pane notifications, preserves buffered request bytes, and skips queued render work after disconnect.
 
 * Mux connections receive pane output and alerts only after asking for render changes. One request activates the whole connection, preserving background-pane updates; CLI replies and subscribed key-input echo retain their behavior.
+* Multiplexer: moving a tab with [`MoveTab`](./config/lua/keyassignment/MoveTab.md)
+  or [`MoveTabRelative`](./config/lua/keyassignment/MoveTabRelative.md) in a
+  `wezterm connect` client changed the order in that client only; it was lost
+  on reattach, and other clients of the same server did not see it. The move
+  is now sent to the server, and clients of this version show the server's
+  order. A server that predates this keeps its order, and the move stays
+  local as before. #5339
+* Multiplexer: a `wezterm connect` client kept showing a tab that the server
+  had removed, for example after `wezterm cli split-pane --move-pane-id` moved
+  the tab's only pane into another tab; the moved pane then appeared in both
+  tabs, and closing the stale tab killed it. The client now removes such a
+  tab without killing its panes. If that tab was the one on screen and the
+  focused pane is in another tab of the window, as after a tab is rebuilt by
+  moving its panes into a new tab, the window now shows that tab. #6210
+* Multiplexer: a split made on the server, or a pane moved into a tab with
+  `wezterm cli split-pane --move-pane-id`, reached the other `wezterm connect`
+  clients only at their next resync for some other reason, unless it was a
+  split across a whole tab of several panes, which the resize it caused
+  announced. The server now announces every split at once.
 * macOS: Fix window border when opacity<1 and shadow enabled.
   Thanks to @Adams-Galaxy! #8038 #5158
 * perf: Terminal images were hashed three times each on the transmit path; the sha256
@@ -237,6 +266,8 @@ As features stabilize some brief notes about them will accumulate here.
   in the process of hot plugging when wezterm starts. Thanks to @loops! #6084
 * macOS: explicitly set the window to sRGB colorspace to resolve incorrect
   colors on non-sRGB monitors. Thanks to @rianmcguire! #6063 #5824
+* macOS: the GUI's threads that exchange messages with a mux server now have the
+  user-interactive scheduling class, as its main thread has.
 * The bell would ring each window instead of just the window containing the
   pane where the bell is ringing. Thanks to @loops! #6012 #5985
 * x11: transient errors in obtaining/setting the selection could cause
@@ -326,6 +357,9 @@ As features stabilize some brief notes about them will accumulate here.
   Thanks to @bew! #8001
 * IME: committed text is now handled correctly in prompt overlays such as
   `PromptInputLine` and the debug overlay. Thanks to @dyxushuai! #7556
+* macOS, Linux: reading the foreground program or working directory of a pane no
+  longer waits for a refresh that is in progress, and refreshing them no longer
+  starts a new thread each time.
 
 * Dirty-row queries skip unchanged scrollback blocks while preserving per-line change sequence semantics.
 #### Updated

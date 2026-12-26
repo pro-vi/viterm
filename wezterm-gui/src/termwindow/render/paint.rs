@@ -1,3 +1,4 @@
+use crate::termwindow::command_drawer::is_raised;
 use crate::termwindow::{RenderFrame, TermWindowNotif};
 use ::window::bitmaps::atlas::OutOfTextureSpace;
 use ::window::WindowOps;
@@ -114,13 +115,40 @@ impl crate::TermWindow {
         );
         metrics::histogram!("gui.paint.impl").record(self.last_frame_duration);
         metrics::histogram!("gui.paint.impl.rate").record(1.);
+        if let Some(waited) = self.key_to_paint.painted(Instant::now()) {
+            metrics::histogram!("gui.key_to_paint").record(waited);
+        }
+
+        self.schedule_animation(Instant::now());
+    }
+
+    pub(crate) fn schedule_animation(&self, frame_started: Instant) {
+        // Schedule continuous rendering for animated shaders
+        if let Some(ref webgpu) = self.webgpu {
+            if webgpu.has_postprocess() {
+                let fps = self.config.webgpu_shader_fps;
+                // A pane shader may be set to animate only for a while after
+                // a change that starts its effects: the focused pane's cursor
+                // or composed text, or a pane gaining focus.
+                let animating = webgpu.pane_shader.borrow().is_none()
+                    || self.shader_inputs.borrow().animating(
+                        self.config
+                            .webgpu_shader_animation_duration_ms
+                            .map(Duration::from_millis),
+                    );
+                if fps > 0 && animating {
+                    let frame_interval = Duration::from_millis(1000 / fps as u64);
+                    self.update_next_frame_time(Some(frame_started + frame_interval));
+                }
+            }
+        }
 
         // If self.has_animation is some, then the last render detected
         // image attachments with multiple frames, so we also need to
         // invalidate the viewport when the next frame is due
         if self.focused.is_some() {
             if let Some(next_due) = *self.has_animation.borrow() {
-                let prior = self.scheduled_animation.borrow_mut().take();
+                let prior = *self.scheduled_animation.borrow();
                 match prior {
                     Some(prior) if prior <= next_due => {
                         // Already due before that time
@@ -132,6 +160,9 @@ impl crate::TermWindow {
                             Timer::at(next_due).await;
                             let win = window.clone();
                             window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
+                                if *tw.scheduled_animation.borrow() != Some(next_due) {
+                                    return;
+                                }
                                 tw.scheduled_animation.borrow_mut().take();
                                 if tw.tab_bar.next_progress_frame_due().is_some() {
                                     tw.update_title_post_status();
@@ -148,20 +179,42 @@ impl crate::TermWindow {
 
     pub fn paint_modal(&mut self) -> anyhow::Result<()> {
         if let Some(modal) = self.get_modal() {
-            for computed in modal.computed_element(self)?.iter() {
-                let mut ui_items = computed.ui_items();
-
-                let gl_state = self.render_state.as_ref().unwrap();
-                self.render_element(&computed, gl_state, None)?;
-
-                self.ui_items.append(&mut ui_items);
-            }
+            let elements = modal.computed_element(self)?;
+            self.paint_panel_elements(&elements)?;
         }
+        Ok(())
+    }
 
+    pub(crate) fn paint_panel_elements(
+        &mut self,
+        elements: &[crate::termwindow::box_model::ComputedElement],
+    ) -> anyhow::Result<()> {
+        let gl_state = self.render_state.as_ref().unwrap();
+        let texture = gl_state.glyph_cache.borrow().atlas.texture();
+        for computed in elements {
+            if !computed.content.uses_atlas(&texture) {
+                return Err(ClearShapeCache {}.into());
+            }
+            self.render_element(computed, gl_state, None)?;
+            self.ui_items.extend(computed.ui_items());
+        }
         Ok(())
     }
 
     pub fn paint_pass(&mut self) -> anyhow::Result<()> {
+        let panes = self.get_panes_to_render();
+        let splits = self.get_splits();
+        let active = self.get_active_pane_or_overlay();
+        self.paint_contents(panes, &splits, active, true)
+    }
+
+    pub(crate) fn paint_contents(
+        &mut self,
+        panes: Vec<mux::tab::PositionedPane>,
+        splits: &[mux::tab::PositionedSplit],
+        active: Option<std::sync::Arc<dyn mux::pane::Pane>>,
+        live: bool,
+    ) -> anyhow::Result<()> {
         {
             let gl_state = self.render_state.as_ref().unwrap();
             for layer in gl_state.layers.borrow().iter() {
@@ -171,8 +224,8 @@ impl crate::TermWindow {
 
         // Clear out UI item positions; we'll rebuild these as we render
         self.ui_items.clear();
+        self.shader_panes.borrow_mut().clear();
 
-        let panes = self.get_panes_to_render();
         let focused = self.focused.is_some();
         let window_is_transparent =
             !self.window_background.is_empty() || self.config.window_background_opacity != 1.0;
@@ -225,7 +278,8 @@ impl crate::TermWindow {
 
         if paint_terminal_background {
             // Regular window background color
-            let background = if panes.len() == 1 {
+            let beneath = (0..panes.len()).filter(|idx| !is_raised(&panes, *idx));
+            let background = if beneath.count() == 1 {
                 // If we're the only pane, use the pane's palette
                 // to draw the padding background
                 panes[0].pane.palette().background
@@ -249,20 +303,41 @@ impl crate::TermWindow {
             .context("filled_rectangle for window background")?;
         }
 
-        for pos in panes {
-            if pos.is_active {
-                self.update_text_cursor(&pos);
-                if focused {
-                    pos.pane.advise_focus();
-                    mux::Mux::get().record_focus_for_current_identity(pos.pane.pane_id());
+        // A command overlay belongs to no tab, so it is not recorded as the
+        // focused pane: the covered tab's pane keeps that, and gets no focus
+        // events from being covered.
+        let command_overlay_on_top = live && self.command_overlay_on_top().is_some();
+        let strip_in_view =
+            (0..panes.len()).any(|idx| is_raised(&panes, idx) && !panes[idx].is_active);
+        for (idx, pos) in panes.iter().enumerate() {
+            if live && pos.is_active {
+                self.update_text_cursor(pos);
+                if focused && !self.pane_unfocused_by_modal() {
+                    let in_view = self.pane_in_view(&pos.pane);
+                    in_view.advise_focus();
+                    if !command_overlay_on_top {
+                        mux::Mux::get().record_focus_for_current_identity(in_view.pane_id());
+                    }
                 }
             }
-            self.paint_pane(&pos, &mut layers).context("paint_pane")?;
+            if is_raised(&panes, idx) {
+                // Text is drawn above every background of the same layer, so
+                // a pane that covers another needs a layer of its own.
+                let layer = self
+                    .render_state
+                    .as_ref()
+                    .unwrap()
+                    .layer_for_zindex(1)
+                    .context("layer_for_zindex(1)")?;
+                self.paint_pane(pos, &mut layer.quad_allocator(), true, strip_in_view)
+            } else {
+                self.paint_pane(pos, &mut layers, false, strip_in_view)
+            }
+            .context("paint_pane")?;
         }
 
-        if let Some(pane) = self.get_active_pane_or_overlay() {
-            let splits = self.get_splits();
-            for split in &splits {
+        if let Some(pane) = active {
+            for split in splits {
                 self.paint_split(&mut layers, split, &pane)
                     .context("paint_split")?;
             }

@@ -24,8 +24,14 @@ promise.workspace = true
 umask.workspace = true
 wezterm-blob-leases = {workspace=true, features=["simple_tempdir"]}
 wezterm-mux-server-impl.workspace = true
+wezterm-stats.workspace = true
 wezterm-gui-subcommands.workspace = true
 wezterm-term.workspace = true
+
+[dev-dependencies]
+codec.workspace = true
+tempfile.workspace = true
+termwiz.workspace = true
 
 [target."cfg(windows)".dependencies]
 winapi = { workspace=true, features = [ "winuser" ]}

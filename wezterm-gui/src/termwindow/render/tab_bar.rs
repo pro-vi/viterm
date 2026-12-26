@@ -7,25 +7,50 @@ use wezterm_term::color::ColorAttribute;
 use window::color::LinearRgba;
 
 impl crate::TermWindow {
+    pub(crate) fn install_tab_bar_fit(&mut self, fit: Option<super::fancy_tab_bar::TabBarFit>) {
+        let notify = super::fancy_tab_bar::tab_bar_fit_layout_changed(
+            self.tab_bar_fit.as_ref(),
+            fit.as_ref(),
+        );
+        self.tab_bar_fit = fit;
+        // In an offscreen renderer a fit is only a measurement. The window
+        // notifies Lua after accepting the frame, never during preparation.
+        if notify && self.window.is_some() {
+            self.schedule_status_update();
+        }
+    }
+
     pub fn paint_tab_bar(&mut self, layers: &mut TripleLayerQuadAllocator) -> anyhow::Result<()> {
         // While any tab shows the indeterminate progress spinner, ask to be
         // repainted when its next frame is due. The paint scheduler wakes us
         // when this is the soonest pending animation and rebuilds the tab bar
         // to advance the frame.
         self.update_next_frame_time(self.tab_bar.next_progress_frame_due());
+        self.displayed_tab_ids = self.tab_bar.tab_ids.clone();
 
         if self.config.use_fancy_tab_bar {
+            // A bar drawn with tab group hints is drawn again without them once
+            // the hints are gone, however they went: another modal, such as
+            // the command palette, can replace them.
+            let hinting = self.tab_group_hints_open();
+            if self.fancy_tab_bar_hinted != hinting {
+                self.fancy_tab_bar.take();
+            }
             if self.fancy_tab_bar.is_none() {
                 let palette = self.palette().clone();
-                let (tab_bar, fit) = self.build_fancy_tab_bar(&palette)?;
+                let (tab_bar, fit, popup) = self.build_fancy_tab_bar(&palette)?;
                 self.fancy_tab_bar.replace(tab_bar);
-                self.tab_bar_fit = fit;
+                self.install_tab_bar_fit(fit);
+                self.fancy_tab_bar_hinted = hinting;
+                self.set_tab_group_popup_layout(popup);
             }
 
             self.ui_items.append(&mut self.paint_fancy_tab_bar()?);
+            self.remember_group_hints();
             return Ok(());
         }
 
+        self.remember_group_hints();
         let border = self.get_os_border();
 
         let palette = self.palette().clone();
@@ -112,12 +137,21 @@ impl crate::TermWindow {
         fontconfig: &wezterm_font::FontConfiguration,
         render_metrics: &RenderMetrics,
     ) -> anyhow::Result<f32> {
+        Self::tab_bar_pixel_height_for_rows(config, fontconfig, render_metrics, config.tab_bar_rows)
+    }
+
+    fn tab_bar_pixel_height_for_rows(
+        config: &ConfigHandle,
+        fontconfig: &wezterm_font::FontConfiguration,
+        render_metrics: &RenderMetrics,
+        tab_bar_rows: usize,
+    ) -> anyhow::Result<f32> {
         if config.use_fancy_tab_bar {
             let font = fontconfig.title_font()?;
             let row = (font.metrics().cell_height.get() as f32
                 * config.fancy_tab_bar_style.row_height)
                 .ceil();
-            Ok(row * config.tab_bar_rows.max(1) as f32)
+            Ok(row * tab_bar_rows.max(1) as f32)
         } else {
             // The retro tab bar draws a single terminal line, so it has no
             // room for a second row of tabs.
@@ -126,6 +160,11 @@ impl crate::TermWindow {
     }
 
     pub fn tab_bar_pixel_height(&self) -> anyhow::Result<f32> {
-        Self::tab_bar_pixel_height_impl(&self.config, &self.fonts, &self.render_metrics)
+        Self::tab_bar_pixel_height_for_rows(
+            &self.config,
+            &self.fonts,
+            &self.render_metrics,
+            self.effective_tab_bar_rows(),
+        )
     }
 }

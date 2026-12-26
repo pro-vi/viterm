@@ -98,6 +98,14 @@ pub trait Domain: Downcast + Send + Sync {
             None => anyhow::bail!("invalid pane index {}", pane_index),
         };
 
+        // Spawning the new pane, or taking the moved pane out of its tab,
+        // cannot be undone if the split below fails: the pane would keep
+        // running in no tab.  So check the split first.  When the moved
+        // pane comes from this same tab, the check sees the layout before
+        // that pane's space is given back, so a split that would fit only
+        // after that is refused.
+        tab.check_split(pane_index, split_request)?;
+
         let pane = match source {
             SplitSource::Spawn {
                 command,
@@ -107,6 +115,9 @@ pub trait Domain: Downcast + Send + Sync {
                     .await?
             }
             SplitSource::MovePane(src_pane_id) => {
+                if src_pane_id == pane_id {
+                    anyhow::bail!("cannot move pane {} into a split of itself", pane_id);
+                }
                 let (_domain, _window, src_tab) = mux
                     .resolve_pane_id(src_pane_id)
                     .ok_or_else(|| anyhow::anyhow!("pane {} not found", src_pane_id))?;
@@ -488,32 +499,32 @@ impl LocalDomain {
     }
 }
 
-/// Allows sharing the writer between the Pane and the Terminal.
-/// This could potentially be eliminated in the future if we can
-/// teach the Pane impl to reference the writer in the Termninal,
-/// but the Pane trait returns a RefMut and that makes it a bit
-/// awkward at the moment.
-#[derive(Clone)]
-pub(crate) struct WriterWrapper {
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
-}
+/// Wraps the writer of a pty for a `Terminal`, which writes from a thread of its
+/// own.  A key passes through that thread on its way to the program, so in a mux
+/// server it runs ahead of ordinary threads, within the limit of `BoundedRaise`.
+pub(crate) fn raise_writing_thread(writer: impl Write + Send + 'static) -> Box<dyn Write + Send> {
+    struct RaisesItsThread<W> {
+        writer: W,
+        priority: promise::priority::BoundedRaise,
+    }
 
-impl WriterWrapper {
-    pub fn new(writer: Box<dyn Write + Send>) -> Self {
-        Self {
-            writer: Arc::new(Mutex::new(writer)),
+    impl<W: Write> Write for RaisesItsThread<W> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Err(err) = self.priority.before_work() {
+                log::warn!("priority of the thread that writes to a pty: {err:#}");
+            }
+            self.writer.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.writer.flush()
         }
     }
-}
 
-impl std::io::Write for WriterWrapper {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.writer.lock().write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.writer.lock().flush()
-    }
+    Box::new(RaisesItsThread {
+        writer,
+        priority: Default::default(),
+    })
 }
 
 /// Wraps the underlying pty; we use this as a marker for when
@@ -585,6 +596,17 @@ impl portable_pty::ChildKiller for FailedProcessSpawn {
     }
 }
 
+// A remote client can still own local commands. The GUI taking its final
+// retirement snapshot must exclude starts until the supervisor releases
+// that snapshot. Only local PTY creation waits, never the GUI event loop.
+#[cfg(target_os = "macos")]
+static LOCAL_SPAWN: smol::lock::RwLock<()> = smol::lock::RwLock::new(());
+
+#[cfg(target_os = "macos")]
+pub fn reserve_local_spawns() -> Option<smol::lock::RwLockWriteGuard<'static, ()>> {
+    LOCAL_SPAWN.try_write()
+}
+
 #[async_trait(?Send)]
 impl Domain for LocalDomain {
     async fn spawn_pane(
@@ -593,6 +615,10 @@ impl Domain for LocalDomain {
         command: Option<CommandBuilder>,
         command_dir: Option<String>,
     ) -> anyhow::Result<Arc<dyn Pane>> {
+        // Hold the read guard from command construction through mux
+        // registration, so the next inspection always sees the new pane.
+        #[cfg(target_os = "macos")]
+        let _admission = LOCAL_SPAWN.read().await;
         let pane_id = alloc_pane_id();
         let cmd = self
             .build_command(command, command_dir, pane_id)
@@ -616,14 +642,12 @@ impl Domain for LocalDomain {
             self.name
         );
         let child_result = pair.slave.spawn_command(cmd);
-        let mut writer = WriterWrapper::new(pair.master.take_writer()?);
-
         let mut terminal = wezterm_term::Terminal::new(
             size,
             std::sync::Arc::new(config::TermConfig::new()),
             "WezTerm",
             config::wezterm_version(),
-            Box::new(writer.clone()),
+            raise_writing_thread(pair.master.take_writer()?),
         );
         if self.is_conpty() {
             terminal.enable_conpty_quirks();
@@ -635,13 +659,12 @@ impl Domain for LocalDomain {
                 terminal,
                 child,
                 pair.master,
-                Box::new(writer),
                 self.id,
                 command_description,
             )),
             Err(err) => {
                 // Show the error to the user in the new pane
-                write!(writer, "{err:#}").ok();
+                write!(terminal.input_writer(), "{err:#}").ok();
 
                 // and return a dummy pane that has exited
                 Arc::new(LocalPane::new(
@@ -651,7 +674,6 @@ impl Domain for LocalDomain {
                     Box::new(FailedSpawnPty {
                         inner: Mutex::new(pair.master),
                     }),
-                    Box::new(writer),
                     self.id,
                     command_description,
                 ))
@@ -728,5 +750,376 @@ impl Domain for LocalDomain {
 
     fn state(&self) -> DomainState {
         DomainState::Attached
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::pane::{CachePolicy, ForEachPaneLogicalLine, LogicalLine, WithPaneLines};
+    use crate::renderable::{RenderableDimensions, StableCursorPosition};
+    use crate::tab::{SplitDirection, SplitSize};
+    use parking_lot::MappedMutexGuard;
+    use rangeset::RangeSet;
+    use std::ops::Range;
+    use termwiz::surface::SequenceNo;
+    use url::Url;
+    use wezterm_term::color::ColorPalette;
+    use wezterm_term::{KeyCode, KeyModifiers, Line, MouseEvent, StableRowIndex};
+
+    struct FakePane {
+        id: PaneId,
+    }
+
+    impl FakePane {
+        fn new() -> Arc<dyn Pane> {
+            Arc::new(Self {
+                id: alloc_pane_id(),
+            })
+        }
+    }
+
+    impl Pane for FakePane {
+        fn pane_id(&self) -> PaneId {
+            self.id
+        }
+        fn get_cursor_position(&self) -> StableCursorPosition {
+            unimplemented!()
+        }
+        fn get_current_seqno(&self) -> SequenceNo {
+            unimplemented!()
+        }
+        fn get_changed_since(
+            &self,
+            _: Range<StableRowIndex>,
+            _: SequenceNo,
+        ) -> RangeSet<StableRowIndex> {
+            unimplemented!()
+        }
+        fn with_lines_mut(&self, _: Range<StableRowIndex>, _: &mut dyn WithPaneLines) {
+            unimplemented!()
+        }
+        fn for_each_logical_line_in_stable_range_mut(
+            &self,
+            _: Range<StableRowIndex>,
+            _: &mut dyn ForEachPaneLogicalLine,
+        ) {
+            unimplemented!()
+        }
+        fn get_lines(&self, _: Range<StableRowIndex>) -> (StableRowIndex, Vec<Line>) {
+            unimplemented!()
+        }
+        fn get_logical_lines(&self, _: Range<StableRowIndex>) -> Vec<LogicalLine> {
+            unimplemented!()
+        }
+        fn get_dimensions(&self) -> RenderableDimensions {
+            unimplemented!()
+        }
+        fn get_title(&self) -> String {
+            unimplemented!()
+        }
+        fn send_paste(&self, _: &str) -> anyhow::Result<()> {
+            unimplemented!()
+        }
+        fn reader(&self) -> anyhow::Result<Option<Box<dyn std::io::Read + Send>>> {
+            Ok(None)
+        }
+        fn writer(&self) -> MappedMutexGuard<'_, dyn std::io::Write> {
+            unimplemented!()
+        }
+        fn resize(&self, _: TerminalSize) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn key_down(&self, _: KeyCode, _: KeyModifiers) -> anyhow::Result<()> {
+            unimplemented!()
+        }
+        fn key_up(&self, _: KeyCode, _: KeyModifiers) -> anyhow::Result<()> {
+            unimplemented!()
+        }
+        fn mouse_event(&self, _: MouseEvent) -> anyhow::Result<()> {
+            unimplemented!()
+        }
+        fn is_dead(&self) -> bool {
+            false
+        }
+        fn palette(&self) -> ColorPalette {
+            unimplemented!()
+        }
+        fn domain_id(&self) -> DomainId {
+            0
+        }
+        fn is_mouse_grabbed(&self) -> bool {
+            false
+        }
+        fn is_alt_screen_active(&self) -> bool {
+            false
+        }
+        fn get_current_working_dir(&self, _: CachePolicy) -> Option<Url> {
+            None
+        }
+    }
+
+    /// Spawns fake panes and registers them with the mux, as a real
+    /// domain does before the split puts them in a tab
+    struct FakeDomain {
+        id: DomainId,
+    }
+
+    #[async_trait(?Send)]
+    impl Domain for FakeDomain {
+        async fn spawn_pane(
+            &self,
+            _: TerminalSize,
+            _: Option<CommandBuilder>,
+            _: Option<String>,
+        ) -> anyhow::Result<Arc<dyn Pane>> {
+            let pane = FakePane::new();
+            Mux::get().add_pane(&pane)?;
+            Ok(pane)
+        }
+        fn detachable(&self) -> bool {
+            false
+        }
+        fn domain_id(&self) -> DomainId {
+            self.id
+        }
+        fn domain_name(&self) -> &str {
+            "fake"
+        }
+        async fn attach(&self, _: Option<WindowId>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn detach(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn state(&self) -> DomainState {
+            DomainState::Attached
+        }
+    }
+
+    const TAB_SIZE: TerminalSize = TerminalSize {
+        rows: 24,
+        cols: 80,
+        pixel_width: 800,
+        pixel_height: 480,
+        dpi: 96,
+    };
+
+    fn below(size: SplitSize) -> SplitRequest {
+        SplitRequest {
+            direction: SplitDirection::Vertical,
+            target_is_second: true,
+            top_level: false,
+            size,
+        }
+    }
+
+    /// Makes a tab in `window_id` holding `panes`, each split below the last
+    fn new_tab(window_id: WindowId, panes: &[&Arc<dyn Pane>]) -> Arc<Tab> {
+        let mux = Mux::get();
+        let tab = Arc::new(Tab::new(&TAB_SIZE));
+        tab.assign_pane(panes[0]);
+        mux.add_tab_and_active_pane(&tab).unwrap();
+        for (index, pane) in panes.iter().enumerate().skip(1) {
+            tab.split_and_insert(index - 1, below(SplitSize::default()), Arc::clone(pane))
+                .unwrap();
+            mux.add_pane(pane).unwrap();
+        }
+        mux.add_tab_to_window(&tab, window_id).unwrap();
+        tab
+    }
+
+    fn tab_of(pane: &Arc<dyn Pane>) -> Option<TabId> {
+        Mux::get()
+            .resolve_pane_id(pane.pane_id())
+            .map(|(_domain_id, _window_id, tab_id)| tab_id)
+    }
+
+    /// Every pane the mux holds, with the tab it is in
+    fn layout() -> Vec<(PaneId, Option<TabId>)> {
+        let mut layout: Vec<_> = Mux::get()
+            .iter_panes()
+            .iter()
+            .map(|pane| (pane.pane_id(), tab_of(pane)))
+            .collect();
+        layout.sort();
+        layout
+    }
+
+    fn split(
+        domain: &FakeDomain,
+        tab: &Arc<Tab>,
+        target: &Arc<dyn Pane>,
+        source: SplitSource,
+        request: SplitRequest,
+    ) -> anyhow::Result<Arc<dyn Pane>> {
+        smol::block_on(domain.split_pane(source, tab.tab_id(), target.pane_id(), request))
+    }
+
+    #[test]
+    fn a_split_that_fails_moves_and_adds_no_pane() {
+        let _guard = crate::tab::test::MUX_TEST_GUARD.lock();
+        let mut config = config::Config::default_config();
+        config.mux_enable_ssh_agent = false;
+        config::use_this_configuration(config);
+
+        let domain = Arc::new(FakeDomain {
+            id: alloc_domain_id(),
+        });
+        let mux = Arc::new(Mux::new(Some(domain.clone())));
+        Mux::set_mux(&mux);
+        // The mux spawns work onto the main thread, which panics when no
+        // scheduler is set.  This executor only queues that work; the
+        // test never runs it.
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let window_id = *mux.new_empty_window(None, None);
+
+        // Taller than every tab, so it never fits.
+        let too_tall = below(SplitSize::Cells(TAB_SIZE.rows + 6));
+        let half = below(SplitSize::default());
+        let spawn = || SplitSource::Spawn {
+            command: None,
+            command_dir: None,
+        };
+        let move_pane = |pane: &Arc<dyn Pane>| SplitSource::MovePane(pane.pane_id());
+
+        let target = FakePane::new();
+        let target_tab = new_tab(window_id, &[&target]);
+
+        let (kept, moved) = (FakePane::new(), FakePane::new());
+        let shared_tab = new_tab(window_id, &[&kept, &moved]);
+
+        let only = FakePane::new();
+        new_tab(window_id, &[&only]);
+
+        let alone = FakePane::new();
+        let alone_tab = new_tab(window_id, &[&alone]);
+
+        let (upper, lower) = (FakePane::new(), FakePane::new());
+        let pair_tab = new_tab(window_id, &[&upper, &lower]);
+
+        let (zoomed, beside) = (FakePane::new(), FakePane::new());
+        let zoomed_tab = new_tab(window_id, &[&zoomed, &beside]);
+        zoomed_tab.set_active_pane(&zoomed);
+        zoomed_tab.set_zoomed(true);
+        let unzoomed = FakePane::new();
+        new_tab(window_id, &[&unzoomed]);
+
+        let failures = [
+            (
+                "no room, moving from a tab with other panes",
+                &target_tab,
+                &target,
+                move_pane(&moved),
+                too_tall,
+            ),
+            (
+                "no room, moving from a tab the pane is alone in",
+                &target_tab,
+                &target,
+                move_pane(&only),
+                too_tall,
+            ),
+            (
+                "moving a pane into a split of itself",
+                &alone_tab,
+                &alone,
+                move_pane(&alone),
+                half,
+            ),
+            (
+                "no room, moving within its own tab",
+                &pair_tab,
+                &upper,
+                move_pane(&lower),
+                too_tall,
+            ),
+            (
+                "top level, moving into a zoomed tab",
+                &zoomed_tab,
+                &zoomed,
+                move_pane(&unzoomed),
+                SplitRequest {
+                    top_level: true,
+                    ..half
+                },
+            ),
+            ("no room, spawning", &target_tab, &target, spawn(), too_tall),
+        ];
+
+        let mut changed = vec![];
+        for (case, tab, target, source, request) in failures.iter().cloned() {
+            let before = layout();
+            let result = split(&domain, tab, target, source, request);
+            assert!(result.is_err(), "{}: the split should fail", case);
+            if layout() != before {
+                changed.push(case);
+            }
+        }
+        assert!(
+            changed.is_empty(),
+            "a failed split moved or added a pane: {:?}",
+            changed
+        );
+
+        // Splits that fit still happen: moves between tabs and within
+        // one, and a spawn.
+        split(&domain, &target_tab, &target, move_pane(&moved), half).unwrap();
+        assert_eq!(tab_of(&moved), Some(target_tab.tab_id()));
+        assert_eq!(shared_tab.count_panes(), Some(1));
+        split(&domain, &target_tab, &moved, move_pane(&target), half).unwrap();
+        assert_eq!(tab_of(&target), Some(target_tab.tab_id()));
+        assert_eq!(target_tab.count_panes(), Some(2));
+        let spawned = split(&domain, &target_tab, &target, spawn(), half).unwrap();
+        assert_eq!(tab_of(&spawned), Some(target_tab.tab_id()));
+        assert_eq!(target_tab.count_panes(), Some(3));
+
+        Mux::shutdown();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod priority_test {
+    use super::raise_writing_thread;
+    use libc::qos_class_t::*;
+    use promise::priority::set_app_role;
+    use std::io::Write;
+    use std::sync::mpsc::{channel, Sender};
+
+    /// Reports the class of the thread that writes
+    struct Witness(Sender<u32>);
+
+    impl Write for Witness {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let mut class = QOS_CLASS_UNSPECIFIED;
+            let mut relative = 0;
+            let err = unsafe {
+                libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut relative)
+            };
+            assert_eq!(err, 0);
+            self.0.send(class as u32).unwrap();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_writer_of_a_terminal_follows_the_role_before_it_writes() {
+        let (tx, rx) = channel();
+        let mut writer = raise_writing_thread(Witness(tx));
+        std::thread::spawn(move || {
+            for role in [false, true, false] {
+                set_app_role(role).unwrap();
+                writer.write_all(b"a").unwrap();
+            }
+        })
+        .join()
+        .unwrap();
+        let classes: Vec<_> = rx.try_iter().collect();
+        let [ordinary, raised] = [QOS_CLASS_DEFAULT, QOS_CLASS_USER_INTERACTIVE].map(|c| c as u32);
+        assert_eq!(classes, [ordinary, raised, ordinary]);
     }
 }

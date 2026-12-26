@@ -149,6 +149,15 @@ pub(crate) struct SavedCursor {
     // TODO: selective_erase when supported
 }
 
+/// Identifies the primary or the alternate screen. Each numbers its rows
+/// independently, so a recorded row is only meaningful together with the
+/// screen it was recorded on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScreenKind {
+    Primary,
+    Alternate,
+}
+
 struct ScreenOrAlt {
     /// The primary screen + scrollback
     screen: Screen,
@@ -235,6 +244,22 @@ impl ScreenOrAlt {
 
     pub fn is_alt_screen_active(&self) -> bool {
         self.alt_screen_is_active
+    }
+
+    pub fn active_kind(&self) -> ScreenKind {
+        if self.alt_screen_is_active {
+            ScreenKind::Alternate
+        } else {
+            ScreenKind::Primary
+        }
+    }
+
+    /// The given screen, whether or not it is the active one
+    pub fn by_kind_mut(&mut self, kind: ScreenKind) -> &mut Screen {
+        match kind {
+            ScreenKind::Primary => &mut self.screen,
+            ScreenKind::Alternate => &mut self.alt_screen,
+        }
     }
 
     pub fn saved_cursor(&mut self) -> &mut Option<SavedCursor> {
@@ -457,53 +482,155 @@ fn default_color_map() -> HashMap<u16, RgbColor> {
 /// back-pressure when there is a lot of data to read,
 /// and we're in control of the write side, which represents
 /// input from the interactive user, or pastes.
+#[derive(Clone)]
 struct ThreadedWriter {
     sender: Sender<WriterMessage>,
+    raw_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    // Both sources use the same sender. A full command allowance must
+    // leave room for text the input method has already committed.
+    event_bytes: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// The callback receives the result of writing the entire request to
+/// the PTY. A closed queue drops callbacks for requests it cannot start.
+pub type InputCompletion = Box<dyn FnOnce(std::io::Result<()>) + Send>;
 
 enum WriterMessage {
     Data(Vec<u8>),
+    Raw(Vec<u8>, InputCompletion, InputCharge),
     Flush,
 }
 
+/// Account for the actual message and payload retained by one input
+/// queue. A single larger request may occupy the queue by itself.
+pub struct InputCharge {
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    bytes: usize,
+}
+
+impl InputCharge {
+    pub const LIMIT: usize = 256 * 1024 * 1024;
+
+    pub fn reserve<T>(
+        pending: &Arc<std::sync::atomic::AtomicUsize>,
+        payload: usize,
+    ) -> std::io::Result<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let bytes = payload.saturating_add(std::mem::size_of::<T>());
+        pending
+            .fetch_update(Relaxed, Relaxed, |prior| {
+                prior
+                    .checked_add(bytes)
+                    .filter(|&next| prior == 0 || next <= Self::LIMIT)
+            })
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "terminal input queue is full",
+                )
+            })?;
+        Ok(Self {
+            pending: pending.clone(),
+            bytes,
+        })
+    }
+}
+
+impl Drop for InputCharge {
+    fn drop(&mut self) {
+        self.pending
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl ThreadedWriter {
+    fn submit(&self, data: Vec<u8>, done: InputCompletion) -> std::io::Result<()> {
+        self.submit_with(&self.raw_bytes, data, done)
+    }
+
+    fn submit_with(
+        &self,
+        budget: &Arc<std::sync::atomic::AtomicUsize>,
+        data: Vec<u8>,
+        done: InputCompletion,
+    ) -> std::io::Result<()> {
+        let charge = InputCharge::reserve::<WriterMessage>(budget, data.capacity())?;
+        self.send(WriterMessage::Raw(data, done, charge))
+    }
+
+    fn send(&self, message: WriterMessage) -> std::io::Result<()> {
+        self.sender
+            .send(message)
+            .map_err(|_| std::io::ErrorKind::BrokenPipe.into())
+    }
+
     fn new(mut writer: Box<dyn std::io::Write + Send>) -> Self {
         let (sender, receiver) = channel::<WriterMessage>();
 
         std::thread::spawn(move || {
             while let Ok(msg) = receiver.recv() {
-                match msg {
-                    WriterMessage::Data(buf) => {
-                        if writer.write(&buf).is_err() {
-                            break;
-                        }
-                    }
-                    WriterMessage::Flush => {
-                        if writer.flush().is_err() {
-                            break;
-                        }
-                    }
+                let (result, completion) = match msg {
+                    WriterMessage::Data(buf) => (writer.write_all(&buf), None),
+                    WriterMessage::Raw(buf, done, _charge) => (writer.write_all(&buf), Some(done)),
+                    WriterMessage::Flush => (writer.flush(), None),
+                };
+                let failed = result.is_err();
+                if let Some(done) = completion {
+                    done(result);
+                }
+                if failed {
+                    log::warn!("The terminal input writer stopped after a PTY error");
+                    break;
                 }
             }
         });
 
-        Self { sender }
+        Self {
+            sender,
+            raw_bytes: Default::default(),
+            event_bytes: Default::default(),
+        }
+    }
+}
+
+// Direct Write callers expect the PTY result and supply backpressure.
+// The mux's asynchronous request path uses the same message and waits
+// for completion without blocking its event loop.
+struct InputWriter(ThreadedWriter, Option<fn() -> InputCompletion>);
+
+impl Write for InputWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(begin) = self.1 {
+            self.0
+                .submit_with(&self.0.event_bytes, buf.to_vec(), begin())?;
+            return Ok(buf.len());
+        }
+        let (done, written) = channel();
+        self.0.submit(
+            buf.to_vec(),
+            Box::new(move |r| {
+                let _ = done.send(r);
+            }),
+        )?;
+        written
+            .recv()
+            .map_err(|_| std::io::ErrorKind::BrokenPipe)??;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
     }
 }
 
 impl std::io::Write for ThreadedWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.sender
-            .send(WriterMessage::Data(buf.to_vec()))
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::BrokenPipe, err))?;
+        self.send(WriterMessage::Data(buf.to_vec()))?;
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.sender
-            .send(WriterMessage::Flush)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::BrokenPipe, err))?;
-        Ok(())
+        self.send(WriterMessage::Flush)
     }
 }
 
@@ -933,6 +1060,25 @@ impl TerminalState {
                 }
             }
         }
+    }
+
+    /// Send unencoded bytes through the same queue as keys, mouse reports
+    /// and pastes. Cloning the PTY itself would let raw writes overtake
+    /// work already accepted by the terminal's writer thread.
+    pub fn input_writer(&self) -> Box<dyn Write + Send> {
+        Box::new(InputWriter(self.writer.get_ref().clone(), None))
+    }
+
+    /// Accept input from the event loop without waiting for the PTY.
+    /// The supplied completion follows the submitted bytes to the writer.
+    pub fn event_input_writer(&self, begin: fn() -> InputCompletion) -> Box<dyn Write + Send> {
+        Box::new(InputWriter(self.writer.get_ref().clone(), Some(begin)))
+    }
+
+    /// Queue bytes in dispatch order without waiting on the thread that
+    /// must continue to drain terminal output.
+    pub fn submit_input(&self, data: Vec<u8>, done: InputCompletion) -> std::io::Result<()> {
+        self.writer.get_ref().submit(data, done)
     }
 
     /// Send text to the terminal that is the result of pasting.
@@ -2882,5 +3028,327 @@ impl TerminalState {
             .last()
             .copied()
             .unwrap_or(self.keyboard_encoding)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[derive(Debug)]
+    struct TestConfig;
+
+    impl crate::TerminalConfiguration for TestConfig {
+        fn color_palette(&self) -> ColorPalette {
+            ColorPalette::default()
+        }
+    }
+
+    /// Captures everything the terminal writes and signals on flush, so a test
+    /// can wait for the writer thread to emit the response before reading it.
+    struct CaptureWriter {
+        buffer: Arc<Mutex<Vec<u8>>>,
+        flushed: Sender<()>,
+    }
+
+    impl Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.buffer.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            let _ = self.flushed.send(());
+            Ok(())
+        }
+    }
+
+    /// A `CaptureWriter` that accepts at most 4 bytes per `write` call,
+    /// as a write to a pty may.
+    struct ShortWriter(CaptureWriter);
+
+    impl Write for ShortWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(&buf[..buf.len().min(4)])
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    #[test]
+    fn threaded_writer_completes_short_writes() {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let (flushed, flushed_rx) = channel();
+        let writer = Box::new(ShortWriter(CaptureWriter {
+            buffer: Arc::clone(&buffer),
+            flushed,
+        }));
+        let mut state = TerminalState::new(
+            TerminalSize::default(),
+            Arc::new(TestConfig),
+            "WezTerm",
+            "O_o",
+            writer,
+        );
+
+        state.send_paste("hello world").unwrap();
+
+        // Wait for the writer thread to write and flush the paste.
+        flushed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("terminal did not flush the paste");
+
+        let pasted = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert_eq!(pasted, "hello world");
+    }
+
+    #[test]
+    fn queued_raw_bytes_count_until_the_message_leaves_the_queue() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (sender, receiver) = channel();
+        let writer = ThreadedWriter {
+            sender,
+            raw_bytes: Default::default(),
+            event_bytes: Default::default(),
+        };
+        let size = std::mem::size_of::<WriterMessage>() + 1;
+        writer.raw_bytes.store(InputCharge::LIMIT - size, Relaxed);
+        writer.submit(vec![42], Box::new(|_| {})).unwrap();
+        let err = writer.submit(vec![41], Box::new(|_| {})).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(writer.raw_bytes.load(Relaxed), InputCharge::LIMIT);
+        drop(receiver.try_recv().unwrap());
+        assert_eq!(writer.raw_bytes.load(Relaxed), InputCharge::LIMIT - size);
+        drop(receiver);
+        let err = writer.submit(vec![43], Box::new(|_| {})).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(writer.raw_bytes.load(Relaxed), InputCharge::LIMIT - size);
+    }
+
+    #[test]
+    fn committed_text_is_independent_of_a_full_command_queue() {
+        fn begin() -> InputCompletion {
+            Box::new(|r| r.unwrap())
+        }
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let (flushed, drained) = channel();
+        let state = TerminalState::new(
+            TerminalSize::default(),
+            Arc::new(TestConfig),
+            "WezTerm",
+            "test",
+            Box::new(CaptureWriter {
+                buffer: buffer.clone(),
+                flushed,
+            }),
+        );
+        // Reserve the same charge as a large command without allocating
+        // the payload. A second command cannot displace a keyboard event.
+        let bytes = &state.writer.get_ref().raw_bytes;
+        let _command = InputCharge::reserve::<WriterMessage>(bytes, InputCharge::LIMIT).unwrap();
+        assert_eq!(
+            state.submit_input(vec![0], begin()).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let mut event = state.event_input_writer(begin);
+        event.write_all("你好".as_bytes()).unwrap();
+        event.flush().unwrap();
+        drained.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(&*buffer.lock().unwrap(), "你好".as_bytes());
+    }
+
+    #[test]
+    fn the_event_writer_returns_before_the_pty_and_completes_after_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static PENDING: AtomicUsize = AtomicUsize::new(0);
+        fn begin() -> InputCompletion {
+            PENDING.fetch_add(1, Ordering::SeqCst);
+            Box::new(|r| {
+                r.unwrap();
+                PENDING.fetch_sub(1, Ordering::SeqCst);
+            })
+        }
+        struct Gate {
+            entered: Sender<()>,
+            resume: std::sync::mpsc::Receiver<()>,
+            capture: CaptureWriter,
+        }
+        impl Write for Gate {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if bytes == b"first" {
+                    self.entered.send(()).unwrap();
+                    self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                self.capture.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.capture.flush()
+            }
+        }
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let (entered, first) = channel();
+        let (start, resume) = channel();
+        let (flushed, drained) = channel();
+        let state = TerminalState::new(
+            TerminalSize::default(),
+            Arc::new(TestConfig),
+            "WezTerm",
+            "test",
+            Box::new(Gate {
+                entered,
+                resume,
+                capture: CaptureWriter {
+                    buffer: buffer.clone(),
+                    flushed,
+                },
+            }),
+        );
+        let mut event = state.event_input_writer(begin);
+        event.write_all(b"first").unwrap();
+        first.recv_timeout(Duration::from_secs(5)).unwrap();
+        event.write_all("你".as_bytes()).unwrap();
+        assert_eq!(PENDING.load(Ordering::SeqCst), 2);
+        assert!(buffer.lock().unwrap().is_empty());
+        event.flush().unwrap();
+        start.send(()).unwrap();
+        drained.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(PENDING.load(Ordering::SeqCst), 0);
+        assert_eq!(&*buffer.lock().unwrap(), "first你".as_bytes());
+    }
+
+    #[test]
+    fn the_direct_input_handle_reports_the_failing_write() {
+        struct Partial(bool);
+        impl Write for Partial {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    assert_eq!(bytes, b"raw");
+                    return Ok(1);
+                }
+                assert_eq!(bytes, b"aw");
+                Err(std::io::ErrorKind::WriteZero.into())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let terminal = TerminalState::new(
+            TerminalSize::default(),
+            Arc::new(TestConfig),
+            "WezTerm",
+            "test",
+            Box::new(Partial(true)),
+        );
+        let mut raw = terminal.input_writer();
+        assert_eq!(
+            raw.write_all(b"raw").unwrap_err().kind(),
+            std::io::ErrorKind::WriteZero
+        );
+    }
+
+    #[test]
+    fn a_failed_pty_write_reaches_the_original_request() {
+        struct Closed;
+
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let terminal = TerminalState::new(
+            TerminalSize::default(),
+            Arc::new(TestConfig),
+            "WezTerm",
+            "test",
+            Box::new(Closed),
+        );
+        let (sent, result) = channel();
+        terminal
+            .submit_input(vec![0xff], Box::new(move |r| sent.send(r).unwrap()))
+            .unwrap();
+        assert_eq!(
+            result
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn raw_bytes_follow_keys_and_paste_even_when_the_writer_is_busy() {
+        struct Paused {
+            first: Option<(Sender<()>, std::sync::mpsc::Receiver<()>)>,
+            capture: CaptureWriter,
+        }
+        impl Write for Paused {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if let Some((started, resume)) = self.first.take() {
+                    started.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                self.capture.write(data)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.capture.flush()
+            }
+        }
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let (flushed, done) = channel();
+        let (started, entered) = channel();
+        let (resume, waiting) = channel();
+        let sink = Paused {
+            first: Some((started, waiting)),
+            capture: CaptureWriter {
+                buffer: Arc::clone(&buffer),
+                flushed: flushed.clone(),
+            },
+        };
+        let mut term = TerminalState::new(
+            TerminalSize::default(),
+            Arc::new(TestConfig),
+            "WezTerm",
+            "test",
+            Box::new(sink),
+        );
+        let mut raw = term.input_writer();
+        term.key_down(KeyCode::Char('k'), KeyModifiers::NONE)
+            .unwrap();
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        term.send_paste("paste").unwrap();
+        let (reported, result) = channel();
+        term.submit_input(
+            b"raw\r\n\xff".to_vec(),
+            Box::new(move |r| reported.send(r).unwrap()),
+        )
+        .unwrap();
+        raw.flush().unwrap();
+        assert!(matches!(
+            result.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        resume.send(()).unwrap();
+        result
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        for _ in 0..3 {
+            done.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        assert_eq!(&*buffer.lock().unwrap(), b"kpasteraw\r\n\xff");
     }
 }

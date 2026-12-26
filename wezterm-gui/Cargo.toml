@@ -29,8 +29,20 @@ dhat-ad-hoc = ["dhat"]  # if you are doing ad hoc profiling
 [build-dependencies]
 anyhow.workspace = true
 
-[target.'cfg(windows)'.build-dependencies]
+[target.'cfg(target_os="macos")'.dependencies]
+foreign-types = "0.5"
+metal = "0.31"
+ciborium = "0.2"
+sha2.workspace = true
+wezterm-version.workspace = true
+
+[target.'cfg(target_os="macos")'.build-dependencies]
+sha2.workspace = true
+
+[target.'cfg(any(windows, target_os="macos"))'.build-dependencies]
 cc.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
 embed-resource.workspace = true
 
 [dependencies]
@@ -65,6 +77,7 @@ metrics.workspace = true
 mlua = {workspace=true, features=["send", "serialize"]}
 mux-lua.workspace = true
 mux.workspace = true
+naga = { workspace = true, features = ["glsl-in"] }
 nucleo-matcher.workspace = true
 ordered-float.workspace = true
 parking_lot.workspace = true
@@ -79,6 +92,7 @@ serde_json.workspace = true
 shlex.workspace = true
 smol.workspace = true
 tabout.workspace = true
+wezterm-stats.workspace = true
 tempfile.workspace = true
 terminfo.workspace = true
 termwiz-funcs.workspace = true
@@ -103,7 +117,7 @@ wezterm-open-url.workspace = true
 wezterm-ssh.workspace = true
 wezterm-term.workspace = true
 wezterm-toast-notification.workspace = true
-wgpu.workspace = true
+wgpu = { workspace = true, features = ["naga-ir"] }
 window-funcs.workspace = true
 window.workspace = true
 

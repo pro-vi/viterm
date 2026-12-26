@@ -64,6 +64,9 @@ impl super::TermWindow {
 
     /// Returns the selection text only
     pub fn selection_text(&self, pane: &Arc<dyn Pane>) -> String {
+        if let Some(target) = &self.selection(pane.pane_id()).target {
+            return target.text.clone();
+        }
         let mut s = String::new();
         let rectangular = self.selection(pane.pane_id()).rectangular;
         if let Some(sel) = self
@@ -117,6 +120,7 @@ impl super::TermWindow {
     }
 
     pub fn extend_selection_at_mouse_cursor(&mut self, mode: SelectionMode, pane: &Arc<dyn Pane>) {
+        self.selection(pane.pane_id()).target = None;
         self.selection(pane.pane_id()).seqno = pane.get_current_seqno();
         let (position, y) = match self.pane_state(pane.pane_id()).mouse_terminal_coords {
             Some(coords) => coords,
@@ -241,6 +245,7 @@ impl super::TermWindow {
     }
 
     pub fn select_text_at_mouse_cursor(&mut self, mode: SelectionMode, pane: &Arc<dyn Pane>) {
+        self.selection(pane.pane_id()).target = None;
         let (x, y) = match self.pane_state(pane.pane_id()).mouse_terminal_coords {
             Some(coords) => (coords.0.column, coords.1),
             None => return,
