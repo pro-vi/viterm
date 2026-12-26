@@ -275,8 +275,24 @@ Named `tabbar-title-memo` until 2026-10-02; plans written before then use that n
 - side: gui
 - state: proposed
 - needs: a trace of one reload that splits the time between evaluating the config, the palette and resize requests and the paint
-- why: a window's main thread waits while a reload evaluates the config, because `Configuration::reload` holds the lock that `config::configuration()` takes. Seen 2026-12-25 12:03 in a window of `e8f84158c` with 153 tabs, macOS 26.7.1, load about 115: one saved config file gave a `notif.Apply` event of 1.1 s, 191 `set_configured_palette_for_pane` requests and 382 `resize` requests, two for each pane, because the tab bar gave up its spare row and took it again. `wezterm show-keys` with the same config, one process at normal priority at load 94 to 130, took 1.9 to 3.4 s, 0.4 to 0.5 s of it CPU time. A mux server is not concerned when its config turns `automatically_reload_config` off. A change could evaluate the new config without the lock and swap it in, and send a palette only to a pane whose palette changed
+- why: a window's main thread waits while a reload evaluates the config, because `Configuration::reload` holds the lock that `config::configuration()` takes. Seen 2026-12-25 12:03 in a window of `e8f84158c` with 153 tabs, macOS 26.7.1, load about 115: one saved config file gave a `notif.Apply` event of 1.1 s, 191 `set_configured_palette_for_pane` requests and 382 `resize` requests, two for each pane, because the tab bar gave up its spare row and took it again. `wezterm show-keys` with the same config, one process at normal priority at load 94 to 130, took 1.9 to 3.4 s, 0.4 to 0.5 s of it CPU time. In 3.4 hours of another window (`b39d59b28`, 191 panes, load up to 315) `window-config-reloaded` ran 12 times, 2.2 s each on average, and 1,748 of 2,384 `set_configured_palette_for_pane` requests took over 100 ms. The main thread can also wait there with a pane's terminal locked, when it handles a key and reads a setting through `TermConfig`; that one never pairs settings with a Lua context, so it could use the read without a lock on the main thread too. A mux server is not concerned when its config turns `automatically_reload_config` off. A change could evaluate the new config without the lock and swap it in, and send a palette only to a pane whose palette changed
 - test: a reload whose evaluation takes a second, and a key that arrives in that second reaches the pane within 50 ms
+
+### `reload-panic-ends-process`
+
+- side: both
+- state: proposed
+- needs: a config that makes `Configuration::reload` panic; none is known
+- why: a panic while a reload holds the lock in `config/src/lib.rs` poisons it, and the main thread's next `configuration()` unwraps it, so the window or the mux server ends with every pane. The old configuration is still whole at that moment, so the value can be taken out of the poisoned lock, as `LendingMutex` does. `Current::get` in `config/src/current.rs` treats a poisoned slot as "try again" and would spin; nothing can poison it today. Found by reading, 2026-12-25
+- test: a reload that panics leaves the old configuration in place, and `configuration()` still returns it on every thread
+
+### `spawn-pane-off-main-thread`
+
+- side: both
+- state: parked, designed
+- needs: a sign that it matters: more than 1 opening in 100 over 250 ms in the server's own table (`SpawnV2` and `SplitPane` rows)
+- why: `UnixSlavePty::spawn_command` runs on the main thread, and `Command::spawn` waits there until the child has replaced itself by its program. On a busy machine the child first waits for a CPU, and every key waits with it. macOS 26.7.1, load 102 to 238, 250 openings each: 2 over 100 ms on `00d58563a` (the longest 296 ms), 1 on `e8f84158` (152 ms). The design makes the pane at once and lets the thread that waits for the program's end also start it, so that order, focus and closing stay on the code that exists. An await inside `spawn_pane` would place panes in the order in which their programs start. Text sent before the program reads needs a buffer on a base without `unit/input-delivery`
+- test: with a program whose start is held up for a second, a key in another pane is answered within 50 ms; two panes opened one after the other keep their order; a pane closed before its program starts leaves no program behind
 
 ## Deferred
 
