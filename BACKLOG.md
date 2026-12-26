@@ -71,6 +71,7 @@ Named `tabbar-title-memo` until 2026-10-02; plans written before then use that n
 - state: proposed
 - needs: a measurement of the rebuild cost left once `title-update-coalesce` runs, to show whether memoizing is still worth its complexity
 - why: Marshal-once is `pr-8131-tabbar-lua-once`; one config conversion per rebuild is `tab-bar-config-once`; one rebuild per burst of title notifications is `title-update-coalesce`, which also covers the OSC 0 double alert. Remaining: memoize each tab title on its inputs, so a title change in one pane does not run `format-tab-title` for every tab, and convert the config once per config generation rather than once per rebuild. On 2026-10-17 an engine with the first two still spent 26 to 28 ms per rebuild of 41 tabs, so the remaining benefit is real but unmeasured until the coalesce unit has run
+- measured 2026-12-24, with `title-update-coalesce` running: in a window with 134 tabs 62% of a title callback was the plugin's own walk over all tabs, once for every tab (71.0 us with it, 27.1 us without). The plugin now walks once per rebuild, and in seven focused blocks at about 140 tabs a rebuild took 50% less window time. What memoizing in the engine would still save: 4.7 ms of window time per second at 159 tabs, 0.5% of the thread, and 0.04 ms on an average key. Too little for a unit unless the callback grows again
 - notes: `2026-09-07-tab-title-rebuild-config-conversion-cost.md`, `2026-09-07-osc0-double-alert-no-title-coalescing.md`
 
 ### `server-zoomed-tab-size`
