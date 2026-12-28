@@ -135,8 +135,15 @@ Named `tabbar-title-memo` until 2026-10-02; plans written before then use that n
 
 - side: gui
 - state: proposed
-- needs: a window that has run `pr-7704-line-cache-capacity` for 14 days, read with `fork/line-cache-harness/live-check.py`: how far its footprint sits under the ceiling says whether a lower limit is worth an option
-- why: With `pr-7704-line-cache-capacity` a client pane caches at most `scrollback_lines` lines, the number the server keeps. The harness measured about 3.6 KB for a cached line of 112 coloured columns, so at `scrollback_lines = 50000` one pane may hold 180 MB and 148 panes 25 GB. The two numbers do different jobs: the server's is how far back a pane can be read, the client's only saves a fetch when a row is drawn again. If it is built: a client option for the cache size, read in `RenderableInner::new` and defaulting to `scrollback_lines`. Not tried: passing a lower `scrollback_lines` to the GUI alone with `--config`, which needs no engine change if nothing else in the GUI reads the option for a mux pane. Either way a row dropped from the cache is fetched again when it is scrolled to.
+- needs: a window that has run `client-line-cache-packed` for 14 days, read with `fork/line-cache-harness/live-check.py`: how far its footprint sits under the ceiling says whether a lower limit is worth an option
+- why: With `pr-7704-line-cache-capacity` a client pane caches at most `scrollback_lines` lines, the number the server keeps. With `client-line-cache-packed` a cached line of about 95 columns of coloured words takes 1.35 KB instead of 10 (measured in the checks VM, 2026-12-27), so at `scrollback_lines = 50000` one pane may hold 67 MB and 148 panes 10 GB. The two numbers do different jobs: the server's is how far back a pane can be read, the client's only saves a fetch when a row is drawn again. If it is built: a client option for the cache size, read in `RenderableInner::new` and defaulting to `scrollback_lines`. Passing a lower `scrollback_lines` to the GUI alone with `--config` works, but breaks copying a selection longer than the limit. Either way a row dropped from the cache is fetched again when it is scrolled to.
+
+### `link-scan-grapheme-count`
+
+- side: gui
+- state: proposed
+- needs: a run of the bytes below in a throwaway window; the fault was found by reading and has not been run
+- why: `VecStorage::scan_and_create_hyperlinks` in `wezterm-surface/src/line/vecstorage.rs` walks the graphemes of a row's text as `unicode-segmentation` counts them and moves through the cells beside it. The cells were made by the terminal's own rule for graphemes. Where the text has more graphemes than the row has cells, `self.cells[cell_idx]` goes past the end, and the window that looks for links in that row would panic. Candidate: `printf 'https://example.com \u2605\u200d\u2605\r\n'` on a fresh row. If it does: walk the cells and take the byte offsets from their text, as the string was built from them. Search wezterm/wezterm for a pull request first
 
 ### `window-name-resend-same-name`
 
