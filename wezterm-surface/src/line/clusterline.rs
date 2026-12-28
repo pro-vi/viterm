@@ -98,6 +98,16 @@ impl ClusteredLine {
             }
         }
 
+        // Characters that were appended one at a time, such as an emoji and
+        // then its skin tone, join into one grapheme when they are read back.
+        // Fill up to the length that they were counted with, because callers
+        // check a column against `len` and then index the cells.
+        if cells.len() < self.len() {
+            if let Some(last) = self.clusters.last() {
+                cells.resize(self.len(), Cell::blank_with_attrs(last.attrs.clone()));
+            }
+        }
+
         cells
     }
 
