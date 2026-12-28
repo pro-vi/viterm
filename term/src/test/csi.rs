@@ -436,7 +436,7 @@ fn test_scroll_margins_after_cells_joined() {
             term.print("\x1b[?69h\x1b[1;4s");
             term.print(scroll);
             let line = &term.screen().visible_lines()[joined_row as usize];
-            assert_eq!(line.as_str().trim_end(), "abcd");
+            k9::assert_equal!(line.as_str().trim_end(), "abcd");
         }
     }
 }
