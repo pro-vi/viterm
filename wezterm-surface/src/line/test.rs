@@ -301,6 +301,28 @@ Line {
     );
 }
 
+/// Two characters that were added one at a time and that a clustered line
+/// reads back as one grapheme
+#[test]
+fn expanding_joined_cells_keeps_the_length() {
+    for (first, second, width) in [("\u{1f44d}", "\u{1f3fd}", 2), ("\u{1f1fa}", "\u{1f1f8}", 1)] {
+        let mut line = Line::new(SEQ_ZERO);
+        line.set_cell_grapheme(0, first, width, bold(), SEQ_ZERO);
+        line.set_cell_grapheme(width, second, width, bold(), SEQ_ZERO);
+        line.set_last_cell_was_wrapped(true, SEQ_ZERO);
+        assert_eq!(line.visible_cells().count(), 1);
+        assert_eq!(line.len(), 2 * width);
+
+        assert_eq!(line.cells_mut().len(), 2 * width);
+        assert_eq!(line.as_str().trim_end(), [first, second].concat());
+        assert!(line.last_cell_was_wrapped());
+
+        line.compress_for_scrollback();
+        assert_eq!(line.len(), 2 * width);
+        assert_eq!(line.cells_mut().len(), 2 * width);
+    }
+}
+
 fn bold() -> CellAttributes {
     use wezterm_cell::Intensity;
     let mut attr = CellAttributes::default();

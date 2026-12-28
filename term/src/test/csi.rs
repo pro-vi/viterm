@@ -401,3 +401,42 @@ fn test_ed_erase_scrollback() {
     term.print("b");
     assert_all_contents(&term, file!(), line!(), &["111", "222", "ab"]);
 }
+
+/// The two halves of a flag, or an emoji and its skin tone, can arrive in
+/// separate writes. Each gets cells of its own, and reading the line back
+/// joins them into one character.
+const JOINED: [[&str; 2]; 2] = [["\u{1f1fa}", "\u{1f1f8}"], ["\u{1f44d}", "\u{1f3fd}"]];
+
+#[test]
+fn test_dch_after_cells_joined() {
+    for joined in JOINED {
+        for cols in 2..8 {
+            for x in 0..cols as isize {
+                let mut term = TestTerm::new(1, cols, 0);
+                joined.iter().for_each(|text| term.print(text));
+                term.cup(x, 0);
+                term.print("\x1b[P");
+                term.print("\r\x1b[Kok");
+                assert_visible_contents(&term, file!(), line!(), &["ok"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_scroll_margins_after_cells_joined() {
+    for joined in JOINED {
+        for (joined_row, text_row, scroll) in [(0, 1, "\x1b[M"), (1, 0, "\x1b[L")] {
+            let mut term = TestTerm::new(2, 5, 0);
+            term.cup(0, joined_row);
+            joined.iter().for_each(|text| term.print(text));
+            term.cup(0, text_row);
+            term.print("abcd");
+            // Move the text over the joined characters, within columns 1 to 4
+            term.print("\x1b[?69h\x1b[1;4s");
+            term.print(scroll);
+            let line = &term.screen().visible_lines()[joined_row as usize];
+            assert_eq!(line.as_str().trim_end(), "abcd");
+        }
+    }
+}
