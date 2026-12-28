@@ -30,6 +30,8 @@ const LOCAL_DOMAIN: &str = "local";
 #[derive(Default)]
 pub struct CommandOverlayState {
     pane: Option<Arc<dyn Pane>>,
+    /// The command that the pane was started with.
+    command: Option<SpawnCommand>,
     /// The tab that was active when the overlay was shown; `None` while it
     /// is hidden.
     shown_on_tab: Option<TabId>,
@@ -41,6 +43,20 @@ pub struct CommandOverlayState {
 impl CommandOverlayState {
     pub fn pane(&self) -> Option<&Arc<dyn Pane>> {
         self.pane.as_ref()
+    }
+
+    /// A shown overlay is in use, and is lost with this window. A hidden one
+    /// is too, unless its command is `tab_item`, the one that the tab bar of
+    /// the next window offers as well. A key may give it another label.
+    #[cfg(target_os = "macos")]
+    fn is_lost_with_window(&self, tab_item: Option<&SpawnCommand>) -> bool {
+        let unlabeled = |command: &SpawnCommand| SpawnCommand {
+            label: None,
+            ..command.clone()
+        };
+        self.pane.is_some()
+            && (self.shown_on_tab.is_some()
+                || self.command.as_ref().map(unlabeled) != tab_item.map(unlabeled))
     }
 }
 
@@ -65,17 +81,6 @@ impl Drop for StartedPane {
             Mux::get().remove_pane(pane.pane_id());
         }
     }
-}
-
-/// The overlay's command counts whether it is shown or hidden: a key started
-/// it, and only a key starts it again.
-#[cfg(target_os = "macos")]
-fn loses_commands(
-    overlay: &CommandOverlayState,
-    drawer: &CommandDrawerState,
-    has_strip: bool,
-) -> bool {
-    overlay.pane.is_some() || drawer.is_lost_with_window(has_strip)
 }
 
 impl TermWindow {
@@ -109,15 +114,16 @@ impl TermWindow {
         Ok(both.iter().flatten().copied().collect())
     }
 
-    /// True if ending this window's process would end a command that the next
-    /// window does not start by itself.
+    /// True if ending this window's process would end a command that is in
+    /// use, or that the next window neither starts by itself nor offers in its
+    /// tab bar.
     #[cfg(target_os = "macos")]
     pub(crate) fn has_commands_to_lose(&self) -> bool {
-        loses_commands(
-            &self.command_overlay,
-            &self.command_drawer,
-            self.config.command_drawer_strip.is_some(),
-        )
+        let tab_item = self.config.command_overlay_tab.as_ref();
+        self.command_overlay.is_lost_with_window(tab_item)
+            || self
+                .command_drawer
+                .is_lost_with_window(self.config.command_drawer_strip.is_some())
     }
 
     pub(crate) fn command_search_history(
@@ -181,6 +187,7 @@ impl TermWindow {
         };
         self.command_overlay.starting = true;
         let spawn = spawn.clone();
+        let command = spawn.clone();
         let size = self.terminal_size;
         let term_config = Arc::new(TermConfig::with_config(self.config.clone()));
         promise::spawn::spawn(async move {
@@ -192,6 +199,7 @@ impl TermWindow {
                 match started {
                     Ok(pane) => {
                         tw.command_overlay.pane = Some(pane.take());
+                        tw.command_overlay.command = Some(command);
                         tw.command_overlay.shown_on_tab = tw.current_tab_id();
                         // The window may have changed size while it started.
                         tw.resize_overlays();
@@ -307,25 +315,41 @@ mod test {
     use super::*;
     use mux::termwiztermtab::allocate;
 
-    #[test]
-    fn a_reopen_waits_for_every_command_but_that_of_a_closed_strip() {
+    fn pane() -> Arc<dyn Pane> {
         Mux::set_mux(&Arc::new(Mux::new(None)));
-        let pane = || allocate(TerminalSize::default(), Arc::new(TermConfig::new())).1;
+        allocate(TerminalSize::default(), Arc::new(TermConfig::new())).1
+    }
+
+    #[test]
+    fn a_reopen_waits_for_a_drawer_but_not_for_a_closed_strip() {
+        let closed = CommandDrawerState::holding(pane(), false);
+        let open = CommandDrawerState::holding(pane(), true);
+        assert!(!CommandDrawerState::default().is_lost_with_window(true));
+        assert!(!closed.is_lost_with_window(true), "closed strip");
+        assert!(open.is_lost_with_window(true), "open drawer");
+        assert!(closed.is_lost_with_window(false), "drawer of no strip");
+    }
+
+    #[test]
+    fn a_reopen_waits_for_an_overlay_but_not_for_the_hidden_one_of_the_tab_bar() {
+        let command = |name: &str, label: Option<&str>| SpawnCommand {
+            args: Some(vec![name.to_string()]),
+            label: label.map(str::to_string),
+            ..Default::default()
+        };
         let overlay = |shown_on_tab| CommandOverlayState {
             pane: Some(pane()),
+            command: Some(command("top", None)),
             shown_on_tab,
             ..Default::default()
         };
-        let none = CommandOverlayState::default();
-        let closed = CommandDrawerState::holding(pane(), false);
-        let open = CommandDrawerState::holding(pane(), true);
-
-        assert!(!loses_commands(&none, &Default::default(), true));
-        assert!(!loses_commands(&none, &closed, true), "closed strip");
-        assert!(loses_commands(&none, &open, true), "open drawer");
-        assert!(loses_commands(&none, &closed, false), "drawer of no strip");
+        let item = command("top", Some("Load"));
         let (shown, hidden) = (overlay(Some(1)), overlay(None));
-        assert!(loses_commands(&shown, &closed, true), "shown overlay");
-        assert!(loses_commands(&hidden, &closed, true), "hidden overlay");
+        assert!(!CommandOverlayState::default().is_lost_with_window(None));
+        assert!(!hidden.is_lost_with_window(Some(&item)), "hidden item");
+        assert!(shown.is_lost_with_window(Some(&item)), "shown item");
+        assert!(hidden.is_lost_with_window(None), "no item");
+        let other = command("vi", Some("Load"));
+        assert!(hidden.is_lost_with_window(Some(&other)), "another item");
     }
 }
