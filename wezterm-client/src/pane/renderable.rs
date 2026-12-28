@@ -13,7 +13,7 @@ use ratelim::RateLimiter;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,22 +27,56 @@ use wezterm_term::{KeyCode, KeyModifiers, Line, StableRowIndex};
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const BASE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// A line in the clustered form that the terminal uses for scrollback.
+/// Lines received from the server hold a `Cell` for each column, and each
+/// cell with true color attributes has its own heap allocation. The cache
+/// can hold `scrollback_lines` lines for each pane, so it only holds lines
+/// in this form, which is several times smaller for most text.
+#[derive(Debug)]
+struct CompressedLine(Line);
+
+impl CompressedLine {
+    fn edit(&mut self, change: impl FnOnce(&mut Line)) {
+        // A predicted combining character joins the cell before it when the
+        // line is compressed, but the length still counts it as a cell.
+        // Expand the line first, so that `change` can rely on the length.
+        self.0.cells_mut();
+        change(&mut self.0);
+        self.0.compress_for_scrollback();
+    }
+}
+
+impl From<Line> for CompressedLine {
+    fn from(mut line: Line) -> Self {
+        line.compress_for_scrollback();
+        Self(line)
+    }
+}
+
+impl Deref for CompressedLine {
+    type Target = Line;
+
+    fn deref(&self) -> &Line {
+        &self.0
+    }
+}
+
 #[derive(Debug)]
 enum LineEntry {
     // Up to date wrt. server and has been rendered at least once
-    Line(Line),
+    Line(CompressedLine),
     // Currently being downloaded from the server
     Fetching(Instant),
     // We have a version of the line locally and are treating it
     // as needing rendering because we are also in the process of
     // downloading a newer version from the server
-    LineAndFetching(Line, Instant),
+    LineAndFetching(CompressedLine, Instant),
     // We have a local copy but it is stale and will need to be
     // fetched again
-    Stale(Line),
+    Stale(CompressedLine),
     // The text is current. The server cannot identify all overlapping
     // images in this revision. Retrying the same request cannot help.
-    TextOnly(Line),
+    TextOnly(CompressedLine),
 }
 
 fn current_rows(
@@ -287,11 +321,11 @@ impl RenderableInner {
         let row = self.cursor_position.y;
         match self.lines.pop(&row) {
             Some(LineEntry::Stale(mut line)) | Some(LineEntry::Line(mut line)) => {
-                self.apply_prediction(c, &mut line);
+                line.edit(|line| self.apply_prediction(c, line));
                 self.lines.put(row, LineEntry::Line(line));
             }
             Some(LineEntry::LineAndFetching(mut line, instant)) => {
-                self.apply_prediction(c, &mut line);
+                line.edit(|line| self.apply_prediction(c, line));
                 self.lines
                     .put(row, LineEntry::LineAndFetching(line, instant));
             }
@@ -335,11 +369,11 @@ impl RenderableInner {
 
             match self.lines.pop(&row) {
                 Some(LineEntry::Stale(mut line)) | Some(LineEntry::Line(mut line)) => {
-                    self.apply_paste_prediction(idx, paste_line, &mut line);
+                    line.edit(|line| self.apply_paste_prediction(idx, paste_line, line));
                     self.lines.put(row, LineEntry::Line(line));
                 }
                 Some(LineEntry::LineAndFetching(mut line, instant)) => {
-                    self.apply_paste_prediction(idx, paste_line, &mut line);
+                    line.edit(|line| self.apply_paste_prediction(idx, paste_line, line));
                     self.lines
                         .put(row, LineEntry::LineAndFetching(line, instant));
                 }
@@ -423,7 +457,7 @@ impl RenderableInner {
         for (stable_row, mut line) in bonus_lines {
             log::trace!("bonus line {} seqno={}", stable_row, line.current_seqno());
             line.scan_and_create_hyperlinks(&config.hyperlink_rules);
-            self.lines.put(stable_row, LineEntry::Line(line));
+            self.lines.put(stable_row, LineEntry::Line(line.into()));
             self.hydrated_rows.add(stable_row);
             dirty.remove(stable_row);
         }
@@ -1100,10 +1134,10 @@ fn apply_fetch_batch(
                         line.update_last_change_seqno(seqno);
                         if text_only.contains(stable_row) {
                             hydrated_rows.remove(stable_row);
-                            LineEntry::TextOnly(line)
+                            LineEntry::TextOnly(line.into())
                         } else {
                             hydrated_rows.add(stable_row);
-                            LineEntry::Line(line)
+                            LineEntry::Line(line.into())
                         }
                     }
                     Some(e) => {
@@ -1146,7 +1180,10 @@ mod test {
         let now = Instant::now();
         let newer = now + Duration::from_millis(1);
         cache.put(10, LineEntry::Fetching(now));
-        cache.put(11, LineEntry::LineAndFetching(test_line("old image"), now));
+        cache.put(
+            11,
+            LineEntry::LineAndFetching(test_line("old image").into(), now),
+        );
         cache.put(12, LineEntry::Fetching(newer));
         cache.put(13, LineEntry::Fetching(now));
         let mut requested = RangeSet::new();
@@ -1370,13 +1407,13 @@ mod test {
     #[test]
     fn a_jump_waits_for_real_rows_but_not_missing_image_pixels() {
         let mut cache = LruCache::new(NonZeroUsize::new(3).unwrap());
-        cache.put(7, LineEntry::Line(test_line("")));
-        cache.put(8, LineEntry::TextOnly(test_line("text")));
+        cache.put(7, LineEntry::Line(test_line("").into()));
+        cache.put(8, LineEntry::TextOnly(test_line("text").into()));
         assert!(cached_text(&cache, 7..9));
         assert!(!cached_text(&cache, 6..9));
         cache.put(6, LineEntry::Fetching(Instant::now()));
         assert!(!cached_text(&cache, 6..9));
-        cache.put(6, LineEntry::Line(test_line("oldest")));
+        cache.put(6, LineEntry::Line(test_line("oldest").into()));
         assert!(cached_text(&cache, 6..9));
     }
 
@@ -1386,7 +1423,7 @@ mod test {
         for (slots, top, expected) in [(3, 0, true), (2, 0, false), (3, 7, false)] {
             let mut cache = LruCache::new(NonZeroUsize::new(slots).unwrap());
             for row in 7..9 {
-                cache.put(row, LineEntry::Line(test_line("view")));
+                cache.put(row, LineEntry::Line(test_line("view").into()));
             }
             let mut fetch = RangeSet::new();
             prefetch_previous(&mut cache, 7..9, 2, top, now, &mut fetch);
@@ -1510,7 +1547,7 @@ mod test {
         let mut cache = LruCache::new(NonZeroUsize::new(16).unwrap());
         let t0 = Instant::now();
         cache.put(0, LineEntry::Fetching(t0));
-        cache.put(1, LineEntry::LineAndFetching(test_line("old"), t0));
+        cache.put(1, LineEntry::LineAndFetching(test_line("old").into(), t0));
 
         stale_all_entries(&mut cache);
         let layout_generation = 1;
@@ -1542,7 +1579,7 @@ mod test {
 
         let t1 = t0 + Duration::from_millis(5);
         cache.put(0, LineEntry::Fetching(t1));
-        cache.put(1, LineEntry::LineAndFetching(test_line("old"), t1));
+        cache.put(1, LineEntry::LineAndFetching(test_line("old").into(), t1));
         apply_fetch_batch(
             &mut cache,
             SEQ_ZERO,
@@ -1605,7 +1642,7 @@ mod test {
         let mut cache = LruCache::new(NonZeroUsize::new(16).unwrap());
         let t0 = Instant::now();
         cache.put(0, LineEntry::Fetching(t0));
-        cache.put(1, LineEntry::LineAndFetching(test_line("old"), t0));
+        cache.put(1, LineEntry::LineAndFetching(test_line("old").into(), t0));
         let mut to_fetch = RangeSet::new();
         to_fetch.add_range(0..2);
         let mut hydrated_rows = RangeSet::new();
@@ -1637,21 +1674,21 @@ mod row_coverage {
         let mut cache = LruCache::unbounded();
         let mut line = Line::from_text("visible", &Default::default(), 9, None);
         line.update_last_change_seqno(9);
-        cache.put(1, LineEntry::Line(line.clone()));
-        cache.put(2, LineEntry::TextOnly(line.clone()));
+        cache.put(1, LineEntry::Line(line.clone().into()));
+        cache.put(2, LineEntry::TextOnly(line.clone().into()));
         assert!(current_rows(&cache, 1..3, 9, Available));
         assert!(!current_rows(&cache, 1..3, 9, Complete));
         assert!(!current_rows(&cache, 2..3, 8, Available));
         assert!(!current_rows(&cache, 1..4, 9, Available));
         for entry in [
             LineEntry::Fetching(Instant::now()),
-            LineEntry::LineAndFetching(line.clone(), Instant::now()),
-            LineEntry::Stale(line.clone()),
+            LineEntry::LineAndFetching(line.clone().into(), Instant::now()),
+            LineEntry::Stale(line.clone().into()),
         ] {
             cache.put(2, entry);
             assert!(!current_rows(&cache, 1..3, 9, Available));
         }
-        cache.put(2, LineEntry::Line(line));
+        cache.put(2, LineEntry::Line(line.into()));
         assert!(current_rows(&cache, 1..3, 9, Complete));
     }
 
@@ -1660,21 +1697,317 @@ mod row_coverage {
         let mut cache = LruCache::unbounded();
         let now = Instant::now();
         let blank = Line::with_width(8, 0);
-        cache.put(9, LineEntry::Line(blank.clone()));
-        cache.put(10, LineEntry::Line(blank.clone()));
+        cache.put(9, LineEntry::Line(blank.clone().into()));
+        cache.put(10, LineEntry::Line(blank.clone().into()));
         assert!(current_rows(&cache, 9..11, 0, Complete));
         assert!(!current_rows(&cache, 8..10, 0, Complete));
         for state in [
             LineEntry::Fetching(now),
-            LineEntry::LineAndFetching(blank.clone(), now),
-            LineEntry::Stale(blank.clone()),
-            LineEntry::Line(Line::with_width(8, 1)),
+            LineEntry::LineAndFetching(blank.clone().into(), now),
+            LineEntry::Stale(blank.clone().into()),
+            LineEntry::Line(Line::with_width(8, 1).into()),
         ] {
             cache.put(10, state);
             assert!(!current_rows(&cache, 9..11, 0, Complete));
             assert!(current_rows(&cache, 9..10, 0, Complete));
         }
-        cache.put(10, LineEntry::Line(blank));
+        cache.put(10, LineEntry::Line(blank.into()));
         assert!(current_rows(&cache, 9..11, 0, Complete));
+    }
+}
+
+#[cfg(test)]
+mod compressed_lines {
+    use super::*;
+    use crate::client::Client;
+    use config::{TermConfig, UnixDomain};
+    use mux::connui::ConnectionUI;
+    use promise::spawn::block_on;
+    use std::borrow::Cow;
+    use termwiz::image::{ImageDataType, TextureCoordinate};
+    use wezterm_term::{Terminal, TerminalSize};
+    use wezterm_uds::UnixListener;
+
+    const COLS: usize = 20;
+
+    /// `name` keeps the sockets of tests that run at the same time apart
+    fn renderable(name: &str) -> RenderableInner {
+        let socket_path =
+            std::env::temp_dir().join(format!("wezterm-{}-{}", std::process::id(), name));
+        let _listener = UnixListener::bind(&socket_path).unwrap();
+        let client = Client::new_unix_domain(
+            None,
+            &UnixDomain {
+                socket_path: Some(socket_path.clone()),
+                ..Default::default()
+            },
+            false,
+            &mut ConnectionUI::new_headless(),
+            true,
+        )
+        .unwrap();
+        std::fs::remove_file(socket_path).unwrap();
+
+        // Always predict the local echo
+        let local_echo_threshold_ms = Some(0);
+        RenderableInner::new(
+            &Arc::new(ClientInner::new(0, client, local_echo_threshold_ms, false)),
+            0,
+            0,
+            RenderableDimensions {
+                cols: COLS,
+                viewport_rows: 10,
+                ..Default::default()
+            },
+            "",
+            RateLimiter::new(|_| 1),
+        )
+    }
+
+    /// The first `rows` rows that a terminal shows after printing `text`
+    fn printed(text: &str, rows: usize) -> Vec<Line> {
+        let mut term = Terminal::new(
+            TerminalSize {
+                cols: COLS,
+                rows: 10,
+                ..Default::default()
+            },
+            Arc::new(TermConfig::new()),
+            "",
+            "",
+            Box::new(std::io::sink()),
+        );
+        term.advance_bytes(text);
+        term.screen().lines_in_phys_range(0..rows)
+    }
+
+    /// Takes the lines through the wire format, as the server and the client do
+    fn received(client: &Arc<ClientInner>, lines: Vec<Line>) -> Vec<(StableRowIndex, Line)> {
+        let mut encoded = vec![];
+        Pdu::GetLinesResponse(GetLinesResponse {
+            pane_id: 0,
+            lines: (0..)
+                .zip(lines)
+                .map(|(row, mut line)| {
+                    line.compress_for_scrollback();
+                    (row, line)
+                })
+                .collect::<Vec<_>>()
+                .into(),
+        })
+        .encode(&mut encoded, 1)
+        .unwrap();
+        match Pdu::decode(encoded.as_slice()).unwrap().pdu {
+            Pdu::GetLinesResponse(response) => {
+                let mut lines =
+                    block_on(hydrate_lines(Arc::clone(client), 0, response.lines)).lines;
+                lines.sort_by_key(|(row, _)| *row);
+                lines
+            }
+            pdu => panic!("unexpected {:?}", pdu),
+        }
+    }
+
+    /// The server pushes `line` along with a change
+    fn push(inner: &mut RenderableInner, row: StableRowIndex, line: Line) {
+        // The mux is a process global that the tests of `domain` replace
+        let _serial = crate::domain::test::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Mux::set_mux(&Arc::new(Mux::new(None)));
+        let unchanged = GetPaneRenderChangesResponse {
+            pane_id: 0,
+            mouse_grabbed: false,
+            cursor_position: inner.cursor_position,
+            dimensions: inner.dimensions,
+            dirty_lines: vec![],
+            title: String::new(),
+            working_dir: None,
+            bonus_lines: vec![].into(),
+            input_serial: None,
+            seqno: inner.seqno,
+        };
+        inner.apply_changes_to_surface(unchanged, vec![(row, line)]);
+        Mux::shutdown();
+    }
+
+    /// The server answers the fetch of `row` that began at `start`
+    fn complete_fetch(
+        inner: &mut RenderableInner,
+        row: StableRowIndex,
+        line: Line,
+        start: Instant,
+    ) {
+        let mut to_fetch = RangeSet::new();
+        to_fetch.add(row);
+        apply_fetch_batch(
+            &mut inner.lines,
+            line.current_seqno(),
+            inner.layout_generation,
+            &mut inner.hydrated_rows,
+            Ok(FetchedRows {
+                lines: vec![(row, line)],
+                text_only: RangeSet::new(),
+            }),
+            &to_fetch,
+            start,
+            inner.layout_generation,
+            &configuration().hyperlink_rules,
+        );
+    }
+
+    fn is_compressed(line: &Line) -> bool {
+        // Only the clustered form can lend out the text of the whole line
+        matches!(line.as_str(), Cow::Borrowed(_))
+    }
+
+    fn cached(inner: &RenderableInner, row: StableRowIndex) -> &Line {
+        match inner.lines.peek(&row) {
+            Some(
+                LineEntry::Line(line)
+                | LineEntry::LineAndFetching(line, _)
+                | LineEntry::Stale(line),
+            ) => line,
+            entry => panic!("row {} is {:?}", row, entry),
+        }
+    }
+
+    #[test]
+    fn lines_are_compressed_however_they_reach_the_cache() {
+        let mut inner = renderable("compressed");
+        let now = Instant::now();
+        let (_, line) = received(
+            &inner.client,
+            printed("\x1b[38;2;1;2;3mred https://example.com", 1),
+        )
+        .remove(0);
+        assert!(!is_compressed(&line));
+
+        push(&mut inner, 0, line.clone());
+        assert!(cached(&inner, 0).has_hyperlink());
+
+        inner.lines.put(1, LineEntry::Fetching(now));
+        complete_fetch(&mut inner, 1, line.clone(), now);
+
+        inner
+            .lines
+            .put(2, LineEntry::LineAndFetching(line.clone().into(), now));
+        complete_fetch(&mut inner, 2, line.clone(), now);
+
+        inner.lines.put(3, LineEntry::Line(line.clone().into()));
+        inner.cursor_position.y = 3;
+        inner.predict_from_key_event(KeyCode::Char('R'), KeyModifiers::NONE);
+        assert!(cached(&inner, 3).as_str().starts_with("Red"));
+
+        inner
+            .lines
+            .put(4, LineEntry::LineAndFetching(line.clone().into(), now));
+        inner.lines.put(5, LineEntry::Stale(line.clone().into()));
+        inner.cursor_position.x = 0;
+        inner.cursor_position.y = 4;
+        inner.predict_from_paste("B\nblue");
+        assert!(cached(&inner, 4).as_str().starts_with("Bed"));
+        assert_eq!(cached(&inner, 5).as_str(), "blue");
+
+        for row in 0..6 {
+            assert!(is_compressed(cached(&inner, row)), "row {}", row);
+        }
+        inner.make_all_stale();
+        for row in 0..6 {
+            assert!(is_compressed(cached(&inner, row)), "stale row {}", row);
+        }
+    }
+
+    /// The combining character joins the cell before it once the line is
+    /// compressed, so the line has fewer cells than were predicted.
+    #[test]
+    fn a_predicted_combining_character_can_be_deleted() {
+        for delete in [KeyCode::Backspace, KeyCode::Delete] {
+            let mut inner = renderable("combining");
+            inner
+                .lines
+                .put(0, LineEntry::Line(printed("$ ", 1).remove(0).into()));
+            inner.cursor_position.x = 2;
+            for key in [KeyCode::Char('e'), KeyCode::Char('\u{301}')] {
+                inner.predict_from_key_event(key, KeyModifiers::NONE);
+            }
+            assert_eq!(cached(&inner, 0).as_str(), "$ e\u{301}");
+            inner.cursor_position.x = cached(&inner, 0).len();
+            if delete == KeyCode::Delete {
+                inner.cursor_position.x -= 1;
+            }
+
+            inner.predict_from_key_event(delete, KeyModifiers::NONE);
+            assert!(is_compressed(cached(&inner, 0)));
+            assert!(cached(&inner, 0).as_str().starts_with("$ e"));
+        }
+    }
+
+    #[test]
+    fn a_cached_line_reads_back_as_the_server_has_it() {
+        let mut inner = renderable("read-back");
+        let mut lines = printed(
+            concat!(
+                "\x1b[38;2;1;2;3mtrue\x1b[48;2;4;5;6mcolor\x1b[0m \x1b[1;3;32mbold\x1b[0m\r\n",
+                "\u{754c}\x1b[31m\u{754c}\u{754c}\x1b[0m e\u{301} \u{1f469}\u{200d}\u{1f4bb}\u{1f1fa}\u{1f1f8}\r\n",
+                "\x1b]8;;https://example.com\x1b\\one\x1b]8;;\x1b\\ ",
+                "\x1b]8;;https://example.com\x1b\\two\x1b]8;;\x1b\\\r\n",
+                "blanks   \x1b[44m   \x1b[0m   \r\n",
+                "\r\n",
+                "image\r\n",
+                "\x1b#6double width\r\n",
+                "this row wraps at \u{754c} after a wide cell",
+            ),
+            9,
+        );
+        let image = Arc::new(ImageData::with_data(ImageDataType::new_single_frame(
+            1,
+            1,
+            vec![10, 20, 30, 255],
+        )));
+        inner
+            .client
+            .images
+            .lock()
+            .unwrap()
+            .put((image.hash(), None), Arc::clone(&image));
+        lines[5].cells_mut_for_attr_changes_only()[1]
+            .attrs_mut()
+            .attach_image(Box::new(ImageCell::new(
+                TextureCoordinate::new_f32(0., 0.),
+                TextureCoordinate::new_f32(1., 1.),
+                image,
+            )));
+
+        inner.seqno = 100;
+        for (idx, line) in lines.iter_mut().enumerate() {
+            line.update_last_change_seqno(50 + idx);
+        }
+
+        for (row, line) in received(&inner.client, lines.clone()) {
+            push(&mut inner, row, line);
+        }
+        for line in &mut lines {
+            line.scan_and_create_hyperlinks(&configuration().hyperlink_rules);
+        }
+        let state = RenderableState {
+            inner: RefCell::new(inner),
+        };
+        let (_, read) = state.get_lines(0..9);
+
+        assert!(lines[2].has_hyperlink());
+        assert!(lines[7].last_cell_was_wrapped());
+        for (row, (line, read)) in lines.iter().zip(&read).enumerate() {
+            assert!(is_compressed(read), "row {}", row);
+            assert_eq!(read.current_seqno(), 50 + row);
+            assert_eq!(read.len(), line.len(), "row {}", row);
+            assert_eq!(read.compute_shape_hash(), line.compute_shape_hash());
+            let cells = |line: &Line| {
+                line.visible_cells()
+                    .map(|cell| (cell.cell_index(), cell.as_cell()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(cells(read), cells(line), "row {}", row);
+        }
     }
 }

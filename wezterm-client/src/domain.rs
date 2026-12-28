@@ -1615,7 +1615,7 @@ impl Domain for ClientDomain {
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use super::*;
     use crate::client::SentRequests;
     use codec::{ErrorResponse, Pdu, SetWindowTabOrder, UnitResponse};
@@ -1627,7 +1627,7 @@ mod test {
 
     /// The mux and the executor are process globals, so these tests take
     /// turns.
-    static SERIAL: Mutex<()> = Mutex::new(());
+    pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 
     const WINDOW: WindowId = 100;
     const OTHER_WINDOW: WindowId = 101;
