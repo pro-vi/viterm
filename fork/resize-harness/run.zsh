@@ -64,7 +64,7 @@ if [[ $scenario == cli-split ]]; then
   perl -e 'select(undef,undef,undef,4)'
 fi
 cli list --format json > $run/server-after.json
-WEZTERM_UNIX_SOCKET=$HOME/.local/share/wezterm/gui-sock-$gui lim 10 $srv_dir/wezterm --config-file $here/probe.lua cli --no-auto-start list --format json > $run/gui-after.json 2>/dev/null
+WEZTERM_UNIX_SOCKET=$HOME/.local/share/wezterm/gui-sock-$gui lim 10 $srv_dir/wezterm --skip-config cli --no-auto-start list --format json > $run/gui-after.json 2>/dev/null
 stop $gui; stop $srv
 rm -f $HOME/.local/share/wezterm/gui-sock-$gui
 python3 $here/check.py $scenario $run

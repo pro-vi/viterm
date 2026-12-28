@@ -361,3 +361,10 @@ Decided against for now; each entry's `needs` line says what would bring it back
 - needs: a profile in which `build_fancy_tab_bar` is a large part of a slow frame
 - why: with `tab_group_expand_active`, `fit_titles_open` fits the titles a second time and builds the open group at each cut it tries. In the checks VM, engine `20261222-010114-89d52f4d`, 98 tabs in 4 rows with 8 groups of 8, six alternating rounds in one process, a paint that rebuilds the bar took a median 7.8 ms with the active tab in a group and 4.3 ms with a lone tab active, up to `call_draw`; with the option off, 3.3 ms in both cases. The difference covers the second fit and drawing the open group together; the two were not separated. The `tab bar rebuilt` figure in the slow event log cannot show it: that times `update_title_impl`, and the fit runs later, in paint. Measuring the open width once per cut and reusing it would be the first thing to try
 - notes: `2026-12-14-open-group-fit-rebuild-cost-unmeasured.md`
+
+### `drawer-reopen-compares-command`
+
+- side: gui
+- state: proposed
+- needs: a drawer that runs another command than the strip's, which today only a key bound to another command starts after the strip's own has ended
+- why: `CommandDrawerState::is_lost_with_window` (`unit/command-drawer-reopen`) lets a window be replaced while its drawer is closed and any strip is configured, whatever the drawer runs. The next window starts the strip's command, so another one ends unasked. `CommandOverlayState::is_lost_with_window` (`unit/hidden-overlay-reopen`) compares the commands; the drawer would do the same with the command that it was started with.

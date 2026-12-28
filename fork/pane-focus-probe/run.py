@@ -41,7 +41,7 @@ def main():
 
     def cli(*args, to=sock):
         return subprocess.run(
-            [os.path.join(bins, "wezterm"), "--config-file", CONFIG, "cli", "--no-auto-start", *args],
+            [os.path.join(bins, "wezterm"), "--skip-config", "cli", "--no-auto-start", *args],
             env={**env, "WEZTERM_UNIX_SOCKET": to}, capture_output=True, text=True, timeout=10)
 
     try:

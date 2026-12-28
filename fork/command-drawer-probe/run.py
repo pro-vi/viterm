@@ -35,7 +35,7 @@ def out(*cmd, **kw):
 
 
 def cli(*a, sock=SOCK):
-    return out(B + "/wezterm", "--config-file", CONFIG, "cli", "--no-auto-start", *a, WEZTERM_UNIX_SOCKET=sock)
+    return out(B + "/wezterm", "--skip-config", "cli", "--no-auto-start", *a, WEZTERM_UNIX_SOCKET=sock)
 
 
 def until(test, seconds=60):

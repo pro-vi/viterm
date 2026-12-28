@@ -45,7 +45,7 @@ class Harness:
             raise
 
     def cli(self, *args, cli_dir=None, check=True):
-        r = subprocess.run([os.path.join(cli_dir or self.cli_dir, "wezterm"), "--config-file", CONFIG,
+        r = subprocess.run([os.path.join(cli_dir or self.cli_dir, "wezterm"), "--skip-config",
                             "cli", "--no-auto-start", *args],
                            env={**self.env, "WEZTERM_UNIX_SOCKET": self.sock},
                            capture_output=True, text=True, timeout=10)

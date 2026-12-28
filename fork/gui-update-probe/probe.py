@@ -1157,7 +1157,7 @@ def closed_input(root, cfg, env, app=None):
         check((not app or app.poll() is None) and os.path.samestat(address.stat(), identity),
               "input endpoint changed")
         return subprocess.run(
-            [root / "wezterm", "--config-file", cfg, "cli", "--no-auto-start", *args],
+            [root / "wezterm", "--skip-config", "cli", "--no-auto-start", *args],
             env=dict(env, WEZTERM_UNIX_SOCKET=str(address)), stdin=subprocess.DEVNULL,
             check=False, capture_output=True, timeout=8,
         )
