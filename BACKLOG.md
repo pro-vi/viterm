@@ -286,14 +286,6 @@ Named `tabbar-title-memo` until 2026-10-02; plans written before then use that n
 - why: a window's main thread waits while a reload evaluates the config, because `Configuration::reload` holds the lock that `config::configuration()` takes. Seen 2026-12-25 12:03 in a window of `e8f84158c` with 153 tabs, macOS 26.7.1, load about 115: one saved config file gave a `notif.Apply` event of 1.1 s, 191 `set_configured_palette_for_pane` requests and 382 `resize` requests, two for each pane, because the tab bar gave up its spare row and took it again. `wezterm show-keys` with the same config, one process at normal priority at load 94 to 130, took 1.9 to 3.4 s, 0.4 to 0.5 s of it CPU time. In 3.4 hours of another window (`b39d59b28`, 191 panes, load up to 315) `window-config-reloaded` ran 12 times, 2.2 s each on average, and 1,748 of 2,384 `set_configured_palette_for_pane` requests took over 100 ms. The main thread can also wait there with a pane's terminal locked, when it handles a key and reads a setting through `TermConfig`; that one never pairs settings with a Lua context, so it could use the read without a lock on the main thread too. A mux server is not concerned when its config turns `automatically_reload_config` off. A change could evaluate the new config without the lock and swap it in, and send a palette only to a pane whose palette changed
 - test: a reload whose evaluation takes a second, and a key that arrives in that second reaches the pane within 50 ms
 
-### `hidden-window-keeps-priority`
-
-- side: gui
-- state: proposed
-- needs: a throwaway window that shows what lowers the priority (App Nap, or the role macOS gives an app nobody looks at), and what a hidden window at normal priority costs in CPU
-- why: macOS 26.7.1 holds the window's process at priority 4 instead of 31 for long stretches. On a busy machine its main thread then gets almost no CPU and work piles up. Measured 2026-12-27 with `20261227-090350-d39f351d` and `20261225-150117-00d58563`, load 110 to 140: in 498 minutes at priority 4 the main thread took more than a second for one step 72 times, in 330 minutes at 31 never. In the burst of 18:18 its pane lists took 136 s on average and a config reload 186 s, while the mux server answered pane lists in 0.6 ms. `wezterm cli` requests to the window's own socket waited one to two minutes. An `NSProcessInfo` activity, or `NSAppSleepDisabled` in the bundle, may prevent it; neither has been tried
-- test: a window hidden for five minutes on a loaded machine stays at priority 31 or above, and answers a pane list on its own socket within a second
-
 ### `reload-panic-ends-process`
 
 - side: both
