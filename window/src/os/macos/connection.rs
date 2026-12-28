@@ -1,8 +1,8 @@
 // let () = msg_send! is a common pattern for objc
 #![allow(clippy::let_unit_value)]
 
-use super::nsstring_to_str;
 use super::window::WindowInner;
+use super::{nsstring, nsstring_to_str};
 use crate::connection::ConnectionOps;
 use crate::macos::from_yes_no;
 use crate::os::macos::app::create_app_delegate;
@@ -15,6 +15,7 @@ use cocoa::appkit::{
 };
 use cocoa::base::{id, nil};
 use cocoa::foundation::{NSArray, NSInteger};
+use objc::rc::StrongPtr;
 use objc::runtime::Object;
 use objc::*;
 use serde::Deserialize;
@@ -28,6 +29,27 @@ pub struct Connection {
     pub(crate) windows: RefCell<HashMap<usize, Rc<RefCell<WindowInner>>>>,
     pub(crate) next_window_id: AtomicUsize,
     pub(crate) gl_connection: RefCell<Option<Rc<crate::egl::GlConnection>>>,
+    _no_app_nap: StrongPtr,
+}
+
+/// Keeps macOS from putting the app in App Nap for as long as the returned
+/// activity lives. macOS naps an app when nobody can see its windows, and its
+/// threads then run at priority 4. The client of a mux server takes in the
+/// output of its panes on the main thread: on a busy machine more arrives than
+/// a napping app can handle, and the rest waits in memory.
+fn prevent_app_nap() -> StrongPtr {
+    // NSActivityOptions in NSProcessInfo.h. Together they are
+    // NSActivityUserInteractive, except that an idle system may still sleep.
+    // The first alone is not enough: on macOS 26.6 it left a hidden app at
+    // priority 28, below the 31 that ordinary programs run at.
+    const USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP: u64 = 0x00ef_ffff;
+    const LATENCY_CRITICAL: u64 = 0xff_0000_0000;
+    unsafe {
+        let info: id = msg_send![class!(NSProcessInfo), processInfo];
+        StrongPtr::retain(msg_send![info,
+            beginActivityWithOptions: USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP | LATENCY_CRITICAL
+            reason: *nsstring("Keeping up with the output of mux panes")])
+    }
 }
 
 impl Connection {
@@ -53,6 +75,7 @@ impl Connection {
                 windows: RefCell::new(HashMap::new()),
                 next_window_id: AtomicUsize::new(1),
                 gl_connection: RefCell::new(None),
+                _no_app_nap: prevent_app_nap(),
             };
             Ok(conn)
         }
