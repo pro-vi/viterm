@@ -25,7 +25,7 @@ end
 local drawer = { args = { program, out, 'drawer' } }
 local strip = tonumber(os.getenv('PROBE_STRIP'))
 if strip then
-  config.command_drawer_strip = { cols = strip, command = drawer }
+  config.command_drawer_strip = { cols = strip, command = drawer, slide_ms = tonumber(os.getenv('PROBE_SLIDE')) }
 end
 -- While the leader is held, the cursor's cell has this color.
 config.leader = { key = 'a', mods = 'CTRL', timeout_milliseconds = 60000 }

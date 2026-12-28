@@ -11,7 +11,8 @@ from inside ~/Development, with the binaries copied to a new folder each time:
   checks-vm run --timeout 1200 -- fork/command-drawer-probe/run.py $PWD/$b $PWD/target/drawer-probe
 
 With `strip`, the same window has command_drawer_strip set, and the checks are
-those of the strip.
+those of the strip. PROBE_SLIDE=500 in the environment has its drawer slide
+in that many milliseconds; the checks are the same.
 """
 import contextlib, json, os, re, shutil, struct, subprocess, sys, tempfile, time
 B, OUT, STRIP = sys.argv[1], sys.argv[2], sys.argv[3:] == ["strip"]
