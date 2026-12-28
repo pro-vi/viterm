@@ -295,7 +295,7 @@ mod control;
 mod presentation;
 mod worker;
 
-use self::control::{Endpoint, Fullscreen, Outcome, Report, Status};
+use self::control::{Blocker, Endpoint, Fullscreen, Outcome, Report, Status};
 use self::presentation::Layer;
 use self::worker::{Event, PreparedFrame, Work, Worker};
 use crate::termwindow::TermWindow;
@@ -1234,6 +1234,7 @@ impl WindowHost {
             renderer_pid: worker.and_then(|w| w.pid),
             views: self.views.len(),
             retirement_safe: None,
+            retirement_blocker: None,
             retirement_held: None,
             result,
         }
@@ -1346,18 +1347,33 @@ impl WindowHost {
 
     fn inspect_for_retirement(&self) -> Report {
         let mut report = self.report(Outcome::SERVING);
-        report.retirement_safe = Some(
-            report.epoch.is_some()
-                && self.pending.is_none()
-                && self.submission.is_none()
-                && self.boundary().is_ok()
-                && self.views.values().all(|view| {
-                    view.term.upgrade().is_some_and(|term| {
-                        term.try_borrow().is_ok_and(|tw| !tw.has_commands_to_lose())
-                    })
-                }),
-        );
+        report.retirement_blocker = if report.epoch.is_none() {
+            Some(Blocker::of("attachment unavailable"))
+        } else {
+            self.retirement_blocker()
+        };
+        report.retirement_safe = Some(report.retirement_blocker.is_none());
         report
+    }
+
+    fn retirement_blocker(&self) -> Option<Blocker> {
+        if self.pending.is_some() || self.submission.is_some() {
+            return Some(Blocker::of("renderer update in progress"));
+        }
+        if let Err(reason) = self.boundary() {
+            return Some(Blocker::of(reason));
+        }
+        self.views.values().find_map(|view| {
+            let term = view.term.upgrade();
+            let Some(term) = term.as_ref().and_then(|term| term.try_borrow().ok()) else {
+                return Some(Blocker::of("window closed or in use"));
+            };
+            let (reason, pane) = term.command_to_lose()?;
+            Some(Blocker {
+                tty: pane.tty_name(),
+                ..Blocker::of(reason)
+            })
+        })
     }
 
     fn boundary(&self) -> Result<(u64, u64), &'static str> {

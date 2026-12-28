@@ -1,4 +1,6 @@
-//! Local control messages never transport pane content, commands or paths.
+//! Local control messages never transport pane content, commands or file
+//! paths. The one path is the terminal device of a command that keeps a window
+//! from being replaced.
 //! Each call is a bounded request and response, including repeated polls.
 use super::{operate, ClientInner};
 use filedescriptor::{poll, pollfd, POLLIN};
@@ -72,6 +74,22 @@ pub(super) enum Fullscreen {
     Failed,
 }
 
+/// Why the window's process cannot be ended without losing something.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(super) struct Blocker {
+    pub reason: &'static str,
+    /// The terminal device of the command that would end. It tells a caller
+    /// which one to look for without naming it here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tty: Option<String>,
+}
+
+impl Blocker {
+    pub fn of(reason: &'static str) -> Self {
+        Self { reason, tty: None }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct Report {
     pub host_pid: u32,
@@ -94,6 +112,8 @@ pub(super) struct Report {
     // A normal inspection or a cached decision cannot authorize retirement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retirement_safe: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retirement_blocker: Option<Blocker>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retirement_held: Option<bool>,
     #[serde(flatten)]
@@ -119,6 +139,7 @@ impl Report {
             renderer_pid: None,
             views: 0,
             retirement_safe: None,
+            retirement_blocker: None,
             retirement_held: None,
             result: Outcome::SERVING,
         }
@@ -164,6 +185,7 @@ impl Published {
             Action::Inspect { .. } => {
                 reply.result = Outcome::SERVING;
                 reply.retirement_safe = None;
+                reply.retirement_blocker = None;
                 reply.retirement_held = None;
             }
             Action::Query {
@@ -461,6 +483,7 @@ fn handle(
             response.retirement_held = Some(true);
         } else {
             response.retirement_safe = Some(false);
+            response.retirement_blocker = Some(Blocker::of("local commands reserved or starting"));
         }
     }
     stream.set_write_timeout(Some(limit))?;
@@ -652,6 +675,37 @@ mod tests {
             None
         );
         assert_eq!(read(42, 7).result, result);
+    }
+
+    #[test]
+    fn a_reply_says_what_is_in_the_way_only_when_it_was_looked_for() {
+        let blocked = |blocker| Report {
+            retirement_safe: Some(false),
+            retirement_blocker: Some(blocker),
+            ..Report::new(42, "test", String::new())
+        };
+        let sent = |report: &Report| serde_json::to_value(report).unwrap();
+        let command = blocked(Blocker {
+            tty: Some("/dev/ttys001".into()),
+            ..Blocker::of("command overlay")
+        });
+        assert_eq!(
+            sent(&command)["retirement_blocker"],
+            serde_json::json!({"reason": "command overlay", "tty": "/dev/ttys001"})
+        );
+        assert_eq!(
+            sent(&blocked(Blocker::of("window closed")))["retirement_blocker"],
+            serde_json::json!({"reason": "window closed"})
+        );
+        let published = Published {
+            report: command,
+            client: Weak::new(),
+            decision: None,
+            queued: false,
+        };
+        let cached = published.read(Action::Inspect { retirement: true });
+        assert_eq!(cached.retirement_blocker, None);
+        assert!(sent(&cached).get("retirement_blocker").is_none());
     }
 
     #[test]

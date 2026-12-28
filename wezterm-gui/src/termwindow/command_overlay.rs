@@ -114,16 +114,20 @@ impl TermWindow {
         Ok(both.iter().flatten().copied().collect())
     }
 
-    /// True if ending this window's process would end a command that is in
-    /// use, or that the next window neither starts by itself nor offers in its
-    /// tab bar.
+    /// Where a command runs, and its pane, if ending this window's process
+    /// would end it while it is in use, or although the next window neither
+    /// starts it by itself nor offers it in its tab bar.
     #[cfg(target_os = "macos")]
-    pub(crate) fn has_commands_to_lose(&self) -> bool {
+    pub(crate) fn command_to_lose(&self) -> Option<(&'static str, &Arc<dyn Pane>)> {
         let tab_item = self.config.command_overlay_tab.as_ref();
-        self.command_overlay.is_lost_with_window(tab_item)
-            || self
-                .command_drawer
-                .is_lost_with_window(self.config.command_drawer_strip.is_some())
+        if self.command_overlay.is_lost_with_window(tab_item) {
+            return Some(("command overlay", self.command_overlay.pane()?));
+        }
+        let has_strip = self.config.command_drawer_strip.is_some();
+        if self.command_drawer.is_lost_with_window(has_strip) {
+            return Some(("command drawer", self.command_drawer.pane()?));
+        }
+        None
     }
 
     pub(crate) fn command_search_history(
