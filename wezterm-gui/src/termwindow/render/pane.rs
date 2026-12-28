@@ -63,10 +63,8 @@ impl crate::TermWindow {
         let palette = pos.pane.palette();
 
         let (mut padding_left, padding_top) = self.padding_left_top();
-        let mut area_cols = self.terminal_size.cols as usize;
         if raised {
             padding_left -= self.command_drawer_offset();
-            area_cols = self.command_drawer_area().cols;
         }
         let in_strip = raised && !pos.is_active;
 
@@ -149,9 +147,11 @@ impl crate::TermWindow {
                 x,
                 y,
                 // Go all the way to the right edge if we're right-most
-                if in_strip {
-                    self.command_drawer_strip_right_edge()
-                } else if pos.left + pos.width >= area_cols {
+                if raised {
+                    // The drawer says where it ends: on the way between the
+                    // strip and its full width that is not at a column.
+                    pos.pixel_width as f32 + width_delta
+                } else if pos.left + pos.width >= self.terminal_size.cols as usize {
                     self.dimensions.pixel_width as f32 - x
                 } else {
                     (pos.width as f32 * cell_width) + width_delta

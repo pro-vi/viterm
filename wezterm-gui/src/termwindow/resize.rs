@@ -603,6 +603,7 @@ mod test {
         let mut strip = CommandDrawerStrip {
             command: Default::default(),
             cols: 5,
+            slide_ms: 0,
         };
         config.command_drawer_strip = Some(strip.clone());
         assert_eq!(command_drawer_strip_width(&config, context), 120.);

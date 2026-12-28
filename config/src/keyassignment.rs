@@ -222,6 +222,9 @@ pub struct CommandDrawerStrip {
     /// How many columns the strip has.
     #[dynamic(default = "default_strip_cols")]
     pub cols: usize,
+    /// How long the drawer slides open from the strip, and shut to it.
+    #[dynamic(default)]
+    pub slide_ms: u64,
 }
 
 fn default_strip_cols() -> usize {

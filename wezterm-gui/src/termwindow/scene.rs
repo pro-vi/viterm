@@ -306,6 +306,8 @@ struct PaneScene {
     top: usize,
     width: usize,
     height: usize,
+    // A sliding drawer ends between two columns.
+    pixel_width: usize,
     cursor: StableCursorPosition,
     dimensions: RenderableDimensions,
     palette: ColorPalette,
@@ -381,7 +383,7 @@ impl PaneScene {
             top: self.top,
             width: self.width,
             height: self.height,
-            pixel_width: self.dimensions.pixel_width,
+            pixel_width: self.pixel_width,
             pixel_height: self.dimensions.pixel_height,
             pane: Arc::new(DrawingPane {
                 data: self,
@@ -645,7 +647,7 @@ impl TermWindow {
             let password = self.config.detect_password_input
                 && (top..bottom).contains(&cursor.y)
                 && pane.password_input() == Some(true);
-            sources.push(RenderingSource::new(&pos, seqno));
+            sources.push(self.rendering_source(&pos, seqno));
             panes.push(PaneScene {
                 id,
                 index: pos.index,
@@ -655,6 +657,7 @@ impl TermWindow {
                 top: pos.top,
                 width: pos.width,
                 height: pos.height,
+                pixel_width: pos.pixel_width,
                 cursor,
                 dimensions,
                 palette: pane.palette(),
@@ -867,6 +870,7 @@ impl WindowScene {
                 top: 0,
                 width: 42,
                 height: 9,
+                pixel_width: dimensions.pixel_width,
                 cursor: Default::default(),
                 dimensions,
                 palette,
@@ -2591,6 +2595,19 @@ fn a_second_press_can_follow_an_earlier_activation_in_the_same_layout() {
 }
 
 #[test]
+fn a_frame_of_a_sliding_drawer_is_shown_though_the_drawer_went_on() {
+    let mut panes = vec![WindowScene::example().panes[0].clone().positioned()];
+    let mut shown = [RenderingSource::new(&panes[0], 1)];
+    panes[0].width -= 1;
+    panes[0].pixel_width -= 7;
+    assert!(!matches_layout(&shown, &panes, None, None));
+    shown[0].slides = true;
+    assert!(matches_layout(&shown, &panes, None, None));
+    panes[0].is_active = false;
+    assert!(!matches_layout(&shown, &panes, None, None));
+}
+
+#[test]
 fn focus_can_follow_only_the_split_holding_the_button() {
     let example = WindowScene::example();
     let mut second = example.panes[0].clone();
@@ -2656,6 +2673,9 @@ pub(crate) struct RenderingSource {
     origin: (usize, usize),
     cells: (usize, usize),
     pixels: (usize, usize),
+    // The width of a sliding drawer is another one by the time that a frame
+    // with it is ready. Such a frame is shown, and the next one follows it.
+    slides: bool,
 }
 
 impl RenderingSource {
@@ -2671,6 +2691,7 @@ impl RenderingSource {
             origin: (p.left, p.top),
             cells: (p.width, p.height),
             pixels: (p.pixel_width, p.pixel_height),
+            slides: false,
         }
     }
 
@@ -2704,8 +2725,9 @@ impl RenderingSource {
         self.index == p.index
             && self.zoomed == p.is_zoomed
             && self.origin == (p.left, p.top)
-            && self.cells == (p.width, p.height)
-            && self.pixels == (p.pixel_width, p.pixel_height)
+            && (self.slides
+                || self.cells == (p.width, p.height)
+                    && self.pixels == (p.pixel_width, p.pixel_height))
             && self.owner.ptr_eq(&Arc::downgrade(&p.pane))
     }
 }
@@ -2765,8 +2787,15 @@ impl TermWindow {
     pub(crate) fn rendering_sources(&self) -> Vec<RenderingSource> {
         self.get_panes_to_render()
             .iter()
-            .map(|p| RenderingSource::new(p, p.pane.get_current_seqno()))
+            .map(|p| self.rendering_source(p, p.pane.get_current_seqno()))
             .collect()
+    }
+
+    fn rendering_source(&self, p: &PositionedPane, seqno: SequenceNo) -> RenderingSource {
+        RenderingSource {
+            slides: self.is_command_drawer_sliding(p.pane.pane_id()),
+            ..RenderingSource::new(p, seqno)
+        }
     }
 
     pub(crate) fn same_pane_layout(&self, displayed: &[RenderingSource]) -> bool {
