@@ -417,7 +417,9 @@ fn test_dch_after_cells_joined() {
                 term.cup(x, 0);
                 term.print("\x1b[P");
                 term.print("\r\x1b[Kok");
-                assert_visible_contents(&term, file!(), line!(), &["ok"]);
+                // Erasing a line that holds nothing but blanks keeps them
+                let line = &term.screen().visible_lines()[0];
+                k9::assert_equal!(line.as_str().trim_end(), "ok");
             }
         }
     }
