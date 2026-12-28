@@ -140,6 +140,10 @@ pub struct RenderableInner {
 
     pub input_serial: InputSerial,
     layout_generation: u64,
+    /// The rows that have arrived since the last change of layout. A row stays
+    /// here while it is fetched again, until its text comes without its images:
+    /// a pane that repaints faster than the server answers always waits for
+    /// some row, and would never be ready.
     hydrated_rows: RangeSet<StableRowIndex>,
 }
 
@@ -471,7 +475,6 @@ impl RenderableInner {
         let mut to_fetch = RangeSet::new();
         log::trace!("dirty as of seq {} -> {:?}", delta.seqno, dirty);
         for r in dirty.iter() {
-            self.hydrated_rows.remove_range(r.clone());
             for stable_row in r.clone() {
                 // If a line is in the (probable) viewport region,
                 // then we'll likely want to fetch it.
@@ -2009,5 +2012,86 @@ mod compressed_lines {
             };
             assert_eq!(cells(read), cells(line), "row {}", row);
         }
+    }
+}
+
+#[cfg(test)]
+mod readiness {
+    use super::*;
+    use crate::client::Client;
+    use mux::connui::ConnectionUI;
+    use promise::spawn::SimpleExecutor;
+    use wezterm_uds::UnixListener;
+
+    fn renderable(viewport_rows: usize) -> RenderableInner {
+        let socket_path =
+            std::env::temp_dir().join(format!("wezterm-readiness-{}", std::process::id()));
+        let _listener = UnixListener::bind(&socket_path).unwrap();
+        let domain = config::UnixDomain {
+            socket_path: Some(socket_path.clone()),
+            ..Default::default()
+        };
+        let mut ui = ConnectionUI::new_headless();
+        let client = Client::new_unix_domain(None, &domain, false, &mut ui, true).unwrap();
+        std::fs::remove_file(socket_path).unwrap();
+        RenderableInner::new(
+            &Arc::new(ClientInner::new(0, client, None, false)),
+            0,
+            0,
+            RenderableDimensions {
+                cols: 8,
+                viewport_rows,
+                ..Default::default()
+            },
+            "",
+            RateLimiter::new(|_| 1),
+        )
+    }
+
+    /// The server sends `rows`, and says that the cursor is on row `cursor`.
+    fn push(inner: &mut RenderableInner, cursor: StableRowIndex, rows: Range<StableRowIndex>) {
+        let change = GetPaneRenderChangesResponse {
+            pane_id: 0,
+            mouse_grabbed: false,
+            cursor_position: StableCursorPosition {
+                y: cursor,
+                ..inner.cursor_position
+            },
+            dimensions: inner.dimensions,
+            dirty_lines: vec![],
+            title: String::new(),
+            working_dir: None,
+            bonus_lines: vec![].into(),
+            input_serial: None,
+            seqno: inner.seqno,
+        };
+        let rows = rows.map(|row| (row, Line::with_width(8, SEQ_ZERO)));
+        inner.apply_changes_to_surface(change, rows.collect());
+    }
+
+    #[test]
+    fn a_loaded_row_stays_loaded_while_it_is_fetched_again() {
+        // The mux is a process global that the tests of `domain` replace
+        let _serial = crate::domain::test::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Fetches are queued here and never run.
+        let _executor = SimpleExecutor::new();
+        Mux::set_mux(&Arc::new(Mux::new(None)));
+        let mut inner = renderable(3);
+        push(&mut inner, 0, 0..2);
+        assert!(!inner.viewport_ready(), "one row never came");
+        push(&mut inner, 0, 2..3);
+        assert!(inner.viewport_ready());
+
+        // The server does not send the row that the cursor leaves.
+        push(&mut inner, 1, 1..2);
+        assert!(!matches!(inner.lines.peek(&0), Some(LineEntry::Line(_))));
+        assert!(inner.viewport_ready(), "row 0 is fetched again");
+
+        inner.make_all_stale();
+        push(&mut inner, 2, 1..3);
+        assert!(!inner.viewport_ready(), "row 0 is of the earlier layout");
+        Mux::shutdown();
     }
 }
