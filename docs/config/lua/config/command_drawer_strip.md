@@ -19,11 +19,19 @@ and the tab, and gives it the keyboard; closing the drawer returns it to the
 strip. It is one pane and one program throughout, which learns of the change
 from its terminal's size. The panes of the tabs keep their size.
 
+With `slide_ms`, the drawer's right edge moves from one width to the other in
+that time, softly at both ends. Its terminal is resized on the way to the
+columns that fit, for the first time as soon as the slide begins, so a program
+can move what it shows along with the edge. The keyboard changes hands at once,
+at the beginning of the slide.
+
 It takes these parameters:
 
 * `command` - a [SpawnCommand](../SpawnCommand.md). It runs in the GUI's own
   `local` domain, so on the machine that shows the window.
 * `cols` - how many columns the strip has. The default is `5`.
+* `slide_ms` - how many milliseconds the drawer takes to slide open from the
+  strip, and shut to it. The default is `0`, which changes its width at once.
 
 While this command runs, `ToggleCommandDrawer` shows it, whatever `command` the
 key asks for, so give both the same one.

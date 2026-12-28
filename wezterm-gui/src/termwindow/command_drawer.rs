@@ -10,6 +10,10 @@
 //! at its left edge. The drawer's pane starts with the window and, while the
 //! drawer is hidden, is drawn there, that narrow and without the keyboard. The
 //! drawer's columns begin where the strip's do, so it covers the strip too.
+//!
+//! With `slide_ms` it slides between the two widths: its right edge moves by
+//! pixels, and its pane has the columns that fit. Who has the keyboard changes
+//! at once.
 
 use super::command_overlay::{start_command, StartedPane};
 use super::resize::command_drawer_strip_width;
@@ -21,6 +25,7 @@ use mux::pane::{Pane, PaneId};
 use mux::tab::PositionedPane;
 use mux::Mux;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use wezterm_term::TerminalSize;
 
 #[derive(Default)]
@@ -36,9 +41,62 @@ pub struct CommandDrawerState {
     dismissed_by: Option<MousePress>,
     /// The command the pane was started with, if it was the strip's.
     strip_command: Option<SpawnCommand>,
+    /// While it slides open or shut: how much of the time from the strip to
+    /// the open drawer it is past, 0 to 1, and since when.
+    slide: Option<(f32, Instant)>,
+}
+
+/// A slide begins and ends softly.
+fn ease(part: f32) -> f32 {
+    part * part * (3. - 2. * part)
 }
 
 impl CommandDrawerState {
+    /// How much of a slide's time from the strip to the open drawer is past.
+    fn part(&self) -> f32 {
+        self.slide.map_or(f32::from(self.shown), |(part, _)| part)
+    }
+
+    /// Begin to slide open or shut from where it is.
+    fn begin_slide(&mut self, shown: bool, now: Instant) {
+        let from = self.part();
+        self.shown = shown;
+        self.slide = Some((from, now));
+    }
+
+    /// Move a slide on, which takes `whole` from one end to the other.
+    fn advance_slide(&mut self, now: Instant, whole: Duration) {
+        let Some((part, since)) = self.slide else {
+            return;
+        };
+        let gone = now.saturating_duration_since(since).as_secs_f32() / whole.as_secs_f32();
+        let (part, there) = if self.shown {
+            (part + gone, part + gone >= 1.)
+        } else {
+            (part - gone, part - gone <= 0.)
+        };
+        // Without any time to take, it is there as well.
+        self.slide = (!there && !whole.is_zero()).then_some((part, now));
+    }
+
+    /// How much of the way from the strip to the open drawer it has gone.
+    fn way(&self) -> f32 {
+        ease(self.part())
+    }
+
+    /// The columns of its pane between those of the strip and those of the
+    /// open drawer. One comes or goes as soon as a slide begins, which tells
+    /// the program.
+    fn cols_between(&self, strip: usize, open: usize) -> usize {
+        let cols = strip as f32 + (open as f32 - strip as f32) * self.way();
+        let cols = cols.floor() as usize;
+        match self.slide {
+            Some(_) if self.shown => cols.max(strip + 1).min(open),
+            Some(_) => cols.min(open.saturating_sub(1)).max(strip),
+            None => cols,
+        }
+    }
+
     pub fn pane(&self) -> Option<&Arc<dyn Pane>> {
         self.pane.as_ref()
     }
@@ -121,6 +179,11 @@ impl TermWindow {
             .map_or(false, |pane| pane.pane_id() == pane_id)
     }
 
+    /// True for the drawer's pane while its width changes from step to step.
+    pub(super) fn is_command_drawer_sliding(&self, pane_id: PaneId) -> bool {
+        self.command_drawer.slide.is_some() && self.is_command_drawer_pane(pane_id)
+    }
+
     /// The pane that is drawn over the tab and has the keyboard while the
     /// drawer is shown: the drawer's own, or the overlay on it (copy mode,
     /// search). A command overlay, or a tab overlay such as a confirmation,
@@ -150,8 +213,8 @@ impl TermWindow {
             .is_some_and(|(strip, owner)| strip.pane_id() == owner.pane_id())
     }
 
-    /// The drawer's pane while it is in the strip. One whose command has ended
-    /// is not shown there.
+    /// The drawer's pane while it is in the strip, or slides shut to it. One
+    /// whose command has ended is not shown there.
     pub(super) fn command_drawer_in_strip(&self) -> Option<Arc<dyn Pane>> {
         if self.command_drawer.shown || self.config.command_drawer_strip.is_none() {
             return None;
@@ -186,11 +249,41 @@ impl TermWindow {
     }
 
     fn command_drawer_size(&self) -> TerminalSize {
-        let cols = match &self.config.command_drawer_strip {
-            Some(strip) if !self.command_drawer.shown => strip.cols,
-            _ => self.command_drawer.cols,
+        let area = self.command_drawer_area();
+        let open = drawer_size(area, self.command_drawer.cols);
+        match &self.config.command_drawer_strip {
+            Some(strip) => {
+                let strip = drawer_size(area, strip.cols).cols;
+                drawer_size(area, self.command_drawer.cols_between(strip, open.cols))
+            }
+            None => open,
+        }
+    }
+
+    /// The x coordinate where the drawer ends now, open, in the strip or on
+    /// the way between them.
+    fn command_drawer_edge(&self) -> f32 {
+        let area = self.command_drawer_area();
+        let open = drawer_size(area, self.command_drawer.cols);
+        let open = if open.cols >= area.cols {
+            // It is painted through the padding at the right as well.
+            self.dimensions.pixel_width as f32
+        } else {
+            self.command_drawer_left()
+                + open.pixel_width as f32
+                + self.render_metrics.cell_size.width as f32 / 2.
         };
-        drawer_size(self.command_drawer_area(), cols)
+        if self.config.command_drawer_strip.is_none() {
+            return open;
+        }
+        let strip = self.command_drawer_strip_right_edge();
+        strip + (open - strip) * self.command_drawer.way()
+    }
+
+    /// The x coordinate of the drawer's first column.
+    fn command_drawer_left(&self) -> f32 {
+        self.get_os_border().left.get() as f32 + self.padding_left_top().0
+            - self.command_drawer_offset()
     }
 
     /// The panes to draw: those of the tab, and the drawer's after them while
@@ -209,6 +302,10 @@ impl TermWindow {
                 }
             }
             let size = self.command_drawer_size();
+            // The ground of a pane reaches half a cell beyond its columns.
+            let ends = self.command_drawer_edge()
+                - self.command_drawer_left()
+                - self.render_metrics.cell_size.width as f32 / 2.;
             panes.push(PositionedPane {
                 index: panes.iter().map(|pos| pos.index + 1).max().unwrap_or(0),
                 is_active,
@@ -217,7 +314,7 @@ impl TermWindow {
                 top: 0,
                 width: size.cols,
                 height: size.rows,
-                pixel_width: size.pixel_width,
+                pixel_width: ends.max(0.).ceil() as usize,
                 pixel_height: size.pixel_height,
                 pane,
             });
@@ -253,8 +350,7 @@ impl TermWindow {
                     self.close_command_drawer();
                 } else {
                     self.command_drawer.cols = drawer.cols;
-                    self.command_drawer.shown = show;
-                    self.resize_command_drawer();
+                    self.slide_command_drawer(show);
                 }
                 if show {
                     self.hide_command_overlay();
@@ -368,10 +464,53 @@ impl TermWindow {
 
     /// Hide the drawer, leaving its command running.
     pub(super) fn hide_command_drawer(&mut self) {
-        if std::mem::take(&mut self.command_drawer.shown) {
-            self.resize_command_drawer();
+        if self.command_drawer.shown {
+            self.slide_command_drawer(false);
             self.command_drawer_changed();
         }
+    }
+
+    fn command_drawer_slide_time(&self) -> Duration {
+        let strip = self.config.command_drawer_strip.as_ref();
+        Duration::from_millis(strip.map_or(0, |strip| strip.slide_ms))
+    }
+
+    /// Show or hide the drawer. Its width gets there at once, or by and by if
+    /// there is a time for that.
+    fn slide_command_drawer(&mut self, shown: bool) {
+        let slides = self.command_drawer.slide.is_some();
+        self.command_drawer.begin_slide(shown, Instant::now());
+        if self.command_drawer_slide_time().is_zero() {
+            self.command_drawer.slide = None;
+        } else if !slides {
+            self.schedule_command_drawer_step();
+        }
+        self.resize_command_drawer();
+    }
+
+    fn schedule_command_drawer_step(&self) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let step = Duration::from_secs_f64(1. / self.config.max_fps.max(1) as f64);
+        promise::spawn::spawn(async move {
+            smol::Timer::after(step).await;
+            window.notify(TermWindowNotif::Apply(Box::new(|tw| {
+                if tw.command_drawer.slide.is_none() {
+                    return;
+                }
+                let whole = tw.command_drawer_slide_time();
+                tw.command_drawer.advance_slide(Instant::now(), whole);
+                tw.resize_command_drawer();
+                if let Some(window) = tw.window.as_ref() {
+                    window.invalidate();
+                }
+                if tw.command_drawer.slide.is_some() {
+                    tw.schedule_command_drawer_step();
+                }
+            })));
+        })
+        .detach();
     }
 
     /// The window now shows another mux window. The strip's command is told
@@ -399,6 +538,7 @@ impl TermWindow {
     /// Hide the drawer and end its command.
     pub(super) fn close_command_drawer(&mut self) {
         self.command_drawer.shown = false;
+        self.command_drawer.slide = None;
         if let Some(pane) = self.command_drawer.pane.take() {
             self.forget_command_drawer_pane(pane.pane_id());
             Mux::get().remove_pane(pane.pane_id());
@@ -416,6 +556,7 @@ impl TermWindow {
         if self.is_command_drawer_pane(pane_id) {
             self.command_drawer.pane = None;
             self.command_drawer.shown = false;
+            self.command_drawer.slide = None;
             self.forget_command_drawer_pane(pane_id);
             self.command_drawer_changed();
         }
@@ -435,26 +576,17 @@ impl TermWindow {
     /// The x coordinate where the drawer ends, while it is shown.
     pub(super) fn command_drawer_right_edge(&self) -> Option<f32> {
         self.command_drawer_on_top()?;
-        let size = self.command_drawer_size();
-        if size.cols >= self.command_drawer_area().cols {
-            // It is painted through the padding at the right as well.
-            return Some(self.dimensions.pixel_width as f32);
-        }
-        Some(
-            self.get_os_border().left.get() as f32 + self.padding_left_top().0
-                - self.command_drawer_offset()
-                + size.pixel_width as f32
-                + self.render_metrics.cell_size.width as f32 / 2.,
-        )
+        Some(self.command_drawer_edge())
     }
 
     /// The x coordinate where the strip ends: half way through the padding
     /// between it and the tab area.
     pub(super) fn command_drawer_strip_right_edge(&self) -> f32 {
-        let cells = self.command_drawer_size().pixel_width as f32;
-        let start = self.get_os_border().left.get() as f32 + self.padding_left_top().0;
+        let strip = self.config.command_drawer_strip.as_ref();
+        let cols = strip.map_or(0, |strip| strip.cols);
+        let cells = drawer_size(self.command_drawer_area(), cols).pixel_width as f32;
         let offset = self.command_drawer_offset();
-        start - ((offset - cells) / 2.).max(0.)
+        self.command_drawer_left() + offset - ((offset - cells) / 2.).max(0.)
     }
 
     /// The drawer's pane if a mouse event is for the strip: it is over the
@@ -479,7 +611,7 @@ impl TermWindow {
                     bar..height
                 };
                 event.coords.x >= 0
-                    && (event.coords.x as f32) < self.command_drawer_strip_right_edge()
+                    && (event.coords.x as f32) < self.command_drawer_edge()
                     && rows.contains(&(event.coords.y as f32))
             }
         };
@@ -604,6 +736,49 @@ mod test {
         );
         // A key started this one, and it may have work in it.
         assert!(!running(None, false).is_outdated_strip(Some(&b)));
+    }
+
+    #[test]
+    fn a_slide_goes_from_one_width_to_the_other_and_back_from_where_it_is() {
+        let whole = Duration::from_millis(500);
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut drawer = CommandDrawerState::default();
+        let cols = |drawer: &CommandDrawerState| drawer.cols_between(5, 42);
+        assert_eq!((cols(&drawer), drawer.way()), (5, 0.));
+
+        // The program learns at once that it opens, the edge has not moved.
+        drawer.begin_slide(true, start);
+        assert_eq!((cols(&drawer), drawer.way()), (6, 0.));
+        let mut seen = vec![cols(&drawer)];
+        for ms in (10..250).step_by(10) {
+            drawer.advance_slide(after(ms), whole);
+            seen.push(cols(&drawer));
+        }
+        assert!(seen.windows(2).all(|two| two[0] <= two[1]), "{seen:?}");
+        drawer.advance_slide(after(250), whole);
+        assert!((drawer.way() - 0.5).abs() < 1e-3);
+        assert_eq!(cols(&drawer), 23);
+
+        // Closed half way, it takes half the time and jumps nowhere.
+        let was = drawer.way();
+        drawer.begin_slide(false, after(250));
+        assert_eq!(drawer.way(), was);
+        assert_eq!(cols(&drawer), 23);
+        drawer.advance_slide(after(490), whole);
+        assert!(drawer.slide.is_some());
+        drawer.advance_slide(after(510), whole);
+        assert!(drawer.slide.is_none());
+        assert_eq!((cols(&drawer), drawer.way()), (5, 0.));
+
+        drawer.shown = true;
+        assert_eq!((cols(&drawer), drawer.way()), (42, 1.));
+        drawer.begin_slide(false, start);
+        assert_eq!((cols(&drawer), drawer.way()), (41, 1.));
+
+        // A config that no longer has a time for it ends it.
+        drawer.advance_slide(after(10), Duration::ZERO);
+        assert_eq!((cols(&drawer), drawer.way()), (5, 0.));
     }
 
     #[test]
