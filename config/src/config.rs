@@ -371,8 +371,8 @@ pub struct Config {
     pub serial_ports: Vec<SerialDomain>,
 
     /// The set of unix domains
-    #[dynamic(default = "UnixDomain::default_unix_domains")]
-    pub unix_domains: Vec<UnixDomain>,
+    #[dynamic(default)]
+    pub unix_domains: Option<Vec<UnixDomain>>,
 
     #[dynamic(default)]
     pub ssh_domains: Option<Vec<SshDomain>>,
@@ -941,6 +941,12 @@ impl Config {
     /// It is relatively expensive to parse all the ssh config files,
     /// so we defer producing the default list until someone explicitly
     /// asks for it
+    pub fn unix_domains(&self) -> Vec<UnixDomain> {
+        self.unix_domains
+            .clone()
+            .unwrap_or_else(UnixDomain::default_unix_domains)
+    }
+
     pub fn ssh_domains(&self) -> Vec<SshDomain> {
         if let Some(domains) = &self.ssh_domains {
             domains.clone()
@@ -1253,7 +1259,7 @@ impl Config {
             Ok(())
         };
 
-        for d in &self.unix_domains {
+        for d in &self.unix_domains() {
             check_domain(&d.name, "unix domain")?;
         }
         if let Some(domains) = &self.ssh_domains {

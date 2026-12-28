@@ -1,4 +1,4 @@
-use anyhow::anyhow;
+use anyhow::{anyhow, Context};
 use clap::Parser;
 use std::ffi::OsString;
 use wezterm_client::client::Client;
@@ -169,6 +169,27 @@ async fn run_cli_async(opts: &crate::Opt, cli: CliCommand) -> anyhow::Result<()>
     let mut ui = mux::connui::ConnectionUI::new_headless();
     let initial = true;
 
+    // A config file on the command line tells which servers the caller means.
+    let named = match &opts.config_file {
+        Some(file) => {
+            let config = crate::init_config(opts)?;
+            config::configuration_result().with_context(|| {
+                let file = file.to_string_lossy();
+                format!("cannot tell which server {file} declares, because it did not load")
+            })?;
+            Some(config)
+        }
+        None => None,
+    };
+    let declared = named
+        .as_ref()
+        .and_then(|config| config.unix_domains.as_deref())
+        .unwrap_or_default();
+    let config = || match &named {
+        Some(config) => Ok(config.clone()),
+        None => crate::init_config(opts),
+    };
+
     let client = Client::new_default_unix_domain(
         initial,
         &mut ui,
@@ -177,6 +198,7 @@ async fn run_cli_async(opts: &crate::Opt, cli: CliCommand) -> anyhow::Result<()>
         cli.class
             .as_deref()
             .unwrap_or(wezterm_gui_subcommands::DEFAULT_WINDOW_CLASS),
+        declared,
     )?;
 
     match cli.sub {
@@ -186,8 +208,8 @@ async fn run_cli_async(opts: &crate::Opt, cli: CliCommand) -> anyhow::Result<()>
         CliSubCommand::SplitPane(cmd) => cmd.run(client).await,
         CliSubCommand::SendText(cmd) => cmd.run(client).await,
         CliSubCommand::GetText(cmd) => cmd.run(client).await,
-        CliSubCommand::SpawnCommand(cmd) => cmd.run(client, &crate::init_config(opts)?).await,
-        CliSubCommand::Proxy(cmd) => cmd.run(client, &crate::init_config(opts)?).await,
+        CliSubCommand::SpawnCommand(cmd) => cmd.run(client, &config()?).await,
+        CliSubCommand::Proxy(cmd) => cmd.run(client, &config()?).await,
         CliSubCommand::TlsCreds(cmd) => cmd.run(client).await,
         CliSubCommand::ActivatePaneDirection(cmd) => cmd.run(client).await,
         CliSubCommand::GetPaneDirection(cmd) => cmd.run(client).await,
