@@ -1,25 +1,31 @@
 use crate::sessionhandler::Access;
+use crate::RequestLog;
 use anyhow::{anyhow, Context as _};
 use config::{create_user_owned_dirs, UnixDomain};
 use promise::spawn::spawn_into_main_thread;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use wezterm_uds::UnixListener;
 
 pub struct LocalListener {
     listener: UnixListener,
     access: Access,
+    path: PathBuf,
 }
 
 impl LocalListener {
-    pub fn new(listener: UnixListener, access: Access) -> Self {
-        Self { listener, access }
+    fn new(listener: UnixListener, access: Access, path: PathBuf) -> Self {
+        Self {
+            listener,
+            access,
+            path,
+        }
     }
 
     /// The listener that takes every request.
     pub fn with_domain(unix_dom: &UnixDomain) -> anyhow::Result<Self> {
         let path = unix_dom.full_access_socket_path();
         let listener = safely_create_sock_path(&path, unix_dom.skip_permissions_check)?;
-        Ok(Self::new(listener, Access::Full))
+        Ok(Self::new(listener, Access::Full, path))
     }
 
     /// The listeners of a server for `unix_dom`. The one that takes every
@@ -40,7 +46,7 @@ impl LocalListener {
                     return Err(err);
                 }
             };
-            listeners.push(Self::new(listener, Access::ReadOnly));
+            listeners.push(Self::new(listener, Access::ReadOnly, path));
         } else {
             #[cfg(unix)]
             {
@@ -58,11 +64,15 @@ impl LocalListener {
         for stream in self.listener.incoming() {
             match stream {
                 Ok(stream) => {
+                    // The peer may already be gone when the main thread runs.
+                    let log = RequestLog::local(&stream, &self.path);
                     spawn_into_main_thread(async move {
-                        crate::dispatch::process(stream, access).await.map_err(|e| {
-                            log::error!("{:#}", e);
-                            e
-                        })
+                        crate::dispatch::process(stream, access, log)
+                            .await
+                            .map_err(|e| {
+                                log::error!("{:#}", e);
+                                e
+                            })
                     })
                     .detach();
                 }

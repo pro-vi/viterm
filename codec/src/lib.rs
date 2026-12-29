@@ -508,6 +508,15 @@ pdu! {
     ListWindowNamesResponse: 66,
 }
 
+/// How often to log a request that the server accepts.
+/// A refusal is always logged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestLogPolicy {
+    Never,
+    FirstInput,
+    Always,
+}
+
 impl Pdu {
     /// Returns true if this type of Pdu represents action taken
     /// directly by a user, rather than background traffic on
@@ -545,6 +554,26 @@ impl Pdu {
                 | Self::GetImageCell(_)
                 | Self::SearchScrollbackRequest(_)
         )
+    }
+
+    pub fn request_log_policy(&self) -> RequestLogPolicy {
+        use RequestLogPolicy::*;
+        if self.only_reads() {
+            return Never;
+        }
+
+        match self {
+            // A line per key could reveal the length of a password.
+            Self::WriteToPane(_)
+            | Self::SendKeyDown(_)
+            | Self::SendMouseEvent(_)
+            | Self::SendPaste(_) => FirstInput,
+            // A GUI sends these while dragging a window edge, following
+            // the active pane, or applying the configuration to each pane.
+            Self::Resize(_) | Self::SetFocusedPane(_) | Self::SetPalette(_) => Never,
+            // Include new requests until we know they can be left out.
+            _ => Always,
+        }
     }
 
     pub fn stream_decode(buffer: &mut Vec<u8>) -> anyhow::Result<Option<DecodedPdu>> {

@@ -8,7 +8,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::sync::Arc;
 use wezterm_mux_server_impl::sessionhandler::Access;
-use wezterm_mux_server_impl::PKI;
+use wezterm_mux_server_impl::{RequestLog, PKI};
 
 struct OpenSSLNetListener {
     acceptor: Arc<SslAcceptor>,
@@ -83,11 +83,13 @@ impl OpenSSLNetListener {
                                 log::error!("problem with peer cert: {}", err);
                                 break;
                             }
+                            let log = RequestLog::tls(stream.get_ref());
                             spawn_into_main_thread(async move {
                                 log::error!("Making new AsyncSslStream");
                                 wezterm_mux_server_impl::dispatch::process(
                                     AsyncSslStream::new(stream),
                                     Access::Full,
+                                    log,
                                 )
                                 .await
                                 .map_err(|e| {

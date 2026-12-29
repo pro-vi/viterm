@@ -374,6 +374,10 @@ pub struct Config {
     #[dynamic(default)]
     pub unix_domains: Option<Vec<UnixDomain>>,
 
+    /// Record requests to change the mux, including requests to a GUI's socket.
+    #[dynamic(default)]
+    pub log_mux_requests: bool,
+
     #[dynamic(default)]
     pub ssh_domains: Option<Vec<SshDomain>>,
 

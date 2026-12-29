@@ -1003,6 +1003,15 @@ fn split_child(
 }
 
 impl LocalPane {
+    /// The process the pane started, independent of foreground job control.
+    /// A diagnostic query should not wait for a busy pane.
+    pub fn root_pid(&self) -> Option<u32> {
+        match &*self.process.try_lock()? {
+            ProcessState::Running { pid, .. } => *pid,
+            _ => None,
+        }
+    }
+
     pub fn new(
         pane_id: PaneId,
         mut terminal: Terminal,

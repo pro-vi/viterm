@@ -1,4 +1,4 @@
-use crate::PKI;
+use crate::{RequestLog, PKI};
 use anyhow::{anyhow, Context};
 use codec::*;
 use config::TermConfig;
@@ -207,6 +207,7 @@ pub enum Access {
 pub struct SessionHandler {
     to_write_tx: PduSender,
     access: Access,
+    pub(crate) request_log: Option<RequestLog>,
     per_pane: HashMap<TabId, Arc<Mutex<PerPane>>>,
     client_id: Option<Arc<ClientId>>,
     proxy_client_id: Option<ClientId>,
@@ -226,6 +227,7 @@ impl SessionHandler {
         Self {
             to_write_tx,
             access: Access::Full,
+            request_log: None,
             per_pane: HashMap::new(),
             client_id: None,
             proxy_client_id: None,
@@ -263,8 +265,16 @@ impl SessionHandler {
         let start = Instant::now();
         let sender = self.to_write_tx.clone();
         let serial = decoded.serial;
+        let refused = self.access == Access::ReadOnly && !decoded.pdu.only_reads();
+        let request = self
+            .request_log
+            .as_mut()
+            .and_then(|log| log.begin(&decoded.pdu, refused));
 
         let send_response = move |result: anyhow::Result<Pdu>| {
+            if let Some(request) = &request {
+                request.finish(&result);
+            }
             let pdu = match result {
                 Ok(pdu) => pdu,
                 Err(err) => Pdu::ErrorResponse(ErrorResponse {
@@ -275,7 +285,7 @@ impl SessionHandler {
             sender.send(DecodedPdu { pdu, serial }).ok();
         };
 
-        if self.access == Access::ReadOnly && !decoded.pdu.only_reads() {
+        if refused {
             send_response(Err(anyhow!(
                 "{} is refused: this socket answers questions, and \
                  takes no request that changes something",
