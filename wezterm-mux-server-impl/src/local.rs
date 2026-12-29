@@ -28,7 +28,18 @@ impl LocalListener {
         let mut listeners = vec![Self::with_domain(unix_dom)?];
         if unix_dom.separate_control_socket {
             let path = unix_dom.socket_path();
-            let listener = safely_create_sock_path(&path, unix_dom.skip_permissions_check)?;
+            let listener = match safely_create_sock_path(&path, unix_dom.skip_permissions_check) {
+                Ok(listener) => listener,
+                Err(err) => {
+                    // Left behind, the control socket's file would say that the
+                    // server that has `path` listens on it.
+                    let control = unix_dom.control_socket_path();
+                    if let Err(err) = std::fs::remove_file(&control) {
+                        log::warn!("cannot remove {}: {err:#}", control.display());
+                    }
+                    return Err(err);
+                }
+            };
             listeners.push(Self::new(listener, Access::ReadOnly));
         } else {
             #[cfg(unix)]
@@ -226,6 +237,12 @@ mod test {
         let access: Vec<_> = listeners.iter().map(|l| l.access).collect();
         assert_eq!(access, [Access::Full]);
         assert!(shared.socket_path().exists() && !control.exists());
+
+        // One that cannot have the socket of that server leaves no control
+        // socket beside it.
+        assert!(LocalListener::for_server(&separate).is_err());
+        assert!(shared.socket_path().exists() && !control.exists());
+        assert!(wezterm_uds::UnixStream::connect(shared.socket_path()).is_ok());
         drop(listeners);
 
         // A socket that something listens on stays, and so does another file.
