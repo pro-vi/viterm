@@ -262,6 +262,14 @@ viterm reload-gui --all                      # open windows move to the new engi
                                              # (refuses when the window host changed, see below)
 ```
 
+Package the build before any `cargo test --release` in the same folder, or
+build again after it: the tests of `wezterm` link `target/release/wezterm`
+anew. On 2026-12-29 the file they left had another size than the one from the
+engine's build, under the same version. Queue the build and the tests as two
+jobs (`chou run cargo -- …`), because one cargo job runs at a time for all
+projects: that night a release build from an empty folder held the place for
+40 minutes, on a Mac with no idle core.
+
 `~/.local/opt/viterm-engine.app` is the engine: the binaries ViTerm runs. It is
 deliberately not in `~/Applications`, because it is not an app anyone launches —
 `~/Applications/ViTerm.app` is, and that one is a small generated launcher which

@@ -129,6 +129,23 @@ Named `tabbar-title-memo` until 2026-10-02; plans written before then use that n
 - needs: one jump of more than 1 GB within a minute in a window that has `hidden-window-keeps-priority`, seen in a record of the window's footprint once a minute, with the window's log of that minute. In the first 14 hours of such a window (2026-12-28) the largest rise in a minute was 402 MB, so the cause may be gone
 - why: a window's footprint rose by gigabytes for about a minute and fell back. On 2026-12-28 it went from 3,601 MB at 00:20:41 to 8,428 MB at 00:21:45 and to 3,281 MB a minute later, at normal priority and with the usual CPU use; smaller ones of 600 to 1,200 MB were seen six other times since 2026-12-23. The row cache cannot give that much back so fast, and the window's statistics showed no new pictures and no growth of the glyph store. Between 00:21:23 and 00:22:12 it painted often, at 20 to 120 ms a paint. Possible and not checked: a pile of messages that waited for the main thread and was then worked off
 - test: the case that makes it jump, once found, leaves the footprint within 200 MB of what it was
+- seen: 2026-12-28, in the checks VM: one short peak of up to 514 MB, only in the two test windows that had a command drawer with a strip. Its cause was not looked for, so it may be another one
+
+### `toast-notification-refused`
+
+- side: gui
+- state: proposed
+- needs: what macOS holds about the application: whether a window ever asked for permission, and whether it was refused, in System Settings, Notifications
+- why: every notification of a window fails with `UNErrorDomain error 1`, which is `notificationsNotAllowed`: 393 times in the log of one window that ran from 2026-12-28 to 2026-12-29. The message in the log blames a missing signature, but the application is signed with a fixed identity. An older engine logged the same. The window's program is started by another application bundle, which may be the one that macOS asks about. Not checked
+- test: a notification from a window of the installed application appears, or the log names the real reason
+
+### `drawer-slide-tab-bar-rebuild`
+
+- side: gui
+- state: proposed
+- needs: a recording of a command drawer that opens or closes in a window with many tabs, with a frame that waited for the tab bar
+- why: a rebuild of the tab bar runs on the main thread, where the drawer's slide is drawn too. In a window with 145 to 174 tabs the log has 2,432 slow events with a rebuild; it took 34 ms in the median, 57 ms in one of ten and at most 233 ms, so one that falls into a slide costs two frames or more. Nearly all came from `SetRightStatus`, an `Apply` and other notifications, a third each, not from the drawer itself
+- test: a slide with a rebuild due in it draws its frames on time, and the tab bar is right when it ends
 
 ### `mux-push-queue-bound`
 
