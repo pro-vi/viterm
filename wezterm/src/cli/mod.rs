@@ -183,8 +183,7 @@ async fn run_cli_async(opts: &crate::Opt, cli: CliCommand) -> anyhow::Result<()>
     };
     let declared = named
         .as_ref()
-        .and_then(|config| config.unix_domains.as_deref())
-        .unwrap_or_default();
+        .and_then(|config| config.unix_domains.as_deref());
     let config = || match &named {
         Some(config) => Ok(config.clone()),
         None => crate::init_config(opts),

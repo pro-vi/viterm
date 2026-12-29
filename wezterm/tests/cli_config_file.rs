@@ -101,6 +101,12 @@ fn a_config_file_never_reaches_a_server_that_it_does_not_declare() {
     );
     assert!(list(&["--config-file", &default], home, &live, &[]).is_some());
 
+    // A file that says that there is no server means none, unlike one that says
+    // nothing about servers.
+    let empty = config("empty.lua", "return { unix_domains = {} }".to_string());
+    let said = list(&["--config-file", &empty], home, &live, &[]).expect("a refusal");
+    assert!(said.contains("declares no server"), "{said}");
+
     let broken = config("broken.lua", "return {".to_string());
     let said = list(&["--config-file", &broken], home, &live, &[]).expect("a refusal");
     assert!(said.contains(&broken), "{said}");
