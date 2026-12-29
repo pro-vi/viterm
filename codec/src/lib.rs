@@ -526,6 +526,27 @@ impl Pdu {
         }
     }
 
+    /// Whether this request only asks. A client introduces itself with
+    /// `SetClientId` before it asks anything, so that is one of them.
+    /// `GetTlsCreds` is not: it hands out access that is not limited.
+    pub fn only_reads(&self) -> bool {
+        matches!(
+            self,
+            Self::Ping(_)
+                | Self::GetCodecVersion(_)
+                | Self::SetClientId(_)
+                | Self::GetClientList(_)
+                | Self::ListPanes(_)
+                | Self::ListWindowNames(_)
+                | Self::GetPaneDirection(_)
+                | Self::GetPaneRenderableDimensions(_)
+                | Self::GetPaneRenderChanges(_)
+                | Self::GetLines(_)
+                | Self::GetImageCell(_)
+                | Self::SearchScrollbackRequest(_)
+        )
+    }
+
     pub fn stream_decode(buffer: &mut Vec<u8>) -> anyhow::Result<Option<DecodedPdu>> {
         let mut cursor = Cursor::new(buffer.as_slice());
         match Self::decode(&mut cursor) {

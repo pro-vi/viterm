@@ -196,8 +196,17 @@ fn maybe_push_pane_changes(
     Ok(())
 }
 
+/// What a connection may ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Full,
+    /// Only requests that change nothing; others are answered with an error.
+    ReadOnly,
+}
+
 pub struct SessionHandler {
     to_write_tx: PduSender,
+    access: Access,
     per_pane: HashMap<TabId, Arc<Mutex<PerPane>>>,
     client_id: Option<Arc<ClientId>>,
     proxy_client_id: Option<ClientId>,
@@ -216,10 +225,16 @@ impl SessionHandler {
     pub fn new(to_write_tx: PduSender) -> Self {
         Self {
             to_write_tx,
+            access: Access::Full,
             per_pane: HashMap::new(),
             client_id: None,
             proxy_client_id: None,
         }
+    }
+
+    pub fn with_access(mut self, access: Access) -> Self {
+        self.access = access;
+        self
     }
 
     pub(crate) fn per_pane(&mut self, pane_id: PaneId) -> Arc<Mutex<PerPane>> {
@@ -249,12 +264,6 @@ impl SessionHandler {
         let sender = self.to_write_tx.clone();
         let serial = decoded.serial;
 
-        if let Some(client_id) = &self.client_id {
-            if decoded.pdu.is_user_input() {
-                Mux::get().client_had_input(client_id);
-            }
-        }
-
         let send_response = move |result: anyhow::Result<Pdu>| {
             let pdu = match result {
                 Ok(pdu) => pdu,
@@ -265,6 +274,21 @@ impl SessionHandler {
             log::trace!("{} processing time {:?}", serial, start.elapsed());
             sender.send(DecodedPdu { pdu, serial }).ok();
         };
+
+        if self.access == Access::ReadOnly && !decoded.pdu.only_reads() {
+            send_response(Err(anyhow!(
+                "{} is refused: this socket answers questions, and \
+                 takes no request that changes something",
+                decoded.pdu.pdu_name()
+            )));
+            return;
+        }
+
+        if let Some(client_id) = &self.client_id {
+            if decoded.pdu.is_user_input() {
+                Mux::get().client_had_input(client_id);
+            }
+        }
 
         fn catch<F, SND>(f: F, send_response: SND)
         where
@@ -1166,4 +1190,44 @@ async fn move_pane(
         tab_id: tab.tab_id(),
         window_id,
     }))
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    #[test]
+    fn a_read_only_connection_gets_answers_and_no_changes() {
+        let sent = Arc::new(Mutex::new(vec![]));
+        let answers = Arc::clone(&sent);
+        let sender = PduSender::new(move |decoded| {
+            answers.lock().unwrap().push(decoded);
+            Ok(())
+        });
+        let mut handler = SessionHandler::new(sender).with_access(Access::ReadOnly);
+        // This thread has no Mux, so only a request that goes no further than
+        // the check is answered here.
+        handler.process_one(DecodedPdu {
+            serial: 1,
+            pdu: Pdu::KillPane(KillPane { pane_id: 42 }),
+        });
+        handler.process_one(DecodedPdu {
+            serial: 2,
+            pdu: Pdu::Ping(Ping {}),
+        });
+        let sent = sent.lock().unwrap();
+        match sent.as_slice() {
+            [DecodedPdu {
+                serial: 1,
+                pdu: Pdu::ErrorResponse(refusal),
+            }, DecodedPdu {
+                serial: 2,
+                pdu: Pdu::Pong(_),
+            }] => assert!(
+                refusal.reason.contains("KillPane is refused"),
+                "{refusal:?}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
 }

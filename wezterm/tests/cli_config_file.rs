@@ -94,6 +94,23 @@ fn a_config_file_never_reaches_a_server_that_it_does_not_declare() {
     assert_eq!(list(&with_file, home, &own, &[&live]), None);
     assert_eq!(list(&with_file, home, &second, &[&live]), None);
 
+    // Without the option, a domain has no control socket.
+    let control = Server::new(home, "own.control");
+    assert!(list(&with_file, home, &control, &[&own, &live]).is_some());
+    // With it, that socket is as much the domain's own as the other one.
+    let separate = config(
+        "separate.lua",
+        format!(
+            "return {{ unix_domains = {{ {{ name = 'a', socket_path = {:?}, \
+             separate_control_socket = true }} }} }}",
+            own.path
+        ),
+    );
+    let with_file = ["--config-file", separate.as_str()];
+    assert_eq!(list(&with_file, home, &control, &[&own, &live]), None);
+    assert_eq!(list(&with_file, home, &own, &[&control, &live]), None);
+    assert!(list(&with_file, home, &live, &[&own, &control]).is_some());
+
     // The home folder of the test has no server at the default path.
     let default = config(
         "default.lua",

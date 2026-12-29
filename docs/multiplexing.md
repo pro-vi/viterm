@@ -137,9 +137,38 @@ config.unix_domains = {
     -- on the host NTFS volume.
 
     -- skip_permissions_check = false,
+
+    -- If true, take changes on a second socket only; see below.
+
+    -- separate_control_socket = false,
   },
 }
 ```
+
+{{since('nightly')}}
+
+Programs in a pane inherit the path to the server's socket in the
+`WEZTERM_UNIX_SOCKET` environment variable, so any of them can use
+[`wezterm cli`](cli/cli/index.md) to close other panes or type into them. With
+`separate_control_socket = true` the server listens on two sockets:
+
+* `socket_path`, the one that panes inherit, answers requests that only read,
+  such as those of `wezterm cli list` and `wezterm cli get-text`. It refuses
+  every other request with an error.
+* `socket_path` with `.control` appended takes every request. `wezterm connect`
+  uses it. A command that changes something has to name it:
+
+```console
+$ WEZTERM_UNIX_SOCKET="$WEZTERM_UNIX_SOCKET.control" wezterm cli kill-pane --pane-id 3
+```
+
+This keeps a script from changing the terminal by accident. It is not a
+security boundary: both sockets belong to the same user. Set the option for the
+server and for the windows that connect to it, and restart the server.
+A window on another host has to name the control socket of this one: in a
+`proxy_command` that runs `wezterm cli proxy` here, or in the
+`override_proxy_command` of an SSH domain. `wezterm cli tlscreds`, which a TLS
+domain with `bootstrap_via_ssh` runs, is refused on `socket_path`.
 
 {{since('20220101-133340-7edc5b5a')}}
 
