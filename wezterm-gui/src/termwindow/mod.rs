@@ -81,6 +81,8 @@ pub mod paneselect;
 mod prevcursor;
 pub mod render;
 pub mod resize;
+#[cfg(target_os = "macos")]
+mod secure_input;
 mod selection;
 pub mod spawn;
 pub mod webgpu;
@@ -370,6 +372,8 @@ pub struct TermWindow {
     os_parameters: Option<parameters::Parameters>,
     /// When we most recently received keyboard focus
     pub focused: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    secure_input_timer_pending: bool,
     fonts: Rc<FontConfiguration>,
     /// Window dimensions and dpi
     pub dimensions: Dimensions,
@@ -698,6 +702,8 @@ impl TermWindow {
             config_overrides: wezterm_dynamic::Value::default(),
             palette: None,
             focused: None,
+            #[cfg(target_os = "macos")]
+            secure_input_timer_pending: false,
             mux_window_id,
             mux_window_id_for_subscriptions: Arc::new(Mutex::new(mux_window_id)),
             mux_subscription_dead: Arc::new(AtomicBool::new(false)),
@@ -832,6 +838,8 @@ impl TermWindow {
                 if let Err(err) = tw.dispatch_window_event(event, window) {
                     log::error!("dispatch_window_event: {:#}", err);
                 }
+                #[cfg(target_os = "macos")]
+                tw.update_secure_input(window);
             },
         )
         .await?;
@@ -908,6 +916,7 @@ impl TermWindow {
         log::debug!("{event:?}");
         match event {
             WindowEvent::Destroyed => {
+                self.focused = None;
                 // Ensure that we cancel any overlays we had running, so
                 // that the mux can empty out, otherwise the mux keeps
                 // the TermWindow alive via the frontend even though
@@ -1743,6 +1752,13 @@ impl TermWindow {
             }
         };
         self.config = config.clone();
+        // Drop the reference before rebuilding fonts and the render state.
+        #[cfg(target_os = "macos")]
+        if !config.detect_password_input {
+            if let Some(window) = &self.window {
+                window.set_secure_input(false);
+            }
+        }
         self.palette.take();
 
         let mux = Mux::get();
@@ -3626,6 +3642,8 @@ impl Drop for TermWindow {
         self.mux_subscription_dead.store(true, Ordering::Relaxed);
         self.clear_all_overlays();
         if let Some(window) = self.window.take() {
+            #[cfg(target_os = "macos")]
+            window.set_secure_input(false);
             if let Some(fe) = try_front_end() {
                 fe.forget_known_window(&window);
             }

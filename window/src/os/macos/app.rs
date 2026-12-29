@@ -15,6 +15,12 @@ use objc::*;
 
 const CLS_NAME: &str = "WezTermAppDelegate";
 
+extern "C" fn application_will_resign_active(_self: &Object, _sel: Sel, _notif: id) {
+    if let Some(conn) = Connection::get() {
+        conn.release_secure_input();
+    }
+}
+
 extern "C" fn application_should_terminate(
     _self: &mut Object,
     _sel: Sel,
@@ -150,6 +156,10 @@ fn get_class() -> &'static Class {
         cls.add_ivar::<BOOL>("launched");
 
         unsafe {
+            cls.add_method(
+                sel!(applicationWillResignActive:),
+                application_will_resign_active as extern "C" fn(&Object, Sel, id),
+            );
             cls.add_method(
                 sel!(applicationShouldTerminate:),
                 application_should_terminate as extern "C" fn(&mut Object, Sel, *mut Object) -> u64,

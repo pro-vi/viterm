@@ -178,6 +178,12 @@ pub trait Pane: Downcast + Send + Sync {
 
     fn get_current_seqno(&self) -> SequenceNo;
 
+    /// Whether terminal echo is disabled for canonical input, if this
+    /// pane can observe it. Drawing never needs the other pane metadata.
+    fn password_input(&self) -> Option<bool> {
+        None
+    }
+
     /// Returns misc metadata that is pane-specific
     fn get_metadata(&self) -> Value {
         Value::Null

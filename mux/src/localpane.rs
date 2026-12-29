@@ -141,25 +141,34 @@ impl Pane for LocalPane {
         self.pane_id
     }
 
-    fn get_metadata(&self) -> Value {
-        #[allow(unused_mut)]
-        let mut map: BTreeMap<Value, Value> = BTreeMap::new();
+    #[cfg(unix)]
+    fn password_input(&self) -> Option<bool> {
+        use nix::sys::termios::LocalFlags;
+        // A pane can remain on screen after its program exits. Its last
+        // termios settings no longer describe an input recipient.
+        match &*self.process.try_lock()? {
+            ProcessState::Running {
+                killed: false,
+                child_waiter,
+                ..
+            } if child_waiter.is_empty() => {}
+            _ => return None,
+        }
+        let tio = self.pty.lock().get_termios()?;
+        Some(
+            !tio.local_flags.contains(LocalFlags::ECHO)
+                && tio.local_flags.contains(LocalFlags::ICANON),
+        )
+    }
 
-        #[cfg(unix)]
-        if let Some(tio) = self.pty.lock().get_termios() {
-            use nix::sys::termios::LocalFlags;
-            // Detect whether we might be in password input mode.
-            // If local echo is disabled and canonical input mode
-            // is enabled, then we assume that we're in some kind
-            // of password-entry mode.
-            let pw_input = !tio.local_flags.contains(LocalFlags::ECHO)
-                && tio.local_flags.contains(LocalFlags::ICANON);
+    fn get_metadata(&self) -> Value {
+        let mut map: BTreeMap<Value, Value> = BTreeMap::new();
+        if let Some(input) = self.password_input() {
             map.insert(
                 Value::String("password_input".to_string()),
-                Value::Bool(pw_input),
+                Value::Bool(input),
             );
         }
-
         Value::Object(map.into())
     }
 

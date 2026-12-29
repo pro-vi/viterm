@@ -809,6 +809,10 @@ fn notify_on_panic() {
 }
 
 fn terminate_with_error_message(err: &str) -> ! {
+    #[cfg(target_os = "macos")]
+    if let Some(conn) = Connection::get() {
+        conn.shutdown_secure_input();
+    }
     log::error!("{}; terminating", err);
     fatal_toast_notification("Wezterm Error", &err);
     std::process::exit(1);
