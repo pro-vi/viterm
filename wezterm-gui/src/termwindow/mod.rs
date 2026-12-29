@@ -91,7 +91,6 @@ pub mod render;
 pub mod resize;
 #[cfg(target_os = "macos")]
 pub(crate) mod scene;
-#[cfg(target_os = "macos")]
 mod secure_input;
 mod selection;
 pub mod shadertoy;
@@ -442,6 +441,7 @@ pub struct TermWindow {
     os_parameters: Option<parameters::Parameters>,
     /// When we most recently received keyboard focus
     pub focused: Option<Instant>,
+    password_input_client: Option<std::sync::Weak<dyn Pane>>,
     #[cfg(target_os = "macos")]
     secure_input_timer_pending: bool,
     fonts: Rc<FontConfiguration>,
@@ -751,6 +751,7 @@ impl TermWindow {
             config_overrides: wezterm_dynamic::Value::default(),
             palette: None,
             focused: None,
+            password_input_client: None,
             #[cfg(target_os = "macos")]
             secure_input_timer_pending: false,
             mux_window_id,
@@ -1020,8 +1021,7 @@ impl TermWindow {
                 if let Err(err) = tw.dispatch_window_event(event, window) {
                     log::error!("dispatch_window_event: {:#}", err);
                 }
-                #[cfg(target_os = "macos")]
-                tw.update_secure_input(window);
+                tw.update_password_input(window);
             },
         )
         .await?;
@@ -4430,6 +4430,28 @@ impl TermWindow {
         self.pane_state(pane.pane_id()).viewport = None;
     }
 
+    fn update_password_input_client(&mut self, pane: Option<&Arc<dyn Pane>>) {
+        use wezterm_client::pane::ClientPane;
+        let previous = self
+            .password_input_client
+            .as_ref()
+            .and_then(|p| p.upgrade());
+        let current = pane.filter(|p| p.is::<ClientPane>());
+        if previous.as_ref().map(|p| p.pane_id()) == current.map(|p| p.pane_id()) {
+            return;
+        }
+        if let Some(client) = previous
+            .as_ref()
+            .and_then(|p| p.downcast_ref::<ClientPane>())
+        {
+            client.set_password_input_focus(false);
+        }
+        self.password_input_client = current.map(Arc::downgrade);
+        if let Some(client) = current.and_then(|p| p.downcast_ref::<ClientPane>()) {
+            client.set_password_input_focus(true);
+        }
+    }
+
     fn get_active_pane_no_overlay(&self) -> Option<Arc<dyn Pane>> {
         let mux = Mux::get();
         mux.get_active_tab_for_window(self.mux_window_id)
@@ -4723,6 +4745,8 @@ impl TermWindow {
 
 impl Drop for TermWindow {
     fn drop(&mut self) {
+        self.focused = None;
+        self.update_password_input_client(None);
         // Mark the mux subscription as dead.
         // (will actually unsubscribe on the next notif from mux)
         self.mux_subscription_dead.store(true, Ordering::Relaxed);

@@ -75,6 +75,7 @@ pub struct ClientInner {
     /// made here; the order is read again once every move is queued.
     tab_order_skipped: Mutex<bool>,
     pub focused_remote_pane_id: Mutex<Option<PaneId>>,
+    pub(crate) password_input: parking_lot::Mutex<crate::pane::password::PasswordInput>,
     pub(crate) images:
         Mutex<lru::LruCache<([u8; 32], Option<u32>), Arc<termwiz::image::ImageData>>>,
 }
@@ -506,6 +507,7 @@ impl ClientInner {
             tab_moves: Mutex::new(TabMoves::default()),
             tab_order_skipped: Mutex::new(false),
             focused_remote_pane_id: Mutex::new(None),
+            password_input: Default::default(),
             images: Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(128).unwrap(),
             )),
@@ -871,7 +873,8 @@ impl ClientDomain {
         let inner = Self::get_client_inner_for_domain(domain_id)?;
         // The server may have been replaced while the connection was down.
         inner.set_tab_order_support(TabOrderSupport::Unknown);
-        Self::sync_with_server(inner).await?;
+        Self::sync_with_server(Arc::clone(&inner)).await?;
+        crate::pane::password::reconnected(&inner);
 
         ui.close();
         Ok(())

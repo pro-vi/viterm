@@ -842,6 +842,18 @@ impl SessionHandler {
                 .detach();
             }
 
+            Pdu::GetPanePasswordInput(GetPanePasswordInput { pane_id }) => {
+                spawn_into_main_thread(async move {
+                    let password_input = Mux::get()
+                        .get_pane(pane_id)
+                        .and_then(|pane| pane.password_input());
+                    send_response(Ok(Pdu::GetPanePasswordInputResponse(
+                        GetPanePasswordInputResponse { password_input },
+                    )));
+                })
+                .detach();
+            }
+
             Pdu::GetPaneRenderableDimensions(GetPaneRenderableDimensions { pane_id }) => {
                 spawn_into_main_thread(async move {
                     catch(
@@ -1162,6 +1174,7 @@ impl SessionHandler {
             | Pdu::GetImageCellResponse { .. }
             | Pdu::MovePaneToNewTabResponse { .. }
             | Pdu::TabAddedToWindow { .. }
+            | Pdu::GetPanePasswordInputResponse { .. }
             | Pdu::GetPaneRenderableDimensionsResponse { .. }
             | Pdu::ErrorResponse { .. } => {
                 send_response(Err(anyhow!("expected a request, got {:?}", decoded.pdu)))

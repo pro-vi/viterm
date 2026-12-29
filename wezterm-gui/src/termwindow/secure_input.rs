@@ -1,8 +1,6 @@
-use super::{TermWindow, TermWindowNotif};
-use smol::Timer;
+use super::TermWindow;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use window::{Window, WindowOps};
+use window::Window;
 
 #[derive(Clone, Copy)]
 struct InputTarget {
@@ -15,22 +13,29 @@ struct InputTarget {
 }
 
 impl InputTarget {
-    fn wants_secure_input(self, password_input: impl FnOnce() -> Option<bool>) -> bool {
-        self.app_active
-            && self.key_window
-            && self.focused
-            && self.detect_password_input
-            && !self.modal
-            && self.pane_receives_keys
-            && password_input() == Some(true)
+    fn recipient<T>(self, pane: Option<T>) -> Option<T> {
+        pane.filter(|_| {
+            self.app_active
+                && self.key_window
+                && self.focused
+                && self.detect_password_input
+                && !self.modal
+                && self.pane_receives_keys
+        })
     }
 }
 
 impl TermWindow {
     /// Recompute after dispatch, including assignments that opened an
     /// overlay or changed tabs, and notifications from the mux.
-    pub(crate) fn update_secure_input(&mut self, window: &Window) {
+    pub(crate) fn update_password_input(&mut self, window: &Window) {
+        #[cfg(target_os = "macos")]
         let (app_active, key_window) = window.keyboard_focus();
+        #[cfg(not(target_os = "macos"))]
+        let (app_active, key_window) = {
+            let _ = window;
+            (true, true)
+        };
         let pane = self.get_active_pane_no_overlay();
         // Copy mode can have the same pane id as the pane it covers.
         let pane_receives_keys = pane.as_ref().is_some_and(|pane| {
@@ -45,8 +50,20 @@ impl TermWindow {
             modal: self.get_modal().is_some(),
             pane_receives_keys,
         };
-        let wanted = target.wants_secure_input(|| pane?.password_input());
-        let held = window.set_secure_input(wanted);
+        let recipient = target.recipient(pane);
+        self.update_password_input_client(recipient.as_ref());
+        #[cfg(target_os = "macos")]
+        self.update_secure_input(window, recipient.and_then(|pane| pane.password_input()));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn update_secure_input(&mut self, window: &Window, password_input: Option<bool>) {
+        use super::TermWindowNotif;
+        use smol::Timer;
+        use std::time::{Duration, Instant};
+        use window::WindowOps;
+
+        let held = window.set_secure_input(password_input == Some(true));
 
         // readpassphrase can print its final newline before restoring
         // echo. There may be no further output to tell us to release.
@@ -79,9 +96,9 @@ mod tests {
             modal: false,
             pane_receives_keys: true,
         };
-        assert!(target.wants_secure_input(|| Some(true)));
-        assert!(!target.wants_secure_input(|| Some(false)));
-        assert!(!target.wants_secure_input(|| None));
+        assert_eq!(target.recipient(Some(true)), Some(true));
+        assert_eq!(target.recipient(Some(false)), Some(false));
+        assert_eq!(target.recipient(None::<bool>), None);
         for blocked in [
             InputTarget {
                 app_active: false,
@@ -108,7 +125,7 @@ mod tests {
                 ..target
             },
         ] {
-            assert!(!blocked.wants_secure_input(|| Some(true)));
+            assert_eq!(blocked.recipient(Some(true)), None);
         }
     }
 }

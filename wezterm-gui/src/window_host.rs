@@ -726,7 +726,7 @@ fn deliver_inputs(
     }
     // A deferred shortcut can change the keyboard recipient outside
     // the dispatch of the original window event.
-    term.update_secure_input(window);
+    term.update_password_input(window);
 }
 
 impl Pointer {

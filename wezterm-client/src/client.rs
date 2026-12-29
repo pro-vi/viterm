@@ -524,6 +524,7 @@ impl InputReceipts {
                     | Pdu::GetLines(_)
                     | Pdu::GetImageCell(_)
                     | Pdu::GetPaneRenderableDimensions(_)
+                    | Pdu::GetPanePasswordInput(_)
                     | Pdu::GetPaneRenderChanges(_)
                     | Pdu::GetPaneDirection(_)
                     | Pdu::ListPanes(_)
@@ -1965,6 +1966,7 @@ fn reads_and_sibling_input_can_pass_a_stalled_write() {
             lines: vec![1..4],
         })
     };
+    let password = || Pdu::GetPanePasswordInput(GetPanePasswordInput { pane_id: 2 });
     let focus = || Pdu::SetFocusedPane(SetFocusedPane { pane_id: 2 });
     for pdu in [
         raw(1),
@@ -1973,6 +1975,7 @@ fn reads_and_sibling_input_can_pass_a_stalled_write() {
         lines(),
         raw(2),
         Pdu::Ping(Ping {}),
+        password(),
         focus(),
     ] {
         let (promise, _) = bounded(1);
@@ -1994,10 +1997,11 @@ fn reads_and_sibling_input_can_pass_a_stalled_write() {
     assert_eq!(next(3), Some(lines()));
     assert_eq!(next(4), Some(raw(2)));
     assert_eq!(next(5), Some(Pdu::Ping(Ping {})));
-    assert!(next(6).is_none());
+    assert_eq!(next(6), Some(password()));
+    assert!(next(7).is_none());
     inputs.received(1);
-    assert_eq!(next(6), Some(raw(1)));
-    assert_eq!(next(7), Some(focus()));
+    assert_eq!(next(7), Some(raw(1)));
+    assert_eq!(next(8), Some(focus()));
 }
 
 #[test]
