@@ -1,28 +1,54 @@
+use crate::sessionhandler::Access;
 use anyhow::{anyhow, Context as _};
 use config::{create_user_owned_dirs, UnixDomain};
 use promise::spawn::spawn_into_main_thread;
+use std::path::Path;
 use wezterm_uds::UnixListener;
 
 pub struct LocalListener {
     listener: UnixListener,
+    access: Access,
 }
 
 impl LocalListener {
-    pub fn new(listener: UnixListener) -> Self {
-        Self { listener }
+    pub fn new(listener: UnixListener, access: Access) -> Self {
+        Self { listener, access }
     }
 
+    /// The listener that takes every request.
     pub fn with_domain(unix_dom: &UnixDomain) -> anyhow::Result<Self> {
-        let listener = safely_create_sock_path(unix_dom)?;
-        Ok(Self::new(listener))
+        let path = unix_dom.full_access_socket_path();
+        let listener = safely_create_sock_path(&path, unix_dom.skip_permissions_check)?;
+        Ok(Self::new(listener, Access::Full))
+    }
+
+    /// The listeners of a server for `unix_dom`. The one that takes every
+    /// request is made first, so whoever finds `socket_path` finds both.
+    pub fn for_server(unix_dom: &UnixDomain) -> anyhow::Result<Vec<Self>> {
+        let mut listeners = vec![Self::with_domain(unix_dom)?];
+        if unix_dom.separate_control_socket {
+            let path = unix_dom.socket_path();
+            let listener = safely_create_sock_path(&path, unix_dom.skip_permissions_check)?;
+            listeners.push(Self::new(listener, Access::ReadOnly));
+        } else {
+            #[cfg(unix)]
+            {
+                let left = unix_dom.control_socket_path();
+                if let Err(err) = remove_stale_socket(&left) {
+                    log::warn!("cannot remove {}: {err:#}", left.display());
+                }
+            }
+        }
+        Ok(listeners)
     }
 
     pub fn run(&mut self) {
+        let access = self.access;
         for stream in self.listener.incoming() {
             match stream {
                 Ok(stream) => {
                     spawn_into_main_thread(async move {
-                        crate::dispatch::process(stream).await.map_err(|e| {
+                        crate::dispatch::process(stream, access).await.map_err(|e| {
                             log::error!("{:#}", e);
                             e
                         })
@@ -42,8 +68,10 @@ impl LocalListener {
 /// we need to be sure that the directory that we create it in
 /// is owned by the user and has appropriate file permissions
 /// that prevent other users from manipulating its contents.
-fn safely_create_sock_path(unix_dom: &UnixDomain) -> anyhow::Result<UnixListener> {
-    let sock_path = &unix_dom.socket_path();
+fn safely_create_sock_path(
+    sock_path: &Path,
+    skip_permissions_check: bool,
+) -> anyhow::Result<UnixListener> {
     log::trace!("setting up {}", sock_path.display());
 
     let sock_dir = sock_path
@@ -57,7 +85,7 @@ fn safely_create_sock_path(unix_dom: &UnixDomain) -> anyhow::Result<UnixListener
         use config::running_under_wsl;
         use std::os::unix::fs::PermissionsExt;
 
-        if !running_under_wsl() && !unix_dom.skip_permissions_check {
+        if !running_under_wsl() && !skip_permissions_check {
             // Let's be sure that the ownership looks sane
             let meta = sock_dir.symlink_metadata()?;
 
@@ -105,6 +133,23 @@ fn safely_create_sock_path(unix_dom: &UnixDomain) -> anyhow::Result<UnixListener
     Ok(listener)
 }
 
+/// Removes a control socket that nothing listens on. A script takes that socket
+/// if its file is there, so a server without one must not leave the file of an
+/// earlier server in place.
+#[cfg(unix)]
+fn remove_stale_socket(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+
+    match path.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_socket() && !is_listening(path)? => {
+            std::fs::remove_file(path)?
+        }
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Whether something accepts connections on the socket at `path`.
 /// An error means the probe could not be made at all, in which case
 /// binding the path would fail too.
@@ -115,7 +160,7 @@ fn safely_create_sock_path(unix_dom: &UnixDomain) -> anyhow::Result<UnixListener
 /// listens on, so there a server with a full backlog is taken for a stale
 /// socket and replaced.
 #[cfg(unix)]
-fn is_listening(path: &std::path::Path) -> std::io::Result<bool> {
+fn is_listening(path: &Path) -> std::io::Result<bool> {
     use socket2::{Domain, SockAddr, Socket, Type};
 
     let addr = SockAddr::unix(path)?;
@@ -137,14 +182,10 @@ mod test {
     #[test]
     fn a_second_server_leaves_a_live_socket_alone() {
         let dir = tempfile::tempdir().unwrap();
-        let dom = UnixDomain {
-            socket_path: Some(dir.path().join("sock")),
-            ..UnixDomain::default()
-        };
-        let path = dom.socket_path();
+        let path = dir.path().join("sock");
 
-        let first = safely_create_sock_path(&dom).unwrap();
-        let err = safely_create_sock_path(&dom)
+        let first = safely_create_sock_path(&path, false).unwrap();
+        let err = safely_create_sock_path(&path, false)
             .err()
             .expect("a second server took the path");
         assert!(err.to_string().contains("in use"), "{err:#}");
@@ -157,6 +198,44 @@ mod test {
         // replaced.
         drop(first);
         assert!(path.exists());
-        let _second = safely_create_sock_path(&dom).unwrap();
+        let _second = safely_create_sock_path(&path, false).unwrap();
+    }
+
+    #[test]
+    fn a_control_socket_file_means_that_the_server_has_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = UnixDomain {
+            socket_path: Some(dir.path().join("sock")),
+            ..UnixDomain::default()
+        };
+        let separate = UnixDomain {
+            separate_control_socket: true,
+            ..shared.clone()
+        };
+        let control = shared.control_socket_path();
+
+        let listeners = LocalListener::for_server(&separate).unwrap();
+        let access: Vec<_> = listeners.iter().map(|l| l.access).collect();
+        assert_eq!(access, [Access::Full, Access::ReadOnly]);
+        assert!(control.exists() && shared.socket_path().exists());
+
+        // The server ends, and the next one has no control socket.
+        drop(listeners);
+        assert!(control.exists());
+        let listeners = LocalListener::for_server(&shared).unwrap();
+        let access: Vec<_> = listeners.iter().map(|l| l.access).collect();
+        assert_eq!(access, [Access::Full]);
+        assert!(shared.socket_path().exists() && !control.exists());
+        drop(listeners);
+
+        // A socket that something listens on stays, and so does another file.
+        let other = UnixListener::bind(&control).unwrap();
+        drop(LocalListener::for_server(&shared).unwrap());
+        assert!(control.exists());
+        drop(other);
+        std::fs::remove_file(&control).unwrap();
+        std::fs::write(&control, "").unwrap();
+        drop(LocalListener::for_server(&shared).unwrap());
+        assert!(control.exists());
     }
 }

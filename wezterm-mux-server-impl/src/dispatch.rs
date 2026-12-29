@@ -1,4 +1,4 @@
-use crate::sessionhandler::{PduSender, SessionHandler};
+use crate::sessionhandler::{Access, PduSender, SessionHandler};
 use anyhow::Context;
 use async_ossl::AsyncSslStream;
 use codec::{DecodedPdu, Pdu};
@@ -52,7 +52,7 @@ fn enqueue_notification(
     tx.try_send(Item::Notif(notification)).is_ok()
 }
 
-pub async fn process<T>(stream: T) -> anyhow::Result<()>
+pub async fn process<T>(stream: T, access: Access) -> anyhow::Result<()>
 where
     T: 'static,
     T: std::io::Read,
@@ -62,10 +62,10 @@ where
     T: async_io::IoSafe,
 {
     let stream = smol::Async::new(stream)?;
-    process_async(stream).await
+    process_async(stream, access).await
 }
 
-pub async fn process_async<T>(stream: Async<T>) -> anyhow::Result<()>
+pub async fn process_async<T>(stream: Async<T>, access: Access) -> anyhow::Result<()>
 where
     T: 'static,
     T: std::io::Read,
@@ -87,7 +87,7 @@ where
                 .map_err(|e| anyhow::anyhow!("{:?}", e))
         }
     });
-    let mut handler = SessionHandler::new(pdu_sender);
+    let mut handler = SessionHandler::new(pdu_sender).with_access(access);
     let render_subscribed = handler.render_subscription();
 
     {

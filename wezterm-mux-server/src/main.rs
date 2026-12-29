@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use wezterm_gui_subcommands::*;
+use wezterm_mux_server_impl::local::LocalListener;
 use wezterm_mux_server_impl::update_mux_domains_for_server;
 
 mod daemonize;
@@ -371,10 +372,11 @@ pub fn spawn_listener() -> anyhow::Result<()> {
         if !listening.insert(sock_path) {
             continue;
         }
-        let mut listener = wezterm_mux_server_impl::local::LocalListener::with_domain(unix_dom)?;
-        thread::spawn(move || {
-            listener.run();
-        });
+        for mut listener in LocalListener::for_server(unix_dom)? {
+            thread::spawn(move || {
+                listener.run();
+            });
+        }
     }
 
     for tls_server in &config.tls_servers {

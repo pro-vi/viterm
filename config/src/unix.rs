@@ -16,6 +16,13 @@ pub struct UnixDomain {
     /// value will be computed.
     pub socket_path: Option<PathBuf>,
 
+    /// If true, the server only answers questions on `socket_path`, which its
+    /// panes inherit, and refuses a request that would change something. It
+    /// takes changes on a second socket, `control_socket_path`, which a
+    /// window that connects to this domain uses.
+    #[dynamic(default)]
+    pub separate_control_socket: bool,
+
     /// If true, connect to this domain automatically at startup
     #[dynamic(default)]
     pub connect_automatically: bool,
@@ -69,6 +76,7 @@ impl Default for UnixDomain {
         Self {
             name: String::new(),
             socket_path: None,
+            separate_control_socket: false,
             connect_automatically: false,
             no_serve_automatically: false,
             serve_command: None,
@@ -96,11 +104,28 @@ impl UnixDomain {
             .unwrap_or_else(|| RUNTIME_DIR.join("sock"))
     }
 
+    /// Where a server with `separate_control_socket` takes changes. A script
+    /// can find it without the config, so the rule is fixed.
+    pub fn control_socket_path(&self) -> PathBuf {
+        let mut path = self.socket_path().into_os_string();
+        path.push(".control");
+        path.into()
+    }
+
+    /// The socket that takes every request.
+    pub fn full_access_socket_path(&self) -> PathBuf {
+        if self.separate_control_socket {
+            self.control_socket_path()
+        } else {
+            self.socket_path()
+        }
+    }
+
     pub fn target(&self) -> UnixTarget {
         if let Some(proxy) = &self.proxy_command {
             UnixTarget::Proxy(proxy.clone())
         } else {
-            UnixTarget::Socket(self.socket_path())
+            UnixTarget::Socket(self.full_access_socket_path())
         }
     }
 

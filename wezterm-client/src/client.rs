@@ -1663,7 +1663,7 @@ impl Client {
                 }
 
                 let config = configuration();
-                Ok(config
+                let domain = config
                     .unix_domains()
                     .first()
                     .ok_or_else(|| {
@@ -1672,23 +1672,32 @@ impl Client {
                              is not set in the environment"
                         )
                     })?
-                    .clone())
+                    .clone();
+                // A command that changes something has to name the control socket.
+                Ok(config::UnixDomain {
+                    separate_control_socket: false,
+                    ..domain
+                })
             }
         }
     }
 
     fn check_declared(path: &Path, declared: &[UnixDomain]) -> anyhow::Result<()> {
         let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let targets = || declared.iter().map(UnixDomain::target);
-        if declared.is_empty()
-            || targets().any(|t| matches!(t, UnixTarget::Socket(s) if real(&s) == real(path)))
-        {
+        let serves = |dom: &UnixDomain| {
+            dom.proxy_command.is_none()
+                && [dom.socket_path(), dom.full_access_socket_path()]
+                    .iter()
+                    .any(|socket| real(socket) == real(path))
+        };
+        if declared.is_empty() || declared.iter().any(serves) {
             return Ok(());
         }
-        let named = targets()
-            .map(|target| match target {
-                UnixTarget::Socket(path) => path.display().to_string(),
-                UnixTarget::Proxy(command) => command.join(" "),
+        let named = declared
+            .iter()
+            .map(|dom| match &dom.proxy_command {
+                Some(command) => command.join(" "),
+                None => dom.socket_path().display().to_string(),
             })
             .collect::<Vec<_>>()
             .join(", ");
