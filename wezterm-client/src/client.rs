@@ -1633,13 +1633,14 @@ impl Client {
         self.local_domain_id
     }
 
-    /// `declared` holds the domains of a config file that the caller named, or
-    /// is empty. The caller means one of those servers, so another one, found in
-    /// the environment or by looking for a window, is refused.
+    /// `declared` holds the domains that a config file which the caller named
+    /// sets, or None if there is no such file or it sets none. The caller means
+    /// one of those servers, so another one, found in the environment or by
+    /// looking for a window, is refused; with an empty list, every one is.
     fn compute_unix_domain(
         prefer_mux: bool,
         class_name: &str,
-        declared: &[UnixDomain],
+        declared: Option<&[UnixDomain]>,
     ) -> anyhow::Result<config::UnixDomain> {
         match std::env::var_os("WEZTERM_UNIX_SOCKET") {
             Some(path) if !path.is_empty() => {
@@ -1682,7 +1683,10 @@ impl Client {
         }
     }
 
-    fn check_declared(path: &Path, declared: &[UnixDomain]) -> anyhow::Result<()> {
+    fn check_declared(path: &Path, declared: Option<&[UnixDomain]>) -> anyhow::Result<()> {
+        let Some(declared) = declared else {
+            return Ok(());
+        };
         let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let serves = |dom: &UnixDomain| {
             dom.proxy_command.is_none()
@@ -1690,7 +1694,7 @@ impl Client {
                     .iter()
                     .any(|socket| real(socket) == real(path))
         };
-        if declared.is_empty() || declared.iter().any(serves) {
+        if declared.iter().any(serves) {
             return Ok(());
         }
         let named = declared
@@ -1701,10 +1705,18 @@ impl Client {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let (named, advice) = if named.is_empty() {
+            ("no server", "Use")
+        } else {
+            (
+                named.as_str(),
+                "Set WEZTERM_UNIX_SOCKET to the socket that you mean, or use",
+            )
+        };
         bail!(
             "refusing to connect to {}: the config file given with \
-             --config-file declares {named}. Set WEZTERM_UNIX_SOCKET to the \
-             socket that you mean, or use --skip-config in place of the file",
+             --config-file declares {named}. {advice} --skip-config in place \
+             of the file",
             path.display()
         );
     }
@@ -1715,7 +1727,7 @@ impl Client {
         no_auto_start: bool,
         prefer_mux: bool,
         class_name: &str,
-        declared: &[UnixDomain],
+        declared: Option<&[UnixDomain]>,
     ) -> anyhow::Result<Self> {
         let unix_dom = Self::compute_unix_domain(prefer_mux, class_name, declared)?;
         Self::new_unix_domain(None, &unix_dom, initial, ui, no_auto_start)
