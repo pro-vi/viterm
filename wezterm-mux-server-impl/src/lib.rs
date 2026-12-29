@@ -12,7 +12,7 @@ pub mod sessionhandler;
 
 fn client_domains(config: &config::ConfigHandle) -> Vec<ClientDomainConfig> {
     let mut domains = vec![];
-    for unix_dom in &config.unix_domains {
+    for unix_dom in config.unix_domains() {
         domains.push(ClientDomainConfig::Unix(unix_dom.clone()));
     }
 

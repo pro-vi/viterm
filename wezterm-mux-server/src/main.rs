@@ -310,7 +310,7 @@ mod ossl;
 pub fn spawn_listener() -> anyhow::Result<()> {
     let config = configuration();
     let mut listening = std::collections::HashSet::new();
-    for unix_dom in &config.unix_domains {
+    for unix_dom in &config.unix_domains() {
         let sock_path = unix_dom.socket_path();
         std::env::set_var("WEZTERM_UNIX_SOCKET", &sock_path);
         // Domains that name the same socket share its listener; a second

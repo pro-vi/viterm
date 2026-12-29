@@ -1219,18 +1219,27 @@ impl Client {
         self.local_domain_id
     }
 
+    /// `declared` holds the domains of a config file that the caller named, or
+    /// is empty. The caller means one of those servers, so another one, found in
+    /// the environment or by looking for a window, is refused.
     fn compute_unix_domain(
         prefer_mux: bool,
         class_name: &str,
+        declared: &[UnixDomain],
     ) -> anyhow::Result<config::UnixDomain> {
         match std::env::var_os("WEZTERM_UNIX_SOCKET") {
-            Some(path) if !path.is_empty() => Ok(config::UnixDomain {
-                socket_path: Some(path.into()),
-                ..Default::default()
-            }),
+            Some(path) if !path.is_empty() => {
+                let path = PathBuf::from(path);
+                Self::check_declared(&path, declared)?;
+                Ok(config::UnixDomain {
+                    socket_path: Some(path),
+                    ..Default::default()
+                })
+            }
             Some(_) | None => {
                 if !prefer_mux {
                     if let Ok(gui) = crate::discovery::resolve_gui_sock_path(class_name) {
+                        Self::check_declared(&gui, declared)?;
                         return Ok(config::UnixDomain {
                             socket_path: Some(gui),
                             no_serve_automatically: true,
@@ -1241,7 +1250,7 @@ impl Client {
 
                 let config = configuration();
                 Ok(config
-                    .unix_domains
+                    .unix_domains()
                     .first()
                     .ok_or_else(|| {
                         anyhow!(
@@ -1254,14 +1263,38 @@ impl Client {
         }
     }
 
+    fn check_declared(path: &Path, declared: &[UnixDomain]) -> anyhow::Result<()> {
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let targets = || declared.iter().map(UnixDomain::target);
+        if declared.is_empty()
+            || targets().any(|t| matches!(t, UnixTarget::Socket(s) if real(&s) == real(path)))
+        {
+            return Ok(());
+        }
+        let named = targets()
+            .map(|target| match target {
+                UnixTarget::Socket(path) => path.display().to_string(),
+                UnixTarget::Proxy(command) => command.join(" "),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "refusing to connect to {}: the config file given with \
+             --config-file declares {named}. Set WEZTERM_UNIX_SOCKET to the \
+             socket that you mean, or use --skip-config in place of the file",
+            path.display()
+        );
+    }
+
     pub fn new_default_unix_domain(
         initial: bool,
         ui: &mut ConnectionUI,
         no_auto_start: bool,
         prefer_mux: bool,
         class_name: &str,
+        declared: &[UnixDomain],
     ) -> anyhow::Result<Self> {
-        let unix_dom = Self::compute_unix_domain(prefer_mux, class_name)?;
+        let unix_dom = Self::compute_unix_domain(prefer_mux, class_name, declared)?;
         Self::new_unix_domain(None, &unix_dom, initial, ui, no_auto_start)
     }
 
@@ -1381,6 +1414,12 @@ impl Client {
     rpc!(set_configured_palette_for_pane, SetPalette, UnitResponse);
     rpc!(set_tab_title, TabTitleChanged, UnitResponse);
     rpc!(set_window_title, WindowTitleChanged, UnitResponse);
+    rpc!(set_window_name, SetWindowName, UnitResponse);
+    rpc!(
+        list_window_names,
+        ListWindowNames = (),
+        ListWindowNamesResponse
+    );
     rpc!(rename_workspace, RenameWorkspace, UnitResponse);
     rpc!(erase_scrollback, EraseScrollbackRequest, UnitResponse);
     rpc!(
