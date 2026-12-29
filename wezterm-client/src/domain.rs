@@ -26,6 +26,7 @@ pub struct ClientInner {
     remote_to_local_tab: Mutex<HashMap<TabId, TabId>>,
     remote_to_local_pane: Mutex<HashMap<PaneId, PaneId>>,
     pub focused_remote_pane_id: Mutex<Option<PaneId>>,
+    pub(crate) password_input: parking_lot::Mutex<crate::pane::password::PasswordInput>,
 }
 
 impl ClientInner {
@@ -246,6 +247,7 @@ impl ClientInner {
             remote_to_local_tab: Mutex::new(HashMap::new()),
             remote_to_local_pane: Mutex::new(HashMap::new()),
             focused_remote_pane_id: Mutex::new(None),
+            password_input: Default::default(),
         }
     }
 }
@@ -467,6 +469,7 @@ impl ClientDomain {
         let inner = Self::get_client_inner_for_domain(domain_id)?;
 
         let panes = inner.client.list_panes().await?;
+        crate::pane::password::reconnected(&inner);
         Self::process_pane_list(inner, panes, None)?;
 
         ui.close();

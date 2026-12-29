@@ -503,6 +503,8 @@ pdu! {
     GetPaneDirection: 60,
     GetPaneDirectionResponse: 61,
     AdjustPaneSize: 62,
+    GetPanePasswordInput: 67,
+    GetPanePasswordInputResponse: 68,
 }
 
 impl Pdu {
@@ -894,6 +896,16 @@ pub struct GetPaneRenderChanges {
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct GetPanePasswordInput {
+    pub pane_id: PaneId,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct GetPanePasswordInputResponse {
+    pub password_input: Option<bool>,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
 pub struct GetPaneRenderableDimensions {
     pub pane_id: PaneId,
 }
@@ -1249,6 +1261,25 @@ mod test {
             },
             Pdu::decode(encoded.as_slice()).unwrap()
         );
+    }
+
+    #[test]
+    fn password_input_is_a_separate_query() {
+        let query = Pdu::GetPanePasswordInput(GetPanePasswordInput { pane_id: 42 });
+        assert!(!query.is_user_input());
+        let mut encoded = Vec::new();
+        query.encode(&mut encoded, 1).unwrap();
+        assert_eq!(encoded, [3, 1, 67, 42]);
+        assert_eq!(Pdu::decode(encoded.as_slice()).unwrap().pdu, query);
+
+        for password_input in [None, Some(false), Some(true)] {
+            let reply =
+                Pdu::GetPanePasswordInputResponse(GetPanePasswordInputResponse { password_input });
+            encoded.clear();
+            reply.encode(&mut encoded, 1).unwrap();
+            assert_eq!(encoded[2], 68);
+            assert_eq!(Pdu::decode(encoded.as_slice()).unwrap().pdu, reply);
+        }
     }
 
     #[test]

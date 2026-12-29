@@ -134,9 +134,16 @@ impl ClientPane {
         }
     }
 
+    /// Only the GUI knows when a modal or overlay receives keyboard input.
+    /// Mux focus events can also refer to panes in background windows.
+    pub fn set_password_input_focus(&self, focused: bool) {
+        super::password::focus(&self.client, self.local_pane_id, focused);
+    }
+
     pub async fn process_unilateral(&self, pdu: Pdu) -> anyhow::Result<()> {
         match pdu {
             Pdu::GetPaneRenderChangesResponse(mut delta) => {
+                super::password::output(&self.client, self.local_pane_id);
                 *self.mouse_grabbed.lock() = delta.mouse_grabbed;
 
                 let bonus_lines = std::mem::take(&mut delta.bonus_lines);
@@ -208,6 +215,7 @@ impl ClientPane {
             }
             Pdu::PaneRemoved(PaneRemoved { pane_id }) => {
                 log::trace!("remote pane {} has been removed", pane_id);
+                self.set_password_input_focus(false);
                 self.renderable.lock().inner.borrow_mut().dead = true;
                 let mux = Mux::get();
                 mux.prune_dead_windows();
@@ -256,6 +264,16 @@ impl ClientPane {
 impl Pane for ClientPane {
     fn pane_id(&self) -> PaneId {
         self.local_pane_id
+    }
+
+    fn password_input(&self) -> Option<bool> {
+        if self.is_dead() {
+            return None;
+        }
+        self.client
+            .password_input
+            .lock()
+            .value(self.local_pane_id, std::time::Instant::now())
     }
 
     fn get_metadata(&self) -> Value {

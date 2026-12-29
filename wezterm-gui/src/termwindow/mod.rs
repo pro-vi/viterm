@@ -370,6 +370,7 @@ pub struct TermWindow {
     os_parameters: Option<parameters::Parameters>,
     /// When we most recently received keyboard focus
     pub focused: Option<Instant>,
+    password_input_client: Option<std::sync::Weak<dyn Pane>>,
     fonts: Rc<FontConfiguration>,
     /// Window dimensions and dpi
     pub dimensions: Dimensions,
@@ -698,6 +699,7 @@ impl TermWindow {
             config_overrides: wezterm_dynamic::Value::default(),
             palette: None,
             focused: None,
+            password_input_client: None,
             mux_window_id,
             mux_window_id_for_subscriptions: Arc::new(Mutex::new(mux_window_id)),
             mux_subscription_dead: Arc::new(AtomicBool::new(false)),
@@ -832,6 +834,7 @@ impl TermWindow {
                 if let Err(err) = tw.dispatch_window_event(event, window) {
                     log::error!("dispatch_window_event: {:#}", err);
                 }
+                tw.update_password_input_client();
             },
         )
         .await?;
@@ -908,6 +911,7 @@ impl TermWindow {
         log::debug!("{event:?}");
         match event {
             WindowEvent::Destroyed => {
+                self.focused = None;
                 // Ensure that we cancel any overlays we had running, so
                 // that the mux can empty out, otherwise the mux keeps
                 // the TermWindow alive via the frontend even though
@@ -3381,6 +3385,45 @@ impl TermWindow {
         self.pane_state(pane.pane_id()).viewport = None;
     }
 
+    fn update_password_input_client(&mut self) {
+        use wezterm_client::pane::ClientPane;
+        let previous = self
+            .password_input_client
+            .as_ref()
+            .and_then(|p| p.upgrade());
+        let current = self
+            .password_input_pane()
+            .filter(|pane| pane.is::<ClientPane>());
+        if previous.as_ref().map(|p| p.pane_id()) == current.as_ref().map(|p| p.pane_id()) {
+            return;
+        }
+        if let Some(client) = previous
+            .as_ref()
+            .and_then(|p| p.downcast_ref::<ClientPane>())
+        {
+            client.set_password_input_focus(false);
+        }
+        self.password_input_client = current.as_ref().map(Arc::downgrade);
+        if let Some(client) = current
+            .as_ref()
+            .and_then(|p| p.downcast_ref::<ClientPane>())
+        {
+            client.set_password_input_focus(true);
+        }
+    }
+
+    fn password_input_pane(&self) -> Option<Arc<dyn Pane>> {
+        if !self.config.detect_password_input
+            || self.focused.is_none()
+            || self.get_modal().is_some()
+        {
+            return None;
+        }
+        let pane = self.get_active_pane_no_overlay()?;
+        // A copy overlay borrows the underlying pane's id.
+        Arc::ptr_eq(&pane, &self.get_active_pane_or_overlay()?).then_some(pane)
+    }
+
     fn get_active_pane_no_overlay(&self) -> Option<Arc<dyn Pane>> {
         let mux = Mux::get();
         mux.get_active_tab_for_window(self.mux_window_id)
@@ -3621,6 +3664,8 @@ impl TermWindow {
 
 impl Drop for TermWindow {
     fn drop(&mut self) {
+        self.focused = None;
+        self.update_password_input_client();
         // Mark the mux subscription as dead.
         // (will actually unsubscribe on the next notif from mux)
         self.mux_subscription_dead.store(true, Ordering::Relaxed);
