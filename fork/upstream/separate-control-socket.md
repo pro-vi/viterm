@@ -23,7 +23,8 @@ because it hands out access that is not limited; a TLS domain with
 
 A script finds out whether a server has a control socket by looking for the
 file. So a server without the option removes a control socket that nothing
-listens on.
+listens on, and one that ends because `socket_path` is in use removes the
+control socket that it had just made.
 
 This prevents accidents. It is not a security boundary, since both sockets
 belong to the same user, and the docs say so.
@@ -42,7 +43,10 @@ where a control socket now counts as its domain's own.
 - `a_read_only_connection_gets_answers_and_no_changes`,
   `a_control_socket_file_means_that_the_server_has_one` and
   `a_config_file_never_reaches_a_server_that_it_does_not_declare` were seen to
-  fail with each of six parts of the change taken out.
+  fail with each of seven parts of the change taken out.
+- A second server on the `socket_path` of a running one, each with and without
+  the option: the second exits with status 1, the first answers on every socket
+  that has a file, and no other file is left.
 - On a server with the option, `socket_path` refuses each of 17 commands that
   change something, and the list of panes and the text of every pane are the same
   before and after. It answers four commands that read. The `wezterm` of the
