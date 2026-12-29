@@ -122,12 +122,21 @@ Named `tabbar-title-memo` until 2026-10-02; plans written before then use that n
 - why: `window:flash(text)`: large centred numerals over the panes for transient feedback, so the tab-jump digits do not have to live in the status bar. Chosen from four rendered candidates
 - notes: `2026-09-18-flash-message-unit-spec.md`
 
+### `window-memory-minute-jumps`
+
+- side: gui
+- state: proposed
+- needs: one jump of more than 1 GB within a minute in a window that has `hidden-window-keeps-priority`, seen in a record of the window's footprint once a minute, with the window's log of that minute. In the first 14 hours of such a window (2026-12-28) the largest rise in a minute was 402 MB, so the cause may be gone
+- why: a window's footprint rose by gigabytes for about a minute and fell back. On 2026-12-28 it went from 3,601 MB at 00:20:41 to 8,428 MB at 00:21:45 and to 3,281 MB a minute later, at normal priority and with the usual CPU use; smaller ones of 600 to 1,200 MB were seen six other times since 2026-12-23. The row cache cannot give that much back so fast, and the window's statistics showed no new pictures and no growth of the glyph store. Between 00:21:23 and 00:22:12 it painted often, at 20 to 120 ms a paint. Possible and not checked: a pile of messages that waited for the main thread and was then worked off
+- test: the case that makes it jump, once found, leaves the footprint within 200 MB of what it was
+
 ### `mux-push-queue-bound`
 
 - side: server
 - state: proposed
 - needs: a sign that the queue grows in practice: the GUI's `get_pane_render_changes` count stops rising while the mux server's footprint climbs. Until that is seen, a change to the push path has nothing to prove itself against
 - seen: 2026-11-17, the sign the line above asks for. A GUI read nothing for 41 minutes (stopped: its footprint did not change and its log was silent), and the mux server's footprint rose from 916 MB to 3,294 MB, about 57 MB a minute, on 16 seconds of CPU. It was back at 921 MB within a minute of the GUI running again. The server ran engine `20261018-200420-656e4f47`.
+- seen: 2026-12-28, again, with a GUI that was slow and not stopped: macOS ran a covered window at priority 4 (App Nap) from 04:49 to about 11:26 on a busy Mac. The mux server's footprint, never over 1.41 GB in the 12 hours before, stood over 5 GB in 66 of those 372 minutes: 8.0 GB at 05:18, 17.1 GB at 06:55, 2.9 GB one minute later. In the 14 hours after that window was replaced by one with `hidden-window-keeps-priority`, it stayed under 2.55 GB. The server ran engine `20261227-090350-d39f351d`. That the memory was in this queue is inferred from the times, not measured. It also means that a limit on what waits inside the window (`process_unilateral` in `wezterm-client/src/client.rs` starts one main-thread task for each message, without a limit) would leave more waiting here, so this bound has to come first
 - why: Each session's outgoing queue (`dispatch.rs`, `smol::channel::unbounded::<Item>()`) takes every push with `try_send`, and `compute_changes()` queues a full `GetPaneRenderChangesResponse` for each output event of each subscribed pane, so one connected client that stops reading grows the server without limit. `mux-render-subscribers` stopped pushes to connections that subscribe to nothing, the multiplier inferred for the server that grew to 296 GB and was killed on 2026-10-08 (queue sizes were not recorded). Since then one server ran from 2026-10-10 to 2026-10-19 between 330 MB and 1.85 GB, and grew 180 MB during seven hours of a saturated GUI main thread on 2026-10-17. If it is built: keep at most one pending render push per pane per session, the newest replacing an unsent one, so a stalled reader costs one push per pane; closing a session whose queue passes a byte limit is the alternative. Measured 2026-12-25 on macOS 26.7.1 with ten panes that print without pause and two attached clients: the server of `e8f84158c` left a request without a reply for 20 s in both runs, and `build` with the lending lock, the raised threads and the lookup thread merged took 3.2 to 9.1 s for the longest one, against 0.1 to 0.4 s with one client. One request had 2,307 main-thread jobs ahead of it with 20 pairs of pane and client, because `SessionHandler::schedule_pane_push` queues a job for every `PaneOutput`, also while one for the same pane and client waits. Jobs of up to 281 ms were CPU time in `process_async`, which writes out its whole backlog in one go. A passive new window during a reopen counts as a second client, by reading. A change could keep one waiting push per pane and client, which sends the newest state, and let the connection's task yield after a bounded amount of writing
 - notes: `2026-10-11-per-session-push-queue-still-unbounded.md`
 
@@ -297,7 +306,7 @@ Named `tabbar-title-memo` until 2026-10-02; plans written before then use that n
 ### `spawn-pane-off-main-thread`
 
 - side: both
-- state: parked, designed
+- state: parked, designed, written but never compiled: `archive/parked/spawn-pane-off-main-thread` holds the code and 10 tests
 - needs: a sign that it matters: more than 1 opening in 100 over 250 ms in the server's own table (`SpawnV2` and `SplitPane` rows)
 - why: `UnixSlavePty::spawn_command` runs on the main thread, and `Command::spawn` waits there until the child has replaced itself by its program. On a busy machine the child first waits for a CPU, and every key waits with it. macOS 26.7.1, load 102 to 238, 250 openings each: 2 over 100 ms on `00d58563a` (the longest 296 ms), 1 on `e8f84158` (152 ms). The design makes the pane at once and lets the thread that waits for the program's end also start it, so that order, focus and closing stay on the code that exists. An await inside `spawn_pane` would place panes in the order in which their programs start. Text sent before the program reads needs a buffer on a base without `unit/input-delivery`
 - test: with a program whose start is held up for a second, a key in another pane is answered within 50 ms; two panes opened one after the other keep their order; a pane closed before its program starts leaves no program behind
