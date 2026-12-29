@@ -11,6 +11,7 @@ This method has some restrictions and caveats:
 * On Linux, macOS and Windows, the process can be queried to determine this path. Other operating systems (notably, FreeBSD and other unix systems) are not currently supported
 * Querying the path may fail for a variety of reasons outside of the control of WezTerm
 * Querying process information has some runtime overhead, which may cause wezterm to slow down if over-used.
+* {{since('nightly', inline=True)}} A new pane appears before its program has started, and has no foreground process until then
 
 If the path is not known then this method returns `nil`.
 

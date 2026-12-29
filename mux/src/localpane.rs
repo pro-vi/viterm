@@ -1,4 +1,4 @@
-use crate::domain::DomainId;
+use crate::domain::{DomainId, FailedProcessSpawn};
 use crate::pane::{
     CachePolicy, CloseReason, ForEachPaneLogicalLine, LogicalLine, Pane, PaneId, Pattern,
     SearchResult, WithPaneLines,
@@ -12,15 +12,17 @@ use config::keyassignment::ScrollbackEraseMode;
 use config::{configuration, ExitBehavior, ExitBehaviorMessaging};
 use fancy_regex::Regex;
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
-use portable_pty::{Child, ChildKiller, ExitStatus, MasterPty, PtySize};
+use portable_pty::{Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, PtySize, SlavePty};
 use procinfo::LocalProcessInfo;
 use rangeset::RangeSet;
-use smol::channel::{bounded, Receiver, TryRecvError};
+use smol::channel::{bounded, Receiver, Sender, TryRecvError};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::TryInto;
+use std::ffi::OsString;
 use std::io::{Result as IoResult, Write};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use termwiz::escape::csi::{Sgr, CSI};
@@ -39,6 +41,11 @@ const PROC_INFO_CACHE_TTL: Duration = Duration::from_millis(300);
 
 #[derive(Debug)]
 enum ProcessState {
+    /// `start_program` has yet to start the program
+    Starting {
+        cwd: Option<OsString>,
+        killed: bool,
+    },
     Running {
         child_waiter: Receiver<IoResult<ExitStatus>>,
         pid: Option<u32>,
@@ -50,6 +57,35 @@ enum ProcessState {
         killed: bool,
     },
     Dead,
+}
+
+impl ProcessState {
+    fn kill(&mut self) {
+        match self {
+            Self::Running {
+                signaller, killed, ..
+            } => {
+                let _ = signaller.kill();
+                *killed = true;
+            }
+            Self::Starting { killed, .. } | Self::DeadPendingClose { killed } => {
+                *killed = true;
+            }
+            Self::Dead => {}
+        }
+    }
+
+    /// The second value is for `wait_for_child`
+    fn running(process: &dyn Child) -> (Self, Sender<IoResult<ExitStatus>>) {
+        let (ended, child_waiter) = bounded(1);
+        let state = Self::Running {
+            child_waiter,
+            pid: process.process_id(),
+            signaller: process.clone_killer(),
+            killed: false,
+        };
+        (state, ended)
+    }
 }
 
 struct CachedProcInfo {
@@ -125,6 +161,7 @@ pub struct LocalPane {
     pane_id: PaneId,
     terminal: Mutex<Terminal>,
     process: Mutex<ProcessState>,
+    failed_to_start: AtomicBool,
     pty: Mutex<Box<dyn MasterPty>>,
     writer: Mutex<Box<dyn Write + Send>>,
     domain_id: DomainId,
@@ -232,7 +269,8 @@ impl Pane for LocalPane {
             .downcast_mut::<crate::ssh::WrappedSshPty>()
             .map(|s| s.is_connecting())
             .unwrap_or(false);
-        let is_failed_spawn = pty.is::<crate::domain::FailedSpawnPty>();
+        // Hold the pane open to show why its program did not start
+        let is_failed_spawn = self.failed_to_start.load(Ordering::Acquire);
 
         if is_ssh_connecting || is_failed_spawn {
             Some(ExitBehavior::CloseOnCleanExit)
@@ -248,18 +286,7 @@ impl Pane for LocalPane {
             self.pane_id,
             proc
         );
-        match &mut *proc {
-            ProcessState::Running {
-                signaller, killed, ..
-            } => {
-                let _ = signaller.kill();
-                *killed = true;
-            }
-            ProcessState::DeadPendingClose { killed } => {
-                *killed = true;
-            }
-            _ => {}
-        }
+        proc.kill();
     }
 
     fn is_dead(&self) -> bool {
@@ -333,7 +360,7 @@ impl Pane for LocalPane {
                     log::debug!("child state -> {:?}", proc);
                 }
             }
-            ProcessState::Dead => {}
+            ProcessState::Starting { .. } | ProcessState::Dead => {}
         }
 
         let mut notify = None;
@@ -365,7 +392,7 @@ impl Pane for LocalPane {
         }
 
         match &*proc {
-            ProcessState::Running { .. } => false,
+            ProcessState::Starting { .. } | ProcessState::Running { .. } => false,
             ProcessState::DeadPendingClose { .. } => false,
             ProcessState::Dead => true,
         }
@@ -542,6 +569,10 @@ impl Pane for LocalPane {
     fn get_foreground_process_name(&self, policy: CachePolicy) -> Option<String> {
         #[cfg(unix)]
         {
+            // The cache must not keep the answer from before the program started
+            if matches!(&*self.process.lock(), ProcessState::Starting { .. }) {
+                return None;
+            }
             let leader = self.get_leader(policy);
             if let Some(path) = &leader.path {
                 return Some(path.to_string_lossy().to_string());
@@ -973,46 +1004,42 @@ impl AlertHandler for LocalPaneNotifHandler {
 /// to be blocked in read even after the child process has died.
 /// We need to wake up and notice that the child terminated in order
 /// for our state to wind down.
-/// This block schedules a background thread to wait for the child
-/// to terminate, and then nudge the muxer to check for dead processes.
+/// So a background thread calls this to wait for the child to
+/// terminate, and then nudge the muxer to check for dead processes.
 /// Without this, typing `exit` in `cmd.exe` would keep the pane around
 /// until something else triggered the mux to prune dead processes.
-fn split_child(
-    mut process: Box<dyn Child>,
-) -> (
-    Receiver<IoResult<ExitStatus>>,
-    Box<dyn ChildKiller + Sync>,
-    Option<u32>,
-) {
-    let pid = process.process_id();
-    let signaller = process.clone_killer();
-
-    let (tx, rx) = bounded(1);
-
-    std::thread::spawn(move || {
-        let status = process.wait();
-        tx.try_send(status).ok();
-        promise::spawn::spawn_into_main_thread(async move {
-            let mux = Mux::get();
-            mux.prune_dead_windows();
-        })
-        .detach();
-    });
-
-    (rx, signaller, pid)
+fn wait_for_child(mut process: Box<dyn Child + Send>, ended: Sender<IoResult<ExitStatus>>) {
+    let status = process.wait();
+    ended.try_send(status).ok();
+    promise::spawn::spawn_into_main_thread(async move {
+        let mux = Mux::get();
+        mux.prune_dead_windows();
+    })
+    .detach();
 }
 
 impl LocalPane {
+    /// Without a `process`, call `start_program` next.
     pub fn new(
         pane_id: PaneId,
         mut terminal: Terminal,
-        process: Box<dyn Child + Send>,
+        process: Option<Box<dyn Child + Send>>,
         pty: Box<dyn MasterPty>,
         writer: Box<dyn Write + Send>,
         domain_id: DomainId,
         command_description: String,
     ) -> Self {
-        let (process, signaller, pid) = split_child(process);
+        let state = match process {
+            Some(process) => {
+                let (state, ended) = ProcessState::running(&*process);
+                std::thread::spawn(move || wait_for_child(process, ended));
+                state
+            }
+            None => ProcessState::Starting {
+                cwd: None,
+                killed: false,
+            },
+        };
 
         terminal.set_device_control_handler(Box::new(LocalPaneDCSHandler {
             pane_id,
@@ -1023,12 +1050,8 @@ impl LocalPane {
         Self {
             pane_id,
             terminal: Mutex::new(terminal),
-            process: Mutex::new(ProcessState::Running {
-                child_waiter: process,
-                pid,
-                signaller,
-                killed: false,
-            }),
+            process: Mutex::new(state),
+            failed_to_start: AtomicBool::new(false),
             pty: Mutex::new(pty),
             writer: Mutex::new(writer),
             domain_id,
@@ -1038,6 +1061,64 @@ impl LocalPane {
             leader: Arc::new(Mutex::new(None)),
             command_description,
         }
+    }
+
+    /// Starts the program of the pane, without waiting until it runs.
+    ///
+    /// The main thread must not wait for that: `spawn_command` returns when
+    /// the new process is about to replace itself with the program, and on a
+    /// busy system that process can wait for seconds to get a CPU.
+    ///
+    /// The thread that starts the program stays until it ends. On Linux, a
+    /// program can ask for a signal when its parent dies, and it gets that
+    /// signal when the thread that started it ends (PR_SET_PDEATHSIG).
+    pub(crate) fn start_program(
+        self: &Arc<Self>,
+        slave: Box<dyn SlavePty + Send>,
+        command: CommandBuilder,
+    ) {
+        if let ProcessState::Starting { cwd, .. } = &mut *self.process.lock() {
+            *cwd = command.get_cwd().cloned();
+        }
+        let pane = Arc::downgrade(self);
+        let pane_id = self.pane_id;
+        std::thread::spawn(move || {
+            let started = slave.spawn_command(command);
+            let pane = pane.upgrade();
+
+            let process: Box<dyn Child + Send> = match started {
+                Ok(process) => process,
+                Err(err) => {
+                    if let Some(pane) = &pane {
+                        // Show the error to the user in the pane. Not by a write
+                        // to the pty: with much input waiting there, that
+                        // would wait for a program to read it.
+                        let message = format!("{err:#}").replace('\n', "\r\n");
+                        emit_output_for_pane(pane_id, &message);
+                        pane.failed_to_start.store(true, Ordering::Release);
+                    }
+                    Box::new(FailedProcessSpawn {})
+                }
+            };
+            // The output ends once no one holds the slave, so not before a
+            // failure is marked above
+            drop(slave);
+
+            let (mut state, ended) = ProcessState::running(&*process);
+            if let Some(pane) = pane {
+                let mut starting = pane.process.lock();
+                if matches!(&*starting, ProcessState::Starting { killed: true, .. }) {
+                    state.kill();
+                }
+                *starting = state;
+            } else {
+                state.kill();
+            }
+
+            // Whoever asked before now for the name of the program got none
+            Mux::notify_from_any_thread(MuxNotification::PaneOutput(pane_id));
+            wait_for_child(process, ended);
+        });
     }
 
     #[cfg(unix)]
@@ -1067,6 +1148,10 @@ impl LocalPane {
     }
 
     fn divine_current_working_dir(&self, policy: CachePolicy) -> Option<Url> {
+        if let ProcessState::Starting { cwd, .. } = &*self.process.lock() {
+            return Url::from_directory_path(cwd.as_ref()?).ok();
+        }
+
         #[cfg(unix)]
         {
             let leader = self.get_leader(policy);

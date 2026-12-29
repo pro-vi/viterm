@@ -313,6 +313,7 @@ fn read_from_pane_pty(
 
     // Spawn parser thread for this pane
     std::thread::spawn({
+        let pane = Weak::clone(&pane);
         let dead = Arc::clone(&dead);
         move || parse_buffered_data(pane, &dead, rx)
     });
@@ -348,6 +349,8 @@ fn read_from_pane_pty(
         }
     }
 
+    // A failure to start the program is known only now
+    let exit_behavior = exit_behavior.or_else(|| pane.upgrade()?.exit_behavior());
     match exit_behavior.unwrap_or_else(|| configuration().exit_behavior) {
         ExitBehavior::Hold | ExitBehavior::CloseOnCleanExit => {
             // We don't know if we can unilaterally close

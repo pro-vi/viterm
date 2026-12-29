@@ -222,7 +222,7 @@ impl TmuxDomainState {
         Ok(Arc::new(LocalPane::new(
             local_pane_id,
             terminal,
-            Box::new(child),
+            Some(Box::new(child)),
             Box::new(pane_pty),
             Box::new(writer),
             self.domain_id,

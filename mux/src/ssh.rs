@@ -770,7 +770,7 @@ impl Domain for RemoteSshDomain {
         let pane: Arc<dyn Pane> = Arc::new(LocalPane::new(
             pane_id,
             terminal,
-            child,
+            Some(child),
             pty,
             Box::new(writer),
             self.id,

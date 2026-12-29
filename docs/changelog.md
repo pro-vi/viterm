@@ -308,6 +308,9 @@ As features stabilize some brief notes about them will accumulate here.
   Thanks to @bew! #8001
 * IME: committed text is now handled correctly in prompt overlays such as
   `PromptInputLine` and the debug overlay. Thanks to @dyxushuai! #7556
+* Opening a pane no longer holds up all other panes until its program has
+  started, which could take seconds on a busy system. The new pane now
+  appears before its program runs.
 
 #### Updated
 * Bundled conpty.dll and OpenConsole.exe to build 1.22.250204002.nupkg
