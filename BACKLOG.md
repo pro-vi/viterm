@@ -131,14 +131,6 @@ Named `tabbar-title-memo` until 2026-10-02; plans written before then use that n
 - test: the case that makes it jump, once found, leaves the footprint within 200 MB of what it was
 - seen: 2026-12-28, in the checks VM: one short peak of up to 514 MB, only in the two test windows that had a command drawer with a strip. Its cause was not looked for, so it may be another one
 
-### `toast-notification-refused`
-
-- side: gui
-- state: proposed
-- needs: what macOS holds about the application: whether a window ever asked for permission, and whether it was refused, in System Settings, Notifications
-- why: every notification of a window fails with `UNErrorDomain error 1`, which is `notificationsNotAllowed`: 393 times in the log of one window that ran from 2026-12-28 to 2026-12-29. The message in the log blames a missing signature, but the application is signed with a fixed identity. An older engine logged the same. The window's program is started by another application bundle, which may be the one that macOS asks about. Not checked
-- test: a notification from a window of the installed application appears, or the log names the real reason
-
 ### `drawer-slide-tab-bar-rebuild`
 
 - side: gui
