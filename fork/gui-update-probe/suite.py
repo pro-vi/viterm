@@ -26,6 +26,7 @@ INTERACTIONS = [
     "hover",
     "repeat",
     "shortcut-paste",
+    "focus-loss",
     "dead-key",
     "pinyin",
     "pinyin-display",

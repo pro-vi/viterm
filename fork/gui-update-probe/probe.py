@@ -77,6 +77,7 @@ NATIVE_INPUT = (
     "pinyin",
     "pinyin-display",
     "shortcut-paste",
+    "focus-loss",
 )
 GROUPS = (
     "group-popup",
@@ -1539,7 +1540,7 @@ os.execv(sys.argv[1],sys.argv[1:])
             if len(state["windows"]) != 2:
                 return None
             if case in READING + HISTORY + FULLSCREEN + (
-                "pinyin", "pinyin-display", "dead-key", "projects", "projects-peer"
+                "pinyin", "pinyin-display", "dead-key", "focus-loss", "projects", "projects-peer"
             ) and not state["front"]:
                 return None
             if (

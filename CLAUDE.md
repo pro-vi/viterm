@@ -66,8 +66,10 @@ upstream's new commits into `build` outside a reassembly. Its ledger `base`
 still says `upstream/main`, and the next reassembly rebases it with the rest.
 
 Build the unit in a worktree of its own, so `build` stays checked out here. A
-new worktree has no compiled target, so clone the one of a worktree on the
-same base: `cp -cR <that worktree>/target <new worktree>/target`. On APFS the
+new worktree has no compiled target, so clone the profile directories Cargo
+reuses from a worktree on the same base (`deps`, `build`, and `.fingerprint`
+under `target/debug` or `target/release`, or `cp -cR <that worktree>/target
+<new worktree>/target` when that `target/` holds no probe folders). On APFS the
 clone takes no extra disk space, and Cargo then rebuilds the workspace crates,
 whose paths differ, and reuses the rest: on 2026-11-25 the GUI's debug build
 compiled 61 crates, 60 of them the workspace's own, in 2 min 26 s with
@@ -375,7 +377,10 @@ What the VM changes, checked 2026-12-07 with a release build of `build` at
   `shot.sh` does. `checks-vm shot <png>` pictures the whole VM screen from the
   host while a command runs.
 - The window appeared 3 to 5 s after start on a running VM, and an earlier
-  first run took more than 18 s, so wait for the window, never a fixed time.
+  first run took more than 18 s, so wait for the native window to appear in the
+  window list before activating the app or sending frontmost input, never a
+  fixed time: the control socket opens before any `NSWindow` exists, and
+  `activateWithOptions` called then leaves the process in the background.
 - Point `wezterm cli` only at the socket of the GUI the command started, with
   `--no-auto-start`: against a socket left by an earlier run it started a mux
   server in the guest.

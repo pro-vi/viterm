@@ -2,11 +2,20 @@
 
 import json
 import os
+import select
 import subprocess
 import time
 
 from interactions import Session
-from probe import check, endpoint, final_answer, request_for, wait_for
+from probe import (
+    check,
+    endpoint,
+    final_answer,
+    observer_for_pid,
+    request_for,
+    stop,
+    wait_for,
+)
 
 
 def select_keyboard(tool, source=None):
@@ -144,7 +153,7 @@ def input_sequence(root, app, observe, first, case):
             )
             return result["reason"] in reason
 
-        wait_for(held, "operation was not observed by native input monitor", 15)
+        wait_for(held, "operation was not observed by native input monitor", 28)
         time.sleep(0.20)
         check(held(), "pending input lost its guard")
         return start
@@ -287,6 +296,80 @@ def input_sequence(root, app, observe, first, case):
         finish(request)
         s.press(16)
         received(target + b"y")
+    elif case == "focus-loss":
+        visible_origin(s)
+        check(
+            endpoint(app.pid, "inspect", retirement=True).get("retirement_safe")
+            is True,
+            "idle window refused retirement before modifier press",
+        )
+        send("55/1/1048584")
+        released = False
+        try:
+            held_retire = endpoint(app.pid, "inspect", retirement=True)
+            blocker = held_retire.get("retirement_blocker")
+            check(
+                held_retire.get("retirement_safe") is False
+                and blocker in (None, {"reason": "waiting for modifier release"}),
+                f"held Command did not block retirement ({held_retire})",
+            )
+            request = begin({"waiting for modifier release"})
+            with subprocess.Popen(
+                [root / "observe", "hold", str(app.pid)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            ) as other:
+                try:
+                    check(
+                        select.select([other.stdout], [], [], 15)[0]
+                        and other.stdout.readline() == b"ready\n",
+                        "companion app did not become active",
+                    )
+                    wait_for(
+                        lambda: observer_for_pid(root, other.pid)["front"]
+                        and not observe(app.pid)["front"],
+                        "focus did not transfer to companion app",
+                        10,
+                    )
+                    subprocess.run(
+                        [root / "observe", "front-keys", str(other.pid), "55/0/0"],
+                        check=True,
+                        timeout=10,
+                    )
+                    released = True
+                    finish(request)
+                    after_retire = endpoint(app.pid, "inspect", retirement=True)
+                    check(
+                        after_retire.get("retirement_safe") is True
+                        and after_retire.get("retirement_blocker") is None,
+                        f"retirement stayed blocked after focus loss ({after_retire})",
+                    )
+                    other.stdin.write(b"x")
+                    other.stdin.close()
+                    check(other.wait(timeout=8) == 0, "companion exit")
+                finally:
+                    if other.poll() is None:
+                        stop(other)
+        finally:
+            if not released:
+                if (
+                    subprocess.run(
+                        [root / "observe", "front-keys", str(app.pid), "55/0/0"],
+                        check=False,
+                        timeout=6,
+                    ).returncode
+                    != 0
+                ):
+                    s.keys("55/0")
+        wait_for(
+            lambda: observe(app.pid)["front"],
+            "focus did not return from companion app",
+            10,
+        )
+        s.press(16)
+        received(b"y")
     elif case in ("dead-key", "pinyin", "pinyin-display"):
         original, origin, recipient = composition_target(s)
         if case == "pinyin-display":
