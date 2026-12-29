@@ -482,6 +482,32 @@ impl Window {
         });
     }
 
+    /// The app can become inactive independently of window notifications.
+    pub fn keyboard_focus(&self) -> (bool, bool) {
+        if !super::connection::is_main_thread() {
+            return (false, false);
+        }
+        unsafe {
+            let app = appkit::NSApp();
+            let active: BOOL = msg_send![app, isActive];
+            let key: id = msg_send![app, keyWindow];
+            (from_yes_no(active), key == self.ns_window)
+        }
+    }
+
+    /// Returns whether this window holds secure input after the request.
+    pub fn set_secure_input(&self, wanted: bool) -> bool {
+        let Some(conn) = Connection::get() else {
+            return false;
+        };
+        let (held, changed) = conn.set_secure_input(self.id, wanted);
+        if changed {
+            // Echo can return without output to repaint the lock cursor.
+            self.invalidate();
+        }
+        held
+    }
+
     pub async fn new_window<F>(
         _class_name: &str,
         name: &str,

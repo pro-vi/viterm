@@ -91,6 +91,8 @@ pub mod render;
 pub mod resize;
 #[cfg(target_os = "macos")]
 pub(crate) mod scene;
+#[cfg(target_os = "macos")]
+mod secure_input;
 mod selection;
 pub mod shadertoy;
 pub mod spawn;
@@ -440,6 +442,8 @@ pub struct TermWindow {
     os_parameters: Option<parameters::Parameters>,
     /// When we most recently received keyboard focus
     pub focused: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    secure_input_timer_pending: bool,
     fonts: Rc<FontConfiguration>,
     /// Window dimensions and dpi
     pub dimensions: Dimensions,
@@ -747,6 +751,8 @@ impl TermWindow {
             config_overrides: wezterm_dynamic::Value::default(),
             palette: None,
             focused: None,
+            #[cfg(target_os = "macos")]
+            secure_input_timer_pending: false,
             mux_window_id,
             mux_window_id_for_subscriptions: Arc::new(Mutex::new(mux_window_id)),
             mux_subscription_dead: Arc::new(AtomicBool::new(false)),
@@ -1014,6 +1020,8 @@ impl TermWindow {
                 if let Err(err) = tw.dispatch_window_event(event, window) {
                     log::error!("dispatch_window_event: {:#}", err);
                 }
+                #[cfg(target_os = "macos")]
+                tw.update_secure_input(window);
             },
         )
         .await?;
@@ -1114,6 +1122,7 @@ impl TermWindow {
         log::debug!("{event:?}");
         match event {
             WindowEvent::Destroyed => {
+                self.focused = None;
                 self.hover.cancel();
                 #[cfg(target_os = "macos")]
                 crate::window_host::forget(window);
@@ -2167,6 +2176,13 @@ impl TermWindow {
                 }
             };
         self.config = config.clone();
+        // Drop the reference before rebuilding fonts and the render state.
+        #[cfg(target_os = "macos")]
+        if !config.detect_password_input {
+            if let Some(window) = &self.window {
+                window.set_secure_input(false);
+            }
+        }
         self.palette.take();
         if let Some(webgpu) = &self.webgpu {
             load_webgpu_shader(webgpu, &config);
@@ -4714,6 +4730,8 @@ impl Drop for TermWindow {
         self.close_command_overlay();
         self.close_command_drawer();
         if let Some(window) = self.window.take() {
+            #[cfg(target_os = "macos")]
+            window.set_secure_input(false);
             if let Some(fe) = try_front_end() {
                 fe.forget_known_window(&window);
             }

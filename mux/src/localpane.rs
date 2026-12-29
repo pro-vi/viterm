@@ -91,6 +91,16 @@ impl Pane for LocalPane {
     #[cfg(unix)]
     fn password_input(&self) -> Option<bool> {
         use nix::sys::termios::LocalFlags;
+        // A pane can remain on screen after its program exits. Its last
+        // termios settings no longer describe an input recipient.
+        match &*self.process.try_lock()? {
+            ProcessState::Running {
+                killed: false,
+                child_waiter,
+                ..
+            } if child_waiter.is_empty() => {}
+            _ => return None,
+        }
         let tio = self.pty.lock().get_termios()?;
         Some(
             !tio.local_flags.contains(LocalFlags::ECHO)
