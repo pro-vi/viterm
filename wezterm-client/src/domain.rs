@@ -786,6 +786,25 @@ impl ClientDomain {
         mux.domain_was_detached(self.local_domain_id);
     }
 
+    /// The id by which this domain's server knows a local pane. Every server
+    /// numbers its own panes, so the id of a pane of another domain names an
+    /// unrelated pane here.
+    fn remote_pane_id(&self, pane_id: PaneId) -> anyhow::Result<PaneId> {
+        let pane = Mux::get()
+            .get_pane(pane_id)
+            .ok_or_else(|| anyhow!("pane_id {pane_id} is invalid"))?;
+        let client_pane = pane
+            .downcast_ref::<ClientPane>()
+            .ok_or_else(|| anyhow!("pane_id {pane_id} is not a ClientPane"))?;
+        if pane.domain_id() != self.local_domain_id {
+            bail!(
+                "the panes are on different servers: pane {pane_id} is not in domain {}",
+                self.config.name()
+            );
+        }
+        Ok(client_pane.remote_pane_id)
+    }
+
     pub fn remote_to_local_pane_id(&self, remote_pane_id: TabId) -> Option<TabId> {
         let inner = self.inner()?;
         inner.remote_to_local_pane_id(remote_pane_id)
@@ -1332,12 +1351,7 @@ impl Domain for ClientDomain {
             .inner()
             .ok_or_else(|| anyhow!("domain is not attached"))?;
 
-        let local_pane = Mux::get()
-            .get_pane(pane_id)
-            .ok_or_else(|| anyhow!("pane_id {} is invalid", pane_id))?;
-        let pane = local_pane
-            .downcast_ref::<ClientPane>()
-            .ok_or_else(|| anyhow!("pane_id {} is not a ClientPane", pane_id))?;
+        let remote_pane_id = self.remote_pane_id(pane_id)?;
 
         let remote_window_id =
             window_id.and_then(|local_window| self.local_to_remote_window_id(local_window));
@@ -1345,7 +1359,7 @@ impl Domain for ClientDomain {
         let result = inner
             .client
             .move_pane_to_new_tab(codec::MovePaneToNewTab {
-                pane_id: pane.remote_pane_id,
+                pane_id: remote_pane_id,
                 window_id: remote_window_id,
                 workspace_for_new_window,
             })
@@ -1432,13 +1446,7 @@ impl Domain for ClientDomain {
 
         let mux = Mux::get();
 
-        let local_pane = mux
-            .get_pane(pane_id)
-            .ok_or_else(|| anyhow!("pane_id {} is invalid", pane_id))?;
-        let remote_pane_id = local_pane
-            .downcast_ref::<ClientPane>()
-            .ok_or_else(|| anyhow!("pane_id {} is not a ClientPane", pane_id))?
-            .remote_pane_id;
+        let remote_pane_id = self.remote_pane_id(pane_id)?;
 
         let (command, command_dir, remote_move_pane_id) = match source {
             SplitSource::Spawn {
@@ -1446,14 +1454,7 @@ impl Domain for ClientDomain {
                 command_dir,
             } => (command, command_dir, None),
             SplitSource::MovePane(move_pane_id) => {
-                let local_move = mux
-                    .get_pane(move_pane_id)
-                    .ok_or_else(|| anyhow!("pane_id {} is invalid", move_pane_id))?;
-                let remote_move_pane_id = local_move
-                    .downcast_ref::<ClientPane>()
-                    .ok_or_else(|| anyhow!("pane_id {} is not a ClientPane", move_pane_id))?
-                    .remote_pane_id;
-                (None, None, Some(remote_move_pane_id))
+                (None, None, Some(self.remote_pane_id(move_pane_id)?))
             }
         };
 
@@ -1897,6 +1898,110 @@ pub(crate) mod test {
         assert!(f.mux.get_tab(t2).is_none());
         assert!(f.mux.get_pane(p20).is_some());
         assert_eq!(f.kills_sent(), Vec::<PaneId>::new());
+    }
+
+    /// Two servers in one mux, each with a pane 10 and a pane 20.
+    mod two_servers {
+        use super::*;
+        use futures::FutureExt;
+        use mux::tab::SplitRequest;
+
+        struct Server {
+            domain: Arc<ClientDomain>,
+            sent: SentRequests,
+        }
+
+        impl Server {
+            fn attach(f: &Fixture, name: &str) -> Self {
+                let domain = Arc::new(ClientDomain::new(ClientDomainConfig::Unix(UnixDomain {
+                    name: name.to_string(),
+                    ..Default::default()
+                })));
+                let registered: Arc<dyn Domain> = domain.clone();
+                f.mux.add_domain(&registered);
+                let (client, sent) = Client::dummy();
+                ClientDomain::finish_attach(
+                    domain.local_domain_id,
+                    client,
+                    pane_list(&[(1, &[10]), (2, &[20])]),
+                    None,
+                )
+                .unwrap();
+                Self { domain, sent }
+            }
+
+            fn pane(&self, remote_pane_id: PaneId) -> PaneId {
+                self.domain.remote_to_local_pane_id(remote_pane_id).unwrap()
+            }
+        }
+
+        /// How a split ends when no server answers: None when it waits for
+        /// an answer.
+        fn split(
+            f: &Fixture,
+            pane_id: PaneId,
+            source: SplitSource,
+            domain: SpawnTabDomain,
+        ) -> Option<String> {
+            f.mux
+                .split_pane(pane_id, SplitRequest::default(), source, domain)
+                .now_or_never()
+                .map(|result| format!("{:#}", result.map(|_| ()).unwrap_err()))
+        }
+
+        #[test]
+        fn a_pane_does_not_move_beside_a_pane_of_another_server() {
+            let f = Fixture::new();
+            let (a, b) = (Server::attach(&f, "a"), Server::attach(&f, "b"));
+            let error = split(
+                &f,
+                a.pane(20),
+                SplitSource::MovePane(b.pane(10)),
+                SpawnTabDomain::CurrentPaneDomain,
+            );
+            assert_eq!(a.sent.take(), vec![]);
+            assert_eq!(b.sent.take(), vec![]);
+            let error = error.unwrap();
+            assert!(error.contains("different servers"), "{}", error);
+        }
+
+        #[test]
+        fn a_server_does_not_split_a_pane_of_another_server() {
+            let f = Fixture::new();
+            let (a, b) = (Server::attach(&f, "a"), Server::attach(&f, "b"));
+            let error = split(
+                &f,
+                a.pane(20),
+                SplitSource::Spawn {
+                    command: None,
+                    command_dir: None,
+                },
+                SpawnTabDomain::DomainId(b.domain.local_domain_id),
+            );
+            assert_eq!(a.sent.take(), vec![]);
+            assert_eq!(b.sent.take(), vec![]);
+            let error = error.unwrap();
+            assert!(error.contains("different servers"), "{}", error);
+        }
+
+        #[test]
+        fn a_pane_moves_beside_a_pane_of_its_own_server() {
+            let f = Fixture::new();
+            let (_a, b) = (Server::attach(&f, "a"), Server::attach(&f, "b"));
+            let error = split(
+                &f,
+                b.pane(20),
+                SplitSource::MovePane(b.pane(10)),
+                SpawnTabDomain::CurrentPaneDomain,
+            );
+            assert_eq!(error, None);
+            match &b.sent.take()[..] {
+                [Pdu::SplitPane(split)] => {
+                    assert_eq!((split.pane_id, split.move_pane_id), (20, Some(10)));
+                }
+                sent => panic!("{:?}", sent),
+            }
+        }
     }
 
     /// A pane the server moved keeps its wrapper, which then names the tab
