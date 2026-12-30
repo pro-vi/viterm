@@ -1642,5 +1642,8 @@ mod readiness {
         inner.make_all_stale();
         push(&mut inner, 2, 1..3);
         assert!(!inner.viewport_ready(), "row 0 is of the earlier layout");
+        // Drop the queued fetches on this thread. The next test that installs
+        // a scheduler would drop them on its own, which ends the process.
+        promise::spawn::set_schedulers(Box::new(drop), Box::new(drop));
     }
 }
