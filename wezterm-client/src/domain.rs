@@ -24,6 +24,35 @@ struct KnownRemoteIds {
     panes: HashSet<PaneId>,
 }
 
+/// The local windows that show tabs of a client domain, each with those
+/// domains, in the order in which they first did.
+static WINDOW_DOMAINS: Mutex<Vec<(WindowId, DomainId)>> = Mutex::new(Vec::new());
+
+/// The domain that a local window takes its title, name and workspace from:
+/// the first of those whose windows are shown in it. The window can also show
+/// tabs of other domains, whose servers have windows of their own with other
+/// titles. Applying those here would send them on to the first domain's
+/// server, and a workspace would take that domain's tabs along.
+fn window_owner(local_window_id: WindowId) -> Option<DomainId> {
+    let domains: Vec<DomainId> = WINDOW_DOMAINS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(window_id, _)| *window_id == local_window_id)
+        .map(|(_, domain_id)| *domain_id)
+        .collect();
+    let mux = Mux::get();
+    domains.into_iter().find(|domain_id| {
+        mux.get_domain(*domain_id).map_or(false, |domain| {
+            domain
+                .downcast_ref::<ClientDomain>()
+                .map_or(false, |domain| {
+                    domain.local_to_remote_window_id(local_window_id).is_some()
+                })
+        })
+    })
+}
+
 pub struct ClientInner {
     pub client: Client,
     pub local_domain_id: DomainId,
@@ -97,6 +126,13 @@ impl ClientInner {
         remote_window_id: WindowId,
         local_window_id: WindowId,
     ) {
+        {
+            let mut domains = WINDOW_DOMAINS.lock().unwrap();
+            let entry = (local_window_id, self.local_domain_id);
+            if !domains.contains(&entry) {
+                domains.push(entry);
+            }
+        }
         let mut map = self.remote_to_local_window.lock().unwrap();
         map.insert(remote_window_id, local_window_id);
         log::trace!(
@@ -325,8 +361,11 @@ fn mux_notify_client_domain(local_domain_id: DomainId, notif: MuxNotification) -
             new_workspace,
         } => {
             if let Some(inner) = client_domain.inner() {
-                let workspaces = Mux::get().iter_workspaces();
-                if workspaces.contains(&old_workspace) {
+                let owns_a_window = mux
+                    .iter_windows_in_workspace(&old_workspace)
+                    .into_iter()
+                    .any(|window_id| window_owner(window_id) == Some(local_domain_id));
+                if owns_a_window {
                     promise::spawn::spawn(async move {
                         inner
                             .client
@@ -354,6 +393,9 @@ fn mux_notify_client_domain(local_domain_id: DomainId, notif: MuxNotification) -
                     Some(domain) => domain,
                     None => return,
                 };
+                if domain.window_has_another_owner(window_id) {
+                    return;
+                }
                 if let Some(remote_window_id) = domain.local_to_remote_window_id(window_id) {
                     if let Some(workspace) = mux
                         .get_window(window_id)
@@ -377,6 +419,9 @@ fn mux_notify_client_domain(local_domain_id: DomainId, notif: MuxNotification) -
             })
             .detach();
         }
+        MuxNotification::WindowNameChanged { window_id, .. }
+        | MuxNotification::WindowTitleChanged { window_id, .. }
+            if client_domain.window_has_another_owner(window_id) => {}
         MuxNotification::TabTitleChanged { tab_id, title } => {
             if let Some(remote_tab_id) = client_domain.local_to_remote_tab_id(tab_id) {
                 if let Some(inner) = client_domain.inner() {
@@ -496,6 +541,12 @@ impl ClientDomain {
         inner.local_to_remote_window(local_window_id)
     }
 
+    /// Whether another domain gives a local window its title, name and
+    /// workspace, so that they are neither changed for this one nor sent to it.
+    pub fn window_has_another_owner(&self, local_window_id: WindowId) -> bool {
+        window_owner(local_window_id).map_or(false, |owner| owner != self.local_domain_id)
+    }
+
     pub fn local_to_remote_tab_id(&self, local_tab_id: TabId) -> Option<TabId> {
         let inner = self.inner()?;
         inner.local_to_remote_tab(local_tab_id)
@@ -546,10 +597,27 @@ impl ClientDomain {
     pub fn process_remote_window_title_change(&self, remote_window_id: WindowId, title: String) {
         if let Some(inner) = self.inner() {
             if let Some(local_window_id) = inner.remote_to_local_window(remote_window_id) {
+                if self.window_has_another_owner(local_window_id) {
+                    return;
+                }
                 if let Some(mut window) = Mux::get().get_window_mut(local_window_id) {
                     window.set_title(&title);
                 }
             }
+        }
+    }
+
+    /// The server renamed a workspace. It also reports each window that this
+    /// moved, and where another domain owns a window in the workspace of that
+    /// name here, those reports alone move the windows of this domain.
+    pub fn process_remote_workspace_rename(&self, old_workspace: &str, new_workspace: &str) {
+        let mux = Mux::get();
+        let shared = mux
+            .iter_windows_in_workspace(old_workspace)
+            .into_iter()
+            .any(|window_id| self.window_has_another_owner(window_id));
+        if !shared {
+            mux.rename_workspace(old_workspace, new_workspace);
         }
     }
 
@@ -724,6 +792,9 @@ impl ClientDomain {
 
         for (remote_window_id, window_title) in panes.window_titles {
             if let Some(local_window_id) = inner.remote_to_local_window(remote_window_id) {
+                if window_owner(local_window_id).map_or(false, |id| id != inner.local_domain_id) {
+                    continue;
+                }
                 let mut window = mux
                     .get_window_mut(local_window_id)
                     .expect("no such window!?");
@@ -1258,6 +1329,174 @@ mod test {
             list.tab_titles.push(format!("tab {tab_id}"));
         }
         list
+    }
+
+    /// One window that shows the tabs of two servers.
+    mod shared_window {
+        use super::*;
+        use crate::client::process_unilateral;
+        use codec::{DecodedPdu, RenameWorkspace, WindowTitleChanged, WindowWorkspaceChanged};
+        use std::time::{Duration, Instant};
+
+        struct Server {
+            domain: Arc<ClientDomain>,
+            sent: SentRequests,
+        }
+
+        impl Server {
+            /// Attach a server whose one window has the title `name`.
+            fn attach(f: &Fixture, name: &str, window: Option<WindowId>) -> Self {
+                let domain = Arc::new(ClientDomain::new(ClientDomainConfig::Unix(UnixDomain {
+                    name: name.to_string(),
+                    ..Default::default()
+                })));
+                let registered: Arc<dyn Domain> = domain.clone();
+                f.mux.add_domain(&registered);
+                let (client, sent) = Client::dummy();
+                let mut panes = pane_list(&[(1, &[10])]);
+                panes.window_titles.insert(WINDOW, name.to_string());
+                let id = domain.local_domain_id;
+                ClientDomain::finish_attach(id, client, panes, window).unwrap();
+                Self { domain, sent }
+            }
+
+            /// Attach two servers to one window.
+            fn attach_two(f: &Fixture) -> (Self, Self, WindowId) {
+                let host = Self::attach(f, "host", None);
+                let window_id = host.domain.remote_to_local_window_id(WINDOW).unwrap();
+                let guest = Self::attach(f, "guest", Some(window_id));
+                assert_eq!(
+                    guest.domain.remote_to_local_window_id(WINDOW),
+                    Some(window_id)
+                );
+                (host, guest, window_id)
+            }
+
+            fn says(&self, f: &Fixture, pdu: Pdu) {
+                let id = self.domain.local_domain_id;
+                process_unilateral(Some(id), DecodedPdu { serial: 0, pdu }).unwrap();
+                f.kills_sent();
+            }
+
+            /// The kinds of requests about a window or a workspace that this
+            /// server was sent.
+            fn told(&self) -> Vec<&'static str> {
+                let mut told = vec![];
+                for pdu in self.sent.take() {
+                    match pdu {
+                        Pdu::WindowTitleChanged(_) => told.push("title"),
+                        Pdu::SetWindowName(_) => told.push("name"),
+                        Pdu::SetWindowWorkspace(_) => told.push("workspace"),
+                        Pdu::RenameWorkspace(_) => told.push("rename"),
+                        _ => {}
+                    }
+                }
+                told.sort();
+                told.dedup();
+                told
+            }
+        }
+
+        fn title_and_workspace(f: &Fixture, window_id: WindowId) -> (String, String) {
+            let window = f.mux.get_window(window_id).unwrap();
+            (
+                window.get_title().to_string(),
+                window.get_workspace().to_string(),
+            )
+        }
+
+        #[test]
+        fn a_second_server_does_not_retitle_or_move_the_window() {
+            let f = Fixture::new();
+            let (host, guest, window_id) = Server::attach_two(&f);
+            let before = title_and_workspace(&f, window_id);
+            assert_eq!(before, ("host".to_string(), "default".to_string()));
+
+            guest.says(
+                &f,
+                Pdu::WindowTitleChanged(WindowTitleChanged {
+                    window_id: WINDOW,
+                    title: "other".to_string(),
+                }),
+            );
+            assert_eq!(title_and_workspace(&f, window_id), before);
+            guest.says(
+                &f,
+                Pdu::RenameWorkspace(RenameWorkspace {
+                    old_workspace: "default".to_string(),
+                    new_workspace: "other".to_string(),
+                }),
+            );
+            assert_eq!(title_and_workspace(&f, window_id), before);
+            guest.says(
+                &f,
+                Pdu::WindowWorkspaceChanged(WindowWorkspaceChanged {
+                    window_id: WINDOW,
+                    workspace: "other".to_string(),
+                }),
+            );
+            assert_eq!(title_and_workspace(&f, window_id), before);
+            assert_eq!(host.told(), Vec::<&str>::new());
+        }
+
+        #[test]
+        fn only_the_first_server_is_told_of_the_window() {
+            let f = Fixture::new();
+            let (host, guest, window_id) = Server::attach_two(&f);
+            {
+                let mut window = f.mux.get_window_mut(window_id).unwrap();
+                window.set_name("name");
+                window.set_title("title");
+            }
+            f.mux.rename_workspace("default", "other");
+            // A title is sent after a second.
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_millis(1500) {
+                f.kills_sent();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(host.told(), ["name", "rename", "title", "workspace"]);
+            assert_eq!(guest.told(), Vec::<&str>::new());
+        }
+
+        #[test]
+        fn the_first_server_still_retitles_and_moves_the_window() {
+            let f = Fixture::new();
+            let (host, _guest, window_id) = Server::attach_two(&f);
+            host.says(
+                &f,
+                Pdu::WindowTitleChanged(WindowTitleChanged {
+                    window_id: WINDOW,
+                    title: "new title".to_string(),
+                }),
+            );
+            host.says(
+                &f,
+                Pdu::RenameWorkspace(RenameWorkspace {
+                    old_workspace: "default".to_string(),
+                    new_workspace: "new".to_string(),
+                }),
+            );
+            assert_eq!(
+                title_and_workspace(&f, window_id),
+                ("new title".to_string(), "new".to_string())
+            );
+        }
+
+        #[test]
+        fn a_window_left_to_the_second_server_is_its_own() {
+            let f = Fixture::new();
+            let (host, guest, window_id) = Server::attach_two(&f);
+            host.domain.perform_detach();
+            guest.says(
+                &f,
+                Pdu::WindowTitleChanged(WindowTitleChanged {
+                    window_id: WINDOW,
+                    title: "left over".to_string(),
+                }),
+            );
+            assert_eq!(title_and_workspace(&f, window_id).0, "left over");
+        }
     }
 
     /// `wezterm cli split-pane --move-pane-id` moves the only pane of one

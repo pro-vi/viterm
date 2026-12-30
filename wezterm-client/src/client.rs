@@ -191,7 +191,7 @@ async fn process_unilateral_inner_async(
     client_pane.process_unilateral(decoded.pdu).await
 }
 
-fn process_unilateral(
+pub(crate) fn process_unilateral(
     local_domain_id: Option<DomainId>,
     decoded: DecodedPdu,
 ) -> anyhow::Result<()> {
@@ -226,6 +226,13 @@ fn process_unilateral(
                         .ok_or_else(|| {
                             anyhow!("domain {} is not a ClientDomain instance", local_domain_id)
                         })?;
+
+                if client_domain
+                    .remote_to_local_window_id(window_id)
+                    .map_or(false, |id| client_domain.window_has_another_owner(id))
+                {
+                    return Ok(());
+                }
 
                 let local_window_id = client_domain
                     .remote_to_local_window_id(window_id)
@@ -270,7 +277,16 @@ fn process_unilateral(
             promise::spawn::spawn_into_main_thread(async move {
                 let mux = Mux::try_get().ok_or_else(|| anyhow!("no more mux"))?;
                 log::debug!("got a rename {old_workspace} -> {new_workspace}");
-                mux.rename_workspace(&old_workspace, &new_workspace);
+                let client_domain = mux
+                    .get_domain(local_domain_id)
+                    .ok_or_else(|| anyhow!("no such domain {}", local_domain_id))?;
+                let client_domain =
+                    client_domain
+                        .downcast_ref::<ClientDomain>()
+                        .ok_or_else(|| {
+                            anyhow!("domain {} is not a ClientDomain instance", local_domain_id)
+                        })?;
+                client_domain.process_remote_workspace_rename(&old_workspace, &new_workspace);
                 anyhow::Result::<()>::Ok(())
             })
             .detach();
