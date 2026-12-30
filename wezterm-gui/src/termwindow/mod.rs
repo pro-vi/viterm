@@ -16,6 +16,7 @@ use crate::scrollbar::*;
 use crate::selection::Selection;
 use crate::shapecache::*;
 use crate::tabbar::{TabBarItem, TabBarState};
+use crate::termwindow::added_tab::{fit_added_tab, AddedTabFit};
 use crate::termwindow::background::{
     load_background_image, reload_background_image, LoadedBackgroundLayer,
 };
@@ -69,6 +70,7 @@ use wezterm_term::color::ColorPalette;
 use wezterm_term::input::LastMouseClick;
 use wezterm_term::{Alert, Progress, StableRowIndex, TerminalConfiguration, TerminalSize};
 
+mod added_tab;
 pub mod background;
 pub mod box_model;
 pub mod charselect;
@@ -1260,29 +1262,22 @@ impl TermWindow {
                     tab_id,
                 } => {
                     let mux = Mux::get();
-                    let mut size = self.terminal_size;
                     if let Some(tab) = mux.get_tab(tab_id) {
-                        // If we attached to a remote domain and loaded in
-                        // a tab async, we need to fixup its size, either
-                        // by resizing it or resizes ourselves.
-                        // The strategy here is to adjust both by taking
-                        // the maximal size in both horizontal and vertical
-                        // dimensions and applying that. In practice that
-                        // means that a new local client will resize larger
-                        // to adjust to the size of an existing client.
-                        let tab_size = tab.get_size();
-                        size.rows = size.rows.max(tab_size.rows);
-                        size.cols = size.cols.max(tab_size.cols);
-
-                        if size.rows != self.terminal_size.rows
-                            || size.cols != self.terminal_size.cols
-                            || size.pixel_width != self.terminal_size.pixel_width
-                            || size.pixel_height != self.terminal_size.pixel_height
-                        {
-                            self.set_window_size(size, window)?;
-                        } else if tab_size.dpi == 0 {
-                            log::debug!("fixup dpi in newly added tab");
-                            tab.resize(self.terminal_size);
+                        match fit_added_tab(self.terminal_size, tab.get_size(), self.window_state) {
+                            AddedTabFit::Nothing => {}
+                            AddedTabFit::ResizeTab => tab.resize(self.terminal_size),
+                            AddedTabFit::ResizeAllTabs => {
+                                if let Some(window) = mux.get_window(self.mux_window_id) {
+                                    for tab in window.iter_tabs() {
+                                        if tab.get_size() != self.terminal_size {
+                                            tab.resize(self.terminal_size);
+                                        }
+                                    }
+                                }
+                            }
+                            AddedTabFit::ResizeWindow(size) => {
+                                self.set_window_size(size, window)?
+                            }
                         }
                     }
                 }
