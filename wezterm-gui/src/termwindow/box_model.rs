@@ -34,6 +34,20 @@ impl Default for VerticalAlign {
     }
 }
 
+impl VerticalAlign {
+    /// Vertical offset in whole pixels for a child inside a container.
+    /// Flooring `Middle` keeps quads on integer pixel boundaries so
+    /// nearest-sampled atlas sprites (such as rounded corner polygons) do not
+    /// land on texel seams when `container_height - child_height` is odd.
+    fn offset(self, container_height: f32, child_height: f32) -> f32 {
+        match self {
+            VerticalAlign::Top => 0.,
+            VerticalAlign::Bottom => container_height - child_height,
+            VerticalAlign::Middle => ((container_height - child_height) / 2.0).floor(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayType {
     Block,
@@ -427,6 +441,37 @@ pub struct ComputedElement {
     pub content: ComputedElementContent,
 }
 
+impl ComputedElementContent {
+    pub(crate) fn uses_atlas(&self, atlas: &Rc<dyn window::bitmaps::Texture2d>) -> bool {
+        match self {
+            ComputedElementContent::Poly { .. } => true,
+            ComputedElementContent::Children(kids) => {
+                kids.iter().all(|item| item.content.uses_atlas(atlas))
+            }
+            ComputedElementContent::Text(cells) => cells.iter().all(|cell| {
+                let sprite = match cell {
+                    ElementCell::Sprite(sprite) => Some(sprite),
+                    ElementCell::Glyph(glyph) => glyph.texture.as_ref(),
+                };
+                sprite.is_none_or(|sprite| Rc::ptr_eq(&sprite.texture, atlas))
+            }),
+        }
+    }
+}
+
+#[test]
+fn sprites_do_not_survive_atlas_replacement() {
+    use ::window::bitmaps::{ImageTexture, Texture2d};
+    let first: Rc<dyn Texture2d> = Rc::new(ImageTexture::new(16, 16));
+    let replacement: Rc<dyn Texture2d> = Rc::new(ImageTexture::new(16, 16));
+    let cell = ComputedElementContent::Text(vec![ElementCell::Sprite(Sprite {
+        texture: Rc::clone(&first),
+        coords: euclid::rect(0, 0, 4, 4),
+    })]);
+    assert!(cell.uses_atlas(&first));
+    assert!(!cell.uses_atlas(&replacement));
+}
+
 impl ComputedElement {
     pub fn translate(&mut self, delta: euclid::Vector2D<f32, PixelUnit>) {
         self.bounds = self.bounds.translate(delta);
@@ -539,6 +584,31 @@ impl Element {
     }
 }
 
+// Nearest sampling must land inside a texel. On Metal, a half-pixel
+// origin can choose a different source row after the atlas is repacked.
+// Round relative to the viewport edge, which can itself be fractional
+// in the centered coordinate system used by the vertex buffer.
+fn pixel_aligned_origin(position: f32, edge: f32) -> f32 {
+    (position - edge).round() + edge
+}
+
+#[test]
+fn bitmap_edges_align_in_even_and_odd_viewports() {
+    for extent in [900., 901.] {
+        let edge = -extent / 2.;
+        for y in [0., 30.25, 811.5, 816.5, 863.75] {
+            let vertex = pixel_aligned_origin(edge + y, edge);
+            assert_eq!(vertex - edge, y.round());
+            // The first screen sample lands at the center of the first
+            // texture row regardless of the bitmap's atlas placement.
+            let sample = (vertex - edge).floor() + 0.5;
+            for atlas_row in [16., 97., 118.] {
+                assert_eq!(atlas_row + (sample - (vertex - edge)), atlas_row + 0.5);
+            }
+        }
+    }
+}
+
 impl super::TermWindow {
     pub fn compute_element<'a>(
         &self,
@@ -596,17 +666,27 @@ impl super::TermWindow {
 
         match &element.content {
             ElementContent::Text(s) => {
-                let window = self.window.as_ref().unwrap().clone();
+                let window = self.window.clone();
                 let direction = wezterm_bidi::Direction::LeftToRight;
-                let infos = element.font.shape(
-                    &s,
-                    move || window.notify(TermWindowNotif::InvalidateShapeCache),
-                    BlockKey::filter_out_synthetic,
-                    element.presentation,
-                    direction,
-                    None,
-                    None,
-                )?;
+                let infos = if window.is_none() {
+                    element
+                        .font
+                        .blocking_shape(s, element.presentation, direction, None, None)?
+                } else {
+                    element.font.shape(
+                        &s,
+                        move || {
+                            if let Some(window) = &window {
+                                window.notify(TermWindowNotif::InvalidateShapeCache);
+                            }
+                        },
+                        BlockKey::filter_out_synthetic,
+                        element.presentation,
+                        direction,
+                        None,
+                        None,
+                    )?
+                };
                 let mut computed_cells = vec![];
                 let mut glyph_cache = context.gl_state.glyph_cache.borrow_mut();
                 let mut pixel_width = 0.0;
@@ -760,17 +840,11 @@ impl super::TermWindow {
                         }
                         _ => {}
                     }
-                    match child.vertical_align {
-                        VerticalAlign::Bottom => {
-                            kid.translate(euclid::vec2(0., pixel_height - kid.bounds.height()));
-                        }
-                        VerticalAlign::Middle => {
-                            kid.translate(euclid::vec2(
-                                0.,
-                                (pixel_height - kid.bounds.height()) / 2.0,
-                            ));
-                        }
-                        VerticalAlign::Top => {}
+                    let dy = child
+                        .vertical_align
+                        .offset(pixel_height, kid.bounds.height());
+                    if dy != 0. {
+                        kid.translate(euclid::vec2(0., dy));
                     }
                 }
 
@@ -902,13 +976,26 @@ impl super::TermWindow {
                                 let pos_x = pos_x + (glyph.x_offset + glyph.bearing_x).get() as f32;
                                 let width = texture.coords.size.width as f32 * glyph.scale as f32;
                                 let height = texture.coords.size.height as f32 * glyph.scale as f32;
+                                // Keep the shaped pen and advance fractional. Snap
+                                // only the bitmap, before deriving its other edge.
+                                let (bitmap_x, bitmap_y) = if cfg!(target_os = "macos")
+                                    && self.webgpu.is_some()
+                                    && glyph.scale == 1.
+                                {
+                                    (
+                                        pixel_aligned_origin(pos_x + left, left),
+                                        pixel_aligned_origin(pos_y, top),
+                                    )
+                                } else {
+                                    (pos_x + left, pos_y)
+                                };
 
                                 let mut quad = layers.allocate(1)?;
                                 quad.set_position(
-                                    pos_x + left,
-                                    pos_y,
-                                    pos_x + left + width,
-                                    pos_y + height,
+                                    bitmap_x,
+                                    bitmap_y,
+                                    bitmap_x + width,
+                                    bitmap_y + height,
                                 );
                                 self.resolve_text(colors, inherited_colors).apply(&mut quad);
                                 quad.set_texture(texture.texture_coords());
@@ -1242,5 +1329,20 @@ impl super::TermWindow {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VerticalAlign;
+
+    #[test]
+    fn vertical_align_middle_snaps_to_whole_pixels() {
+        assert_eq!(VerticalAlign::Top.offset(53., 38.), 0.);
+        assert_eq!(VerticalAlign::Bottom.offset(53., 38.), 15.);
+        assert_eq!(VerticalAlign::Middle.offset(54., 38.), 8.);
+        assert_eq!(VerticalAlign::Middle.offset(53., 38.), 7.);
+        assert_eq!(VerticalAlign::Middle.offset(38., 38.), 0.);
+        assert_eq!(VerticalAlign::Middle.offset(30., 31.), -1.);
     }
 }

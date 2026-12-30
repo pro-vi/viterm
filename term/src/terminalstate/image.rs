@@ -1,3 +1,4 @@
+use crate::terminalstate::ScreenKind;
 use crate::{Position, StableRowIndex, TerminalState};
 use anyhow::Context;
 use humansize::{SizeFormatter, DECIMAL};
@@ -14,6 +15,8 @@ pub struct PlacementInfo {
     pub first_row: StableRowIndex,
     pub rows: usize,
     pub cols: usize,
+    /// The screen that `first_row` refers to
+    pub screen: ScreenKind,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -235,14 +238,21 @@ impl TerminalState {
                     params.placement_id,
                 ));
                 match params.style {
-                    ImageAttachStyle::Kitty => cell.attrs_mut().attach_image(img),
+                    ImageAttachStyle::Kitty => {
+                        cell.attrs_mut().attach_image(img);
+                        self.screen_mut().set_cell_clearing_image_placements(
+                            cursor_x + x,
+                            cursor_y,
+                            &cell,
+                            seqno,
+                        );
+                    }
                     ImageAttachStyle::Sixel | ImageAttachStyle::Iterm => {
-                        cell.attrs_mut().set_image(img)
+                        cell.attrs_mut().set_image(img);
+                        self.screen_mut()
+                            .set_cell(cursor_x + x, cursor_y, &cell, seqno);
                     }
                 };
-
-                self.screen_mut()
-                    .set_cell(cursor_x + x, cursor_y, &cell, seqno);
                 xpos += x_delta;
             }
             ypos += y_delta;
@@ -279,6 +289,7 @@ impl TerminalState {
             first_row,
             rows: height_in_cells,
             cols: width_in_cells,
+            screen: self.screen.active_kind(),
         })
     }
 

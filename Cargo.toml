@@ -14,6 +14,7 @@ members = [
   "wezterm-mux-server",
   "wezterm-open-url",
   "wezterm-ssh",
+  "wezterm-stats",
   "wezterm-surface",
   "wezterm-uds",
 ]
@@ -144,6 +145,7 @@ mio = "0.8"
 mlua = "0.9"
 mux = { path = "mux" }
 mux-lua = { path = "lua-api-crates/mux" }
+naga = "25.0.1"
 names = { version = "0.12", default-features = false }
 nix = "0.29"
 notify = "5.0.0"
@@ -256,6 +258,7 @@ wezterm-input-types = { version="0.1", path = "wezterm-input-types", default-fea
 wezterm-mux-server-impl = { path = "wezterm-mux-server-impl" }
 wezterm-open-url = { path = "wezterm-open-url" }
 wezterm-ssh = { path = "wezterm-ssh" }
+wezterm-stats = { path = "wezterm-stats" }
 wezterm-surface = { path = "wezterm-surface" }
 wezterm-term = { path = "term" }
 wezterm-toast-notification = { path = "wezterm-toast-notification" }

@@ -17,7 +17,41 @@ impl From<u32> for LocalProcessStatus {
     }
 }
 
+/// Obtain info block for a pid.
+/// Note that the process could have gone away since we first
+/// observed the pid and the time we call this, so we must
+/// be able to tolerate this failing.
+fn info_for_pid(pid: libc::pid_t) -> Option<libc::proc_bsdinfo> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let wanted_size = std::mem::size_of::<libc::proc_bsdinfo>() as _;
+    let res = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut _ as *mut _,
+            wanted_size,
+        )
+    };
+
+    if res == wanted_size {
+        Some(info)
+    } else {
+        None
+    }
+}
+
 impl LocalProcessInfo {
+    /// Parent pid and start time in microseconds since the Unix epoch.
+    /// Unlike with_root_pid, this reads neither arguments nor descendants.
+    pub fn parent_and_start_time(pid: u32) -> Option<(u32, u64)> {
+        let info = info_for_pid(pid as _)?;
+        Some((
+            info.pbi_ppid,
+            info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+        ))
+    }
+
     pub fn current_working_dir(pid: u32) -> Option<PathBuf> {
         let mut pathinfo: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of_val(&pathinfo) as libc::c_int;
@@ -99,30 +133,6 @@ impl LocalProcessInfo {
 
                 unsafe { pids.set_len(n) };
                 return pids;
-            }
-        }
-
-        /// Obtain info block for a pid.
-        /// Note that the process could have gone away since we first
-        /// observed the pid and the time we call this, so we must
-        /// be able to tolerate this failing.
-        fn info_for_pid(pid: libc::pid_t) -> Option<libc::proc_bsdinfo> {
-            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-            let wanted_size = std::mem::size_of::<libc::proc_bsdinfo>() as _;
-            let res = unsafe {
-                libc::proc_pidinfo(
-                    pid,
-                    libc::PROC_PIDTBSDINFO,
-                    0,
-                    &mut info as *mut _ as *mut _,
-                    wanted_size,
-                )
-            };
-
-            if res == wanted_size {
-                Some(info)
-            } else {
-                None
             }
         }
 

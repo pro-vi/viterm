@@ -61,6 +61,16 @@ pub struct Rule {
     pub highlight: usize,
 }
 
+// A key binding containing rules compares their configuration, not the
+// allocation used to compile the expression.
+impl PartialEq for Rule {
+    fn eq(&self, other: &Self) -> bool {
+        self.regex.as_str() == other.regex.as_str()
+            && self.format == other.format
+            && self.highlight == other.highlight
+    }
+}
+
 struct RegexWrap(Regex);
 
 impl FromDynamic for RegexWrap {

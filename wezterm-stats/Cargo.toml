@@ -1,0 +1,16 @@
+[package]
+name = "wezterm-stats"
+version = "0.1.0"
+edition = "2018"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+config.workspace = true
+hdrhistogram.workspace = true
+lazy_static.workspace = true
+metrics.workspace = true
+tabout.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc.workspace = true

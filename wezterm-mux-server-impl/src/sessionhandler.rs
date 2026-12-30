@@ -1,4 +1,4 @@
-use crate::PKI;
+use crate::{RequestLog, PKI};
 use anyhow::{anyhow, Context};
 use codec::*;
 use config::TermConfig;
@@ -229,8 +229,18 @@ fn push_pane_changes(
     maybe_push_pane_changes(&pane, sender, per_pane)
 }
 
+/// What a connection may ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Full,
+    /// Only requests that change nothing; others are answered with an error.
+    ReadOnly,
+}
+
 pub struct SessionHandler {
     to_write_tx: PduSender,
+    access: Access,
+    pub(crate) request_log: Option<RequestLog>,
     per_pane: HashMap<TabId, Arc<Mutex<PerPane>>>,
     client_id: Option<Arc<ClientId>>,
     proxy_client_id: Option<ClientId>,
@@ -272,10 +282,17 @@ impl SessionHandler {
     pub fn new(to_write_tx: PduSender) -> Self {
         Self {
             to_write_tx,
+            access: Access::Full,
+            request_log: None,
             per_pane: HashMap::new(),
             client_id: None,
             proxy_client_id: None,
         }
+    }
+
+    pub fn with_access(mut self, access: Access) -> Self {
+        self.access = access;
+        self
     }
 
     pub(crate) fn per_pane(&mut self, pane_id: PaneId) -> Arc<Mutex<PerPane>> {
@@ -284,6 +301,13 @@ impl SessionHandler {
                 .entry(pane_id)
                 .or_insert_with(|| Arc::new(Mutex::new(PerPane::default()))),
         )
+    }
+
+    /// Call this when the client is told which pane has the focus.
+    pub fn follows_focus(&self, pane_id: PaneId) {
+        if let Some(client_id) = &self.client_id {
+            Mux::get().client_follows_focus(client_id, pane_id);
+        }
     }
 
     pub fn schedule_pane_push(&mut self, pane_id: PaneId) {
@@ -300,23 +324,43 @@ impl SessionHandler {
         let start = Instant::now();
         let sender = self.to_write_tx.clone();
         let serial = decoded.serial;
-
-        if let Some(client_id) = &self.client_id {
-            if decoded.pdu.is_user_input() {
-                Mux::get().client_had_input(client_id);
-            }
-        }
+        let pdu_name = decoded.pdu.pdu_name();
+        let refused = self.access == Access::ReadOnly && !decoded.pdu.only_reads();
+        let request = self
+            .request_log
+            .as_mut()
+            .and_then(|log| log.begin(&decoded.pdu, refused));
 
         let send_response = move |result: anyhow::Result<Pdu>| {
+            if let Some(request) = &request {
+                request.finish(&result);
+            }
             let pdu = match result {
                 Ok(pdu) => pdu,
                 Err(err) => Pdu::ErrorResponse(ErrorResponse {
                     reason: format!("Error: {err:#}"),
                 }),
             };
-            log::trace!("{} processing time {:?}", serial, start.elapsed());
+            let elapsed = start.elapsed();
+            metrics::histogram!("mux.server.pdu", "pdu" => pdu_name).record(elapsed);
+            log::trace!("{} processing time {:?}", serial, elapsed);
             sender.send(DecodedPdu { pdu, serial }).ok();
         };
+
+        if refused {
+            send_response(Err(anyhow!(
+                "{} is refused: this socket answers questions, and \
+                 takes no request that changes something",
+                decoded.pdu.pdu_name()
+            )));
+            return;
+        }
+
+        if let Some(client_id) = &self.client_id {
+            if decoded.pdu.is_user_input() {
+                Mux::get().client_had_input(client_id);
+            }
+        }
 
         fn catch<F, SND>(f: F, send_response: SND)
         where
@@ -336,10 +380,28 @@ impl SessionHandler {
                     catch(
                         move || {
                             let mux = Mux::get();
-                            let mut window = mux
+                            if !mux.set_window_workspace(window_id, &workspace) {
+                                anyhow::bail!("window {} is invalid", window_id);
+                            }
+                            Ok(Pdu::UnitResponse(UnitResponse {}))
+                        },
+                        send_response,
+                    )
+                })
+                .detach();
+            }
+            Pdu::SetWindowTabOrder(SetWindowTabOrder { window_id, tab_ids }) => {
+                spawn_into_main_thread(async move {
+                    catch(
+                        move || {
+                            let mux = Mux::get();
+                            let moved = mux
                                 .get_window_mut(window_id)
-                                .ok_or_else(|| anyhow!("window {} is invalid", window_id))?;
-                            window.set_workspace(&workspace);
+                                .ok_or_else(|| anyhow!("window {} is invalid", window_id))?
+                                .set_tab_order(&tab_ids);
+                            if moved {
+                                mux.notify(MuxNotification::WindowTabOrderChanged(window_id));
+                            }
                             Ok(Pdu::UnitResponse(UnitResponse {}))
                         },
                         send_response,
@@ -490,19 +552,23 @@ impl SessionHandler {
             Pdu::WriteToPane(WriteToPane { pane_id, data }) => {
                 let sender = self.to_write_tx.clone();
                 let per_pane = self.per_pane(pane_id);
+                let client_id = self.client_id.clone();
                 spawn_into_main_thread(async move {
-                    catch(
-                        move || {
-                            let mux = Mux::get();
-                            let pane = mux
-                                .get_pane(pane_id)
-                                .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
-                            pane.writer().write_all(&data)?;
-                            maybe_push_pane_changes(&pane, sender, per_pane)?;
-                            Ok(Pdu::UnitResponse(UnitResponse {}))
-                        },
-                        send_response,
-                    );
+                    let result = async {
+                        let pane = pane_for_input(pane_id, &client_id, Mux::input_from)?;
+                        let (done, written) = smol::channel::bounded(1);
+                        pane.submit_input(
+                            data,
+                            Box::new(move |result| {
+                                let _ = done.try_send(result);
+                            }),
+                        )?;
+                        written.recv().await.context("terminal writer stopped")??;
+                        maybe_push_pane_changes(&pane, sender, per_pane)?;
+                        Ok(Pdu::UnitResponse(UnitResponse {}))
+                    }
+                    .await;
+                    send_response(result);
                 })
                 .detach();
             }
@@ -548,13 +614,11 @@ impl SessionHandler {
             Pdu::SendPaste(SendPaste { pane_id, data }) => {
                 let sender = self.to_write_tx.clone();
                 let per_pane = self.per_pane(pane_id);
+                let client_id = self.client_id.clone();
                 spawn_into_main_thread(async move {
                     catch(
                         move || {
-                            let mux = Mux::get();
-                            let pane = mux
-                                .get_pane(pane_id)
-                                .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
+                            let pane = pane_for_input(pane_id, &client_id, Mux::input_from)?;
                             pane.send_paste(&data)?;
                             maybe_push_pane_changes(&pane, sender, per_pane)?;
                             Ok(Pdu::UnitResponse(UnitResponse {}))
@@ -718,13 +782,11 @@ impl SessionHandler {
             }) => {
                 let sender = self.to_write_tx.clone();
                 let per_pane = self.per_pane(pane_id);
+                let client_id = self.client_id.clone();
                 spawn_into_main_thread(async move {
                     catch(
                         move || {
-                            let mux = Mux::get();
-                            let pane = mux
-                                .get_pane(pane_id)
-                                .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
+                            let pane = pane_for_input(pane_id, &client_id, Mux::key_from)?;
                             pane.key_down(event.key, event.modifiers)?;
 
                             // For a key press, we want to always send back the
@@ -751,13 +813,11 @@ impl SessionHandler {
             Pdu::SendMouseEvent(SendMouseEvent { pane_id, event }) => {
                 let sender = self.to_write_tx.clone();
                 let per_pane = self.per_pane(pane_id);
+                let client_id = self.client_id.clone();
                 spawn_into_main_thread(async move {
                     catch(
                         move || {
-                            let mux = Mux::get();
-                            let pane = mux
-                                .get_pane(pane_id)
-                                .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
+                            let pane = pane_for_input(pane_id, &client_id, Mux::input_from)?;
                             pane.mouse_event(event)?;
                             maybe_push_pane_changes(&pane, sender, per_pane)?;
                             Ok(Pdu::UnitResponse(UnitResponse {}))
@@ -788,6 +848,18 @@ impl SessionHandler {
                 let client_id = self.client_id.clone();
                 spawn_into_main_thread(async move {
                     schedule_move_pane(request, send_response, client_id);
+                })
+                .detach();
+            }
+
+            Pdu::GetPanePasswordInput(GetPanePasswordInput { pane_id }) => {
+                spawn_into_main_thread(async move {
+                    let password_input = Mux::get()
+                        .get_pane(pane_id)
+                        .and_then(|pane| pane.password_input());
+                    send_response(Ok(Pdu::GetPanePasswordInputResponse(
+                        GetPanePasswordInputResponse { password_input },
+                    )));
                 })
                 .detach();
             }
@@ -959,6 +1031,46 @@ impl SessionHandler {
                 })
                 .detach();
             }
+            Pdu::SetWindowName(SetWindowName { window_id, name }) => {
+                spawn_into_main_thread(async move {
+                    catch(
+                        move || {
+                            let mux = Mux::get();
+                            let mut window = mux
+                                .get_window_mut(window_id)
+                                .ok_or_else(|| anyhow!("no such window {window_id}"))?;
+
+                            window.set_name(&name);
+
+                            Ok(Pdu::UnitResponse(UnitResponse {}))
+                        },
+                        send_response,
+                    )
+                })
+                .detach();
+            }
+            Pdu::ListWindowNames(ListWindowNames {}) => {
+                spawn_into_main_thread(async move {
+                    catch(
+                        move || {
+                            let mux = Mux::get();
+                            let mut names = HashMap::new();
+                            for window_id in mux.iter_windows() {
+                                if let Some(window) = mux.get_window(window_id) {
+                                    if !window.get_name().is_empty() {
+                                        names.insert(window_id, window.get_name().to_string());
+                                    }
+                                }
+                            }
+                            Ok(Pdu::ListWindowNamesResponse(ListWindowNamesResponse {
+                                names,
+                            }))
+                        },
+                        send_response,
+                    )
+                })
+                .detach();
+            }
             Pdu::TabTitleChanged(TabTitleChanged { tab_id, title }) => {
                 spawn_into_main_thread(async move {
                     catch(
@@ -1065,12 +1177,14 @@ impl SessionHandler {
             | Pdu::WindowWorkspaceChanged { .. }
             | Pdu::GetTlsCredsResponse { .. }
             | Pdu::GetClientListResponse { .. }
+            | Pdu::ListWindowNamesResponse { .. }
             | Pdu::PaneRemoved { .. }
             | Pdu::PaneFocused { .. }
             | Pdu::TabResized { .. }
             | Pdu::GetImageCellResponse { .. }
             | Pdu::MovePaneToNewTabResponse { .. }
             | Pdu::TabAddedToWindow { .. }
+            | Pdu::GetPanePasswordInputResponse { .. }
             | Pdu::GetPaneRenderableDimensionsResponse { .. }
             | Pdu::ErrorResponse { .. } => {
                 send_response(Err(anyhow!("expected a request, got {:?}", decoded.pdu)))
@@ -1128,6 +1242,23 @@ fn schedule_domain_spawn_v2<SND>(
 {
     promise::spawn::spawn(async move { send_response(domain_spawn_v2(spawn, client_id).await) })
         .detach();
+}
+
+/// The pane that a client sends input to.  Call this before the pane gets the input.
+/// `report` tells the mux of it.
+fn pane_for_input(
+    pane_id: PaneId,
+    client_id: &Option<Arc<ClientId>>,
+    report: fn(&Mux, &Arc<ClientId>, &dyn Pane),
+) -> anyhow::Result<Arc<dyn Pane>> {
+    let mux = Mux::get();
+    let pane = mux
+        .get_pane(pane_id)
+        .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
+    if let Some(client_id) = client_id {
+        report(&mux, client_id, &*pane);
+    }
+    Ok(pane)
 }
 
 fn schedule_split_pane<SND>(split: SplitPane, send_response: SND, client_id: Option<Arc<ClientId>>)
@@ -1222,4 +1353,44 @@ async fn move_pane(
         tab_id: tab.tab_id(),
         window_id,
     }))
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    #[test]
+    fn a_read_only_connection_gets_answers_and_no_changes() {
+        let sent = Arc::new(Mutex::new(vec![]));
+        let answers = Arc::clone(&sent);
+        let sender = PduSender::new(move |decoded| {
+            answers.lock().unwrap().push(decoded);
+            Ok(())
+        });
+        let mut handler = SessionHandler::new(sender).with_access(Access::ReadOnly);
+        // This thread has no Mux, so only a request that goes no further than
+        // the check is answered here.
+        handler.process_one(DecodedPdu {
+            serial: 1,
+            pdu: Pdu::KillPane(KillPane { pane_id: 42 }),
+        });
+        handler.process_one(DecodedPdu {
+            serial: 2,
+            pdu: Pdu::Ping(Ping {}),
+        });
+        let sent = sent.lock().unwrap();
+        match sent.as_slice() {
+            [DecodedPdu {
+                serial: 1,
+                pdu: Pdu::ErrorResponse(refusal),
+            }, DecodedPdu {
+                serial: 2,
+                pdu: Pdu::Pong(_),
+            }] => assert!(
+                refusal.reason.contains("KillPane is refused"),
+                "{refusal:?}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
 }

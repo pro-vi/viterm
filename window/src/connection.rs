@@ -5,10 +5,24 @@ use config::keyassignment::KeyAssignment;
 use config::DimensionContext;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 thread_local! {
     static CONN: RefCell<Option<Rc<Connection>>> = RefCell::new(None);
+}
+
+static START_AS_ACCESSORY: AtomicBool = AtomicBool::new(false);
+
+/// Configure the GUI connection to start as an accessory application (no Dock
+/// tile on macOS) until `ConnectionOps::promote_to_regular_application` runs.
+pub fn set_start_as_accessory(accessory: bool) {
+    START_AS_ACCESSORY.store(accessory, Ordering::Relaxed);
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn start_as_accessory() -> bool {
+    START_AS_ACCESSORY.load(Ordering::Relaxed)
 }
 
 fn nop_event_handler(_event: ApplicationEvent) {}
@@ -73,6 +87,11 @@ pub trait ConnectionOps {
     /// focus away from it.
     fn hide_application(&self) {}
 
+    /// Promote an accessory application to a regular foreground application
+    /// (on macOS, switching from `NSApplicationActivationPolicyAccessory` to
+    /// `NSApplicationActivationPolicyRegular` so it claims a Dock tile).
+    fn promote_to_regular_application(&self) {}
+
     /// Perform the system beep/notification sound
     fn beep(&self) {}
 
@@ -133,5 +152,19 @@ pub trait ConnectionOps {
             width,
             height,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_as_accessory_defaults_false_and_toggles() {
+        assert!(!start_as_accessory());
+        set_start_as_accessory(true);
+        assert!(start_as_accessory());
+        set_start_as_accessory(false);
+        assert!(!start_as_accessory());
     }
 }

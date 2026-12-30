@@ -8,11 +8,13 @@ use wezterm_client::domain::{ClientDomain, ClientDomainConfig};
 pub mod dispatch;
 pub mod local;
 pub mod pki;
+mod request_log;
 pub mod sessionhandler;
+pub use request_log::RequestLog;
 
 fn client_domains(config: &config::ConfigHandle) -> Vec<ClientDomainConfig> {
     let mut domains = vec![];
-    for unix_dom in &config.unix_domains {
+    for unix_dom in config.unix_domains() {
         domains.push(ClientDomainConfig::Unix(unix_dom.clone()));
     }
 

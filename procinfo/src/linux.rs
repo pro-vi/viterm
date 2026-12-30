@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use super::*;
+use libc::pid_t;
 
 impl From<&str> for LocalProcessStatus {
     fn from(s: &str) -> Self {
@@ -20,7 +21,38 @@ impl From<&str> for LocalProcessStatus {
     }
 }
 
+struct LinuxStat {
+    pid: pid_t,
+    name: String,
+    status: String,
+    ppid: pid_t,
+    // Time process started after boot, measured in ticks
+    starttime: u64,
+}
+
+fn info_for_pid(pid: pid_t) -> Option<LinuxStat> {
+    let data = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    let (_pid_space, name) = data.split_once('(')?;
+    let (name, fields) = name.rsplit_once(')')?;
+    let fields = fields.split_whitespace().collect::<Vec<_>>();
+
+    Some(LinuxStat {
+        pid,
+        name: name.to_string(),
+        status: fields.first()?.to_string(),
+        ppid: fields.get(1)?.parse().ok()?,
+        starttime: fields.get(19)?.parse().ok()?,
+    })
+}
+
 impl LocalProcessInfo {
+    /// Parent pid and start time in clock ticks since boot (/proc/pid/stat).
+    /// Unlike with_root_pid, this reads neither arguments nor descendants.
+    pub fn parent_and_start_time(pid: u32) -> Option<(u32, u64)> {
+        let info = info_for_pid(pid as _)?;
+        Some((info.ppid as u32, info.starttime))
+    }
+
     pub fn current_working_dir(pid: u32) -> Option<PathBuf> {
         std::fs::read_link(format!("/proc/{}/cwd", pid)).ok()
     }
@@ -30,8 +62,6 @@ impl LocalProcessInfo {
     }
 
     pub fn with_root_pid(pid: u32) -> Option<Self> {
-        use libc::pid_t;
-
         let pid = pid as pid_t;
 
         fn all_pids() -> Vec<pid_t> {
@@ -52,30 +82,6 @@ impl LocalProcessInfo {
                 }
             }
             pids
-        }
-
-        struct LinuxStat {
-            pid: pid_t,
-            name: String,
-            status: String,
-            ppid: pid_t,
-            // Time process started after boot, measured in ticks
-            starttime: u64,
-        }
-
-        fn info_for_pid(pid: pid_t) -> Option<LinuxStat> {
-            let data = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
-            let (_pid_space, name) = data.split_once('(')?;
-            let (name, fields) = name.rsplit_once(')')?;
-            let fields = fields.split_whitespace().collect::<Vec<_>>();
-
-            Some(LinuxStat {
-                pid,
-                name: name.to_string(),
-                status: fields.first()?.to_string(),
-                ppid: fields.get(1)?.parse().ok()?,
-                starttime: fields.get(19)?.parse().ok()?,
-            })
         }
 
         fn exe_for_pid(pid: pid_t) -> PathBuf {

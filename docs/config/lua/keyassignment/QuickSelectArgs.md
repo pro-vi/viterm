@@ -29,6 +29,7 @@ config.keys = {
 The `QuickSelectArgs` struct allows for the following fields:
 
 * `patterns` - if present, completely overrides the normal set of patterns and uses only the patterns specified
+* `target_rules` - adds [visible text targets](../config/hover_preview.md#visible-text-targets) using the same rules as hover previews. The rule's formatted value goes to the clipboard, paste or `window:get_selection_text_for_pane(pane)` in the action callback. A target gets one label even if it crosses several rows. Wider search matches such as a URL or a source location keep their original value. This option augments the current viewport only. The normal search still covers `scope_lines`.
 * `alphabet` - if present, this alphabet is used instead of [quick_select_alphabet](../config/quick_select_alphabet.md)
 * `action` - if present, this key assignment action is performed as if by [window:perform_action](../window/perform_action.md) when an item is selected.  The normal clipboard action is NOT performed in this case.
 * `skip_action_on_paste` - overrides whether `action` is performed after an item is selected using a capital value (when paste occurs). {{since('nightly', inline=True)}}

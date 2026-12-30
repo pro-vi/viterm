@@ -15,6 +15,12 @@ use objc::*;
 
 const CLS_NAME: &str = "WezTermAppDelegate";
 
+extern "C" fn application_will_resign_active(_self: &Object, _sel: Sel, _notif: id) {
+    if let Some(conn) = Connection::get() {
+        conn.release_secure_input();
+    }
+}
+
 extern "C" fn application_should_terminate(
     _self: &mut Object,
     _sel: Sel,
@@ -98,6 +104,7 @@ extern "C" fn wezterm_perform_key_assignment(
     _sel: Sel,
     menu_item: *mut Object,
 ) {
+    let _dispatch = super::input_state::Dispatch::enter();
     let menu_item = crate::os::macos::menu::MenuItem::with_menu_item(menu_item);
     // Safe because weztermPerformKeyAssignment: is only used with KeyAssignment
     let action = menu_item.get_represented_item();
@@ -150,6 +157,10 @@ fn get_class() -> &'static Class {
         cls.add_ivar::<BOOL>("launched");
 
         unsafe {
+            cls.add_method(
+                sel!(applicationWillResignActive:),
+                application_will_resign_active as extern "C" fn(&Object, Sel, id),
+            );
             cls.add_method(
                 sel!(applicationShouldTerminate:),
                 application_should_terminate as extern "C" fn(&mut Object, Sel, *mut Object) -> u64,

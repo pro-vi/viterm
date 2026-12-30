@@ -1,4 +1,5 @@
-use crate::sessionhandler::{PduSender, SessionHandler};
+use crate::sessionhandler::{Access, PduSender, SessionHandler};
+use crate::RequestLog;
 use anyhow::Context;
 use async_ossl::AsyncSslStream;
 use codec::{DecodedPdu, Pdu};
@@ -52,7 +53,7 @@ fn enqueue_notification(
     tx.try_send(Item::Notif(notification)).is_ok()
 }
 
-pub async fn process<T>(stream: T) -> anyhow::Result<()>
+pub async fn process<T>(stream: T, access: Access, log: Option<RequestLog>) -> anyhow::Result<()>
 where
     T: 'static,
     T: std::io::Read,
@@ -62,10 +63,14 @@ where
     T: async_io::IoSafe,
 {
     let stream = smol::Async::new(stream)?;
-    process_async(stream).await
+    process_async(stream, access, log).await
 }
 
-pub async fn process_async<T>(stream: Async<T>) -> anyhow::Result<()>
+pub async fn process_async<T>(
+    stream: Async<T>,
+    access: Access,
+    log: Option<RequestLog>,
+) -> anyhow::Result<()>
 where
     T: 'static,
     T: std::io::Read,
@@ -87,7 +92,8 @@ where
                 .map_err(|e| anyhow::anyhow!("{:?}", e))
         }
     });
-    let mut handler = SessionHandler::new(pdu_sender);
+    let mut handler = SessionHandler::new(pdu_sender).with_access(access);
+    handler.request_log = log;
     let render_subscribed = handler.render_subscription();
 
     {
@@ -195,7 +201,25 @@ where
                     stream.flush().await.context("flushing PDU to client")?;
                 }
             }
+            Ok(Item::Notif(MuxNotification::WindowTabOrderChanged(window_id))) => {
+                // A client re-reads the pane list on TabAddedToWindow and
+                // does not use its tab_id, so the first tab stands in. A PDU
+                // of its own for the new order would make a client that
+                // predates it drop the connection.
+                let tab_id = {
+                    let mux = Mux::get();
+                    mux.get_window(window_id)
+                        .and_then(|w| w.get_tab_at_idx(0).map(|tab| tab.tab_id()))
+                };
+                if let Some(tab_id) = tab_id {
+                    Pdu::TabAddedToWindow(codec::TabAddedToWindow { tab_id, window_id })
+                        .encode_async(&mut stream, 0)
+                        .await?;
+                    stream.flush().await.context("flushing PDU to client")?;
+                }
+            }
             Ok(Item::Notif(MuxNotification::PaneFocused(pane_id))) => {
+                handler.follows_focus(pane_id);
                 Pdu::PaneFocused(codec::PaneFocused { pane_id })
                     .encode_async(&mut stream, 0)
                     .await?;
@@ -219,6 +243,9 @@ where
                     .await?;
                 stream.flush().await.context("flushing PDU to client")?;
             }
+            // Not pushed: a client that predates a pushed PDU drops the
+            // connection. Clients ask for names with ListWindowNames.
+            Ok(Item::Notif(MuxNotification::WindowNameChanged { .. })) => {}
             Ok(Item::Notif(MuxNotification::WorkspaceRenamed {
                 old_workspace,
                 new_workspace,

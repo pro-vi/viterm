@@ -1,3 +1,7 @@
+#[cfg(target_os = "macos")]
+#[path = "build/host_inputs.rs"]
+mod host_inputs;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
@@ -153,6 +157,25 @@ END
 
     #[cfg(target_os = "macos")]
     {
+        host_inputs::emit().expect("window host compatibility");
+        let source = "src/gui_engine/surface.m";
+        println!("cargo:rerun-if-changed={source}");
+        cc::Build::new()
+            .file(source)
+            .flag("-fobjc-arc")
+            .flag("-Wno-deprecated-declarations")
+            .compile("gui_surface");
+        for framework in [
+            "Foundation",
+            "Security",
+            "Metal",
+            "IOSurface",
+            "QuartzCore",
+            "AppKit",
+        ] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        println!("cargo:rustc-link-lib=bsm");
         use anyhow::Context as _;
         let profile = std::env::var("PROFILE").unwrap();
         let repo_dir = std::env::current_dir()
@@ -172,7 +195,7 @@ END
             .and_then(|s| Ok(std::path::PathBuf::from(s)))
             .unwrap_or(repo_dir.join("target").join(profile));
         let dest_plist = build_target_dir.join("Info.plist");
-        println!("cargo:rerun-if-changed=assets/macos/WezTerm.app/Contents/Info.plist");
+        println!("cargo:rerun-if-changed=../assets/macos/WezTerm.app/Contents/Info.plist");
 
         std::fs::copy(&src_plist, &dest_plist)
             .context(format!(

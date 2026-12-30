@@ -7,9 +7,10 @@ use portable_pty::cmdbuilder::CommandBuilder;
 use std::ffi::OsString;
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use wezterm_gui_subcommands::*;
+use wezterm_mux_server_impl::local::LocalListener;
 use wezterm_mux_server_impl::update_mux_domains_for_server;
 
 mod daemonize;
@@ -75,7 +76,6 @@ fn main() {
 fn run() -> anyhow::Result<()> {
     env_bootstrap::bootstrap();
 
-    //stats::Stats::init()?;
     config::designate_this_as_the_main_thread();
     let _saver = umask::UmaskSaver::new();
 
@@ -185,6 +185,10 @@ fn run() -> anyhow::Result<()> {
         }
     }
 
+    // Past the re-exec above, this is the process that serves. Its stats table
+    // prints when the config sets `periodic_stat_logging`.
+    wezterm_stats::Stats::init("mux")?;
+
     // Remove some environment variables that aren't super helpful or
     // that are potentially misleading when we're starting up the
     // server.
@@ -235,6 +239,13 @@ fn run() -> anyhow::Result<()> {
         e
     })?;
 
+    let _config_subscription = config::subscribe_to_config_reload(|| {
+        // The config is locked now, so read it later.
+        promise::spawn::spawn_into_main_thread(async { update_priority() }).detach();
+        true
+    });
+    update_priority();
+
     let activity = Activity::new();
 
     promise::spawn::spawn(async move {
@@ -248,6 +259,49 @@ fn run() -> anyhow::Result<()> {
     loop {
         executor.tick()?;
     }
+}
+
+/// A keystroke and its echo pass through this thread, and through the one on which
+/// async-io waits for sockets.  On macOS, let both run ahead of ordinary programs if
+/// the config says so.  The role set here also lets the threads that write to a pty
+/// raise themselves, and the mux raise the program that a person types into.  Call
+/// this on the main thread, outside `block_on`.
+fn update_priority() {
+    use promise::priority::{
+        lower_reactor_thread, lower_this_thread, raise_reactor_thread, raise_this_thread,
+        set_app_role,
+    };
+
+    // Another process can change the role of this one.  A reload that does not
+    // change this option must not undo that.
+    static APPLIED: Mutex<Option<bool>> = Mutex::new(None);
+    let on = configuration().mux_server_interactive_priority;
+    if APPLIED.lock().unwrap().replace(on) == Some(on) {
+        return;
+    }
+
+    let role = set_app_role(on);
+    if !on {
+        Mux::get().lower_typed_program();
+    }
+    let (this_thread, reactor_thread) = if on {
+        (raise_this_thread(), raise_reactor_thread())
+    } else {
+        (lower_this_thread(), lower_reactor_thread())
+    };
+    let mut report = vec![];
+    for (name, value) in [
+        ("role", role),
+        ("main thread priority", this_thread),
+        ("async-io", reactor_thread),
+    ] {
+        match value {
+            Ok(Some(value)) => report.push(format!("{name} {value}")),
+            Ok(None) => return, // not on this system
+            Err(err) => log::warn!("scheduling: {name}: {err:#}"),
+        }
+    }
+    log::info!("scheduling: {}", report.join(", "));
 }
 
 async fn trigger_mux_startup(lua: Option<Rc<mlua::Lua>>) -> anyhow::Result<()> {
@@ -310,7 +364,7 @@ mod ossl;
 pub fn spawn_listener() -> anyhow::Result<()> {
     let config = configuration();
     let mut listening = std::collections::HashSet::new();
-    for unix_dom in &config.unix_domains {
+    for unix_dom in &config.unix_domains() {
         let sock_path = unix_dom.socket_path();
         std::env::set_var("WEZTERM_UNIX_SOCKET", &sock_path);
         // Domains that name the same socket share its listener; a second
@@ -318,10 +372,11 @@ pub fn spawn_listener() -> anyhow::Result<()> {
         if !listening.insert(sock_path) {
             continue;
         }
-        let mut listener = wezterm_mux_server_impl::local::LocalListener::with_domain(unix_dom)?;
-        thread::spawn(move || {
-            listener.run();
-        });
+        for mut listener in LocalListener::for_server(unix_dom)? {
+            thread::spawn(move || {
+                listener.run();
+            });
+        }
     }
 
     for tls_server in &config.tls_servers {

@@ -12,6 +12,10 @@ Typing the label will select the pane, take an action and exit selection mode.
 Pressing `Escape` or `CTRL-g` will exit pane selection mode without taking any
 action.
 
+Each label stays with the pane it was assigned to, even if the panes are
+reordered. If a pane disappears, typing its label cannot select another
+pane. Leaving the selector restores the original tab's zoom setting.
+
 The available actions are:
 
 * `mode="Activate"` - activate the selected pane. This is the default mode.

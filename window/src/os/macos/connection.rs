@@ -1,17 +1,21 @@
 // let () = msg_send! is a common pattern for objc
 #![allow(clippy::let_unit_value)]
 
-use super::nsstring_to_str;
 use super::window::WindowInner;
+use super::{nsstring, nsstring_to_str};
 use crate::connection::ConnectionOps;
 use crate::macos::from_yes_no;
 use crate::os::macos::app::create_app_delegate;
 use crate::screen::{ScreenInfo, Screens};
 use crate::spawn::*;
 use crate::Appearance;
-use cocoa::appkit::{NSApp, NSApplication, NSApplicationActivationPolicyRegular, NSScreen};
+use cocoa::appkit::{
+    NSApp, NSApplication, NSApplicationActivationPolicyAccessory,
+    NSApplicationActivationPolicyRegular, NSApplicationPresentationOptions, NSScreen,
+};
 use cocoa::base::{id, nil};
 use cocoa::foundation::{NSArray, NSInteger};
+use objc::rc::StrongPtr;
 use objc::runtime::Object;
 use objc::*;
 use serde::Deserialize;
@@ -20,11 +24,132 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::AtomicUsize;
 
+extern "C" {
+    fn EnableSecureEventInput() -> i32;
+    fn DisableSecureEventInput() -> i32;
+}
+
+pub(crate) fn is_main_thread() -> bool {
+    unsafe { from_yes_no(msg_send![class!(NSThread), isMainThread]) }
+}
+
+// Carbon counts calls across all windows. Only the main thread's
+// connection can change this count. The system-wide status also includes
+// other applications and cannot tell us whether we hold a reference.
+#[derive(Default)]
+struct SecureInput {
+    held: bool,
+    window_id: usize,
+    quitting: bool,
+}
+
+impl SecureInput {
+    fn set(&mut self, window_id: usize, wanted: bool, change: impl FnOnce(bool) -> i32) -> bool {
+        let wanted = wanted && !self.quitting;
+        if !wanted && self.window_id != window_id {
+            // A late notification from a background window must not
+            // release the key window's reference.
+            return false;
+        }
+        if self.held != wanted {
+            let status = change(wanted);
+            if status != 0 {
+                log::error!("Failed to set secure event input to {wanted}: OSStatus {status}");
+                return self.held;
+            }
+            self.held = wanted;
+        }
+        self.window_id = window_id;
+        self.held
+    }
+
+    fn change(wanted: bool) -> i32 {
+        unsafe {
+            assert!(is_main_thread());
+            if wanted {
+                EnableSecureEventInput()
+            } else {
+                DisableSecureEventInput()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod secure_input_tests {
+    use super::SecureInput;
+
+    #[test]
+    fn secure_input_is_counted_once_across_windows() {
+        let mut input = SecureInput::default();
+        let mut count = 0;
+        for (id, wanted, expected) in [
+            (1, false, 0),
+            (1, true, 1),
+            (1, true, 1),
+            (2, true, 1),
+            (1, false, 1),
+            (2, false, 0),
+            (2, false, 0),
+        ] {
+            input.set(id, wanted, |on| {
+                count += if on { 1 } else { -1 };
+                0
+            });
+            assert_eq!(count, expected);
+        }
+    }
+
+    #[test]
+    fn secure_input_retries_failed_changes_without_double_counting() {
+        let mut input = SecureInput::default();
+        assert!(!input.set(1, true, |_| -1));
+        assert!(input.set(1, true, |_| 0));
+        assert!(input.set(1, false, |_| -1));
+        assert!(input.set(1, true, |_| panic!("already held")));
+        assert!(!input.set(1, false, |_| 0));
+    }
+
+    #[test]
+    fn secure_input_stays_off_during_quit() {
+        let mut input = SecureInput::default();
+        assert!(input.set(1, true, |_| 0));
+        input.quitting = true;
+        assert!(!input.set(1, true, |on| {
+            assert!(!on);
+            0
+        }));
+        assert!(!input.set(2, true, |_| panic!("quitting")));
+    }
+}
+
 pub struct Connection {
     ns_app: id,
+    secure_input: RefCell<SecureInput>,
     pub(crate) windows: RefCell<HashMap<usize, Rc<RefCell<WindowInner>>>>,
     pub(crate) next_window_id: AtomicUsize,
     pub(crate) gl_connection: RefCell<Option<Rc<crate::egl::GlConnection>>>,
+    _no_app_nap: StrongPtr,
+}
+
+/// Keeps macOS from putting the app in App Nap for as long as the returned
+/// activity lives. macOS naps an app when nobody can see its windows, and its
+/// threads then run at priority 4. The client of a mux server takes in the
+/// output of its panes on the main thread: on a busy machine more arrives than
+/// a napping app can handle, and the rest waits in memory.
+fn prevent_app_nap() -> StrongPtr {
+    // NSActivityOptions in NSProcessInfo.h. Together they are
+    // NSActivityUserInteractive, except that an idle system may still sleep.
+    // The first alone is not enough: on macOS 26.6 it left a hidden app at
+    // priority 28, below the 31 that ordinary programs run at.
+    const USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP: u64 = 0x00ef_ffff;
+    const LATENCY_CRITICAL: u64 = 0xff_0000_0000;
+    unsafe {
+        let info: id = msg_send![class!(NSProcessInfo), processInfo];
+        StrongPtr::retain(msg_send![info,
+            beginActivityWithOptions: USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP | LATENCY_CRITICAL
+            reason: *nsstring("Keeping up with the output of mux panes")])
+    }
 }
 
 impl Connection {
@@ -35,19 +160,43 @@ impl Connection {
 
         unsafe {
             let ns_app = NSApp();
-            ns_app.setActivationPolicy_(NSApplicationActivationPolicyRegular);
+            let policy = if crate::connection::start_as_accessory() {
+                NSApplicationActivationPolicyAccessory
+            } else {
+                NSApplicationActivationPolicyRegular
+            };
+            ns_app.setActivationPolicy_(policy);
 
             let delegate = create_app_delegate();
             let () = msg_send![ns_app, setDelegate: delegate];
 
             let conn = Self {
                 ns_app,
+                secure_input: RefCell::default(),
                 windows: RefCell::new(HashMap::new()),
                 next_window_id: AtomicUsize::new(1),
                 gl_connection: RefCell::new(None),
+                _no_app_nap: prevent_app_nap(),
             };
             Ok(conn)
         }
+    }
+
+    pub(crate) fn set_secure_input(&self, window_id: usize, wanted: bool) -> (bool, bool) {
+        let mut input = self.secure_input.borrow_mut();
+        let was_held = input.held;
+        let held = input.set(window_id, wanted, SecureInput::change);
+        (held, was_held != input.held)
+    }
+
+    pub(crate) fn release_secure_input(&self) {
+        let id = self.secure_input.borrow().window_id;
+        self.set_secure_input(id, false);
+    }
+
+    pub fn shutdown_secure_input(&self) {
+        self.secure_input.borrow_mut().quitting = true;
+        self.release_secure_input();
     }
 
     pub(crate) fn next_window_id(&self) -> usize {
@@ -120,6 +269,7 @@ impl ConnectionOps for Connection {
     }
 
     fn terminate_message_loop(&self) {
+        self.shutdown_secure_input();
         unsafe {
             // bounce via an event callback to encourage stop to apply
             // to the correct level of run loop
@@ -157,6 +307,7 @@ impl ConnectionOps for Connection {
         unsafe {
             self.ns_app.run();
         }
+        self.shutdown_secure_input();
         self.windows.borrow_mut().clear();
         Ok(())
     }
@@ -164,6 +315,24 @@ impl ConnectionOps for Connection {
     fn hide_application(&self) {
         unsafe {
             let () = msg_send![self.ns_app, hide: self.ns_app];
+        }
+    }
+
+    fn promote_to_regular_application(&self) {
+        unsafe {
+            self.ns_app
+                .setActivationPolicy_(NSApplicationActivationPolicyRegular);
+            let any_simple_fullscreen = self
+                .windows
+                .borrow()
+                .values()
+                .any(|w| w.borrow().is_simple_fullscreen());
+            if any_simple_fullscreen {
+                self.ns_app.setPresentationOptions_(
+                    NSApplicationPresentationOptions::NSApplicationPresentationAutoHideMenuBar
+                        | NSApplicationPresentationOptions::NSApplicationPresentationAutoHideDock,
+                );
+            }
         }
     }
 

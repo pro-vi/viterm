@@ -4,6 +4,8 @@
 
 Returns the current event.
 For now only implemented for mouse events.
+The window passed to a mouse binding callback retains the event that
+triggered it. Two queued wheel events can have different scroll amounts.
 
 This example prints the delta scroll value
 when you scroll up with your mouse wheel while holding `CTRL`:

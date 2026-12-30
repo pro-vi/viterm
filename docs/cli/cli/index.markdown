@@ -16,6 +16,24 @@ wezterm uses the following logic to decide which one it should connect to.
   optional window class that can be used to select the appropriate GUI window
   if that GUI window was also spawned using `--class` to override the default.
 
+{{since('nightly')}}
+
+A config file given as `wezterm --config-file FILE cli` also says which servers
+you mean. If it sets [unix_domains](../../config/lua/config/unix_domains.md),
+even to an empty list, and the location found above is not the socket of one of
+them, for example because `$WEZTERM_UNIX_SOCKET` comes from the pane that the
+command runs in, the command connects to nothing and exits with an error that
+names both.
+`--prefer-mux` skips the search for a GUI instance. A file that
+fails to load is refused as well. Pass `--skip-config` in place of the file, or
+neither, to use the location as it is.
+
+If the unix domain sets
+[separate_control_socket](../../multiplexing.md#unix-domains), the location
+found in the config or inherited by a pane only answers requests that read. To
+change something, set `$WEZTERM_UNIX_SOCKET` to that path with `.control`
+appended.
+
 # Targeting Panes
 
 Various subcommands target panes via a (typically optional) `--pane-id` argument.

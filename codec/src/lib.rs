@@ -503,6 +503,21 @@ pdu! {
     GetPaneDirection: 60,
     GetPaneDirectionResponse: 61,
     AdjustPaneSize: 62,
+    SetWindowTabOrder: 63,
+    SetWindowName: 64,
+    ListWindowNames: 65,
+    ListWindowNamesResponse: 66,
+    GetPanePasswordInput: 67,
+    GetPanePasswordInputResponse: 68,
+}
+
+/// How often to log a request that the server accepts.
+/// A refusal is always logged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestLogPolicy {
+    Never,
+    FirstInput,
+    Always,
 }
 
 impl Pdu {
@@ -520,6 +535,48 @@ impl Pdu {
             | Self::SetPaneZoomed(_)
             | Self::SpawnV2(_) => true,
             _ => false,
+        }
+    }
+
+    /// Whether this request only asks. A client introduces itself with
+    /// `SetClientId` before it asks anything, so that is one of them.
+    /// `GetTlsCreds` is not: it hands out access that is not limited.
+    pub fn only_reads(&self) -> bool {
+        matches!(
+            self,
+            Self::Ping(_)
+                | Self::GetCodecVersion(_)
+                | Self::SetClientId(_)
+                | Self::GetClientList(_)
+                | Self::ListPanes(_)
+                | Self::ListWindowNames(_)
+                | Self::GetPaneDirection(_)
+                | Self::GetPaneRenderableDimensions(_)
+                | Self::GetPanePasswordInput(_)
+                | Self::GetPaneRenderChanges(_)
+                | Self::GetLines(_)
+                | Self::GetImageCell(_)
+                | Self::SearchScrollbackRequest(_)
+        )
+    }
+
+    pub fn request_log_policy(&self) -> RequestLogPolicy {
+        use RequestLogPolicy::*;
+        if self.only_reads() {
+            return Never;
+        }
+
+        match self {
+            // A line per key could reveal the length of a password.
+            Self::WriteToPane(_)
+            | Self::SendKeyDown(_)
+            | Self::SendMouseEvent(_)
+            | Self::SendPaste(_) => FirstInput,
+            // A GUI sends these while dragging a window edge, following
+            // the active pane, or applying the configuration to each pane.
+            Self::Resize(_) | Self::SetFocusedPane(_) | Self::SetPalette(_) => Never,
+            // Include new requests until we know they can be left out.
+            _ => Always,
         }
     }
 
@@ -776,6 +833,39 @@ pub struct SetWindowWorkspace {
     pub workspace: String,
 }
 
+/// Put the tabs of a window in this order; tabs it does not name keep their
+/// place (see `Window::set_tab_order`), so an empty order moves nothing and
+/// tells a client whether the server takes the request. A server that
+/// applies it tells its clients with TabAddedToWindow; one that predates it
+/// answers that the PDU is invalid.
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct SetWindowTabOrder {
+    pub window_id: WindowId,
+    pub tab_ids: Vec<TabId>,
+}
+
+/// Name a window; an empty name removes its name. Unlike its title, a
+/// window's name is changed only by this request and by `MuxWindow:set_name`,
+/// never by a pane's title escapes. A server that predates window names
+/// answers that the PDU is invalid.
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct SetWindowName {
+    pub window_id: WindowId,
+    pub name: String,
+}
+
+/// Asks for the names of the windows that have one. A server that predates
+/// window names answers that the PDU is invalid, so a client can tell a
+/// window with no name from a server that keeps none.
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct ListWindowNames {}
+
+/// Only windows that have a name are in `names`.
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct ListWindowNamesResponse {
+    pub names: HashMap<WindowId, String>,
+}
+
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
 pub struct RenameWorkspace {
     pub old_workspace: String,
@@ -797,6 +887,8 @@ pub struct NotifyAlert {
     pub alert: Alert,
 }
 
+/// Also sent, with the id of the window's first tab, when a window's tabs
+/// were put in a new order; a client re-reads the pane list for either.
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
 pub struct TabAddedToWindow {
     pub tab_id: TabId,
@@ -891,6 +983,16 @@ pub struct ActivatePaneDirection {
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
 pub struct GetPaneRenderChanges {
     pub pane_id: PaneId,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct GetPanePasswordInput {
+    pub pane_id: PaneId,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct GetPanePasswordInputResponse {
+    pub password_input: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
@@ -1249,6 +1351,27 @@ mod test {
             },
             Pdu::decode(encoded.as_slice()).unwrap()
         );
+    }
+
+    #[test]
+    fn password_input_is_a_separate_query() {
+        let query = Pdu::GetPanePasswordInput(GetPanePasswordInput { pane_id: 42 });
+        assert!(!query.is_user_input());
+        assert!(query.only_reads());
+        let mut encoded = Vec::new();
+        query.encode(&mut encoded, 1).unwrap();
+        assert_eq!(encoded, [3, 1, 67, 42]);
+        assert_eq!(Pdu::decode(encoded.as_slice()).unwrap().pdu, query);
+
+        for password_input in [None, Some(false), Some(true)] {
+            let reply =
+                Pdu::GetPanePasswordInputResponse(GetPanePasswordInputResponse { password_input });
+            assert!(!reply.only_reads());
+            encoded.clear();
+            reply.encode(&mut encoded, 1).unwrap();
+            assert_eq!(encoded[2], 68);
+            assert_eq!(Pdu::decode(encoded.as_slice()).unwrap().pdu, reply);
+        }
     }
 
     #[test]

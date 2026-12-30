@@ -22,7 +22,8 @@ use portable_pty::*;
 use rangeset::RangeSet;
 use std::io::{BufWriter, Write};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use termwiz::input::{InputEvent, KeyEvent, Modifiers, MouseEvent as TermWizMouseEvent};
 use termwiz::render::terminfo::TerminfoRenderer;
@@ -92,7 +93,8 @@ pub struct TermWizTerminalPane {
     input_tx: Sender<InputEvent>,
     dead: Mutex<bool>,
     writer: Mutex<Vec<u8>>,
-    render_rx: FileDescriptor,
+    render_rx: Option<FileDescriptor>,
+    pending_input: AtomicUsize,
 }
 
 impl TermWizTerminalPane {
@@ -100,7 +102,7 @@ impl TermWizTerminalPane {
         domain_id: DomainId,
         size: TerminalSize,
         input_tx: Sender<InputEvent>,
-        render_rx: FileDescriptor,
+        render_rx: Option<FileDescriptor>,
         term_config: Option<Arc<dyn TerminalConfiguration + Send + Sync>>,
     ) -> Self {
         let pane_id = alloc_pane_id();
@@ -119,9 +121,28 @@ impl TermWizTerminalPane {
             terminal,
             writer: Mutex::new(Vec::new()),
             render_rx,
+            pending_input: AtomicUsize::new(0),
             input_tx,
             dead: Mutex::new(false),
         }
+    }
+
+    fn enqueue(&self, event: InputEvent) -> anyhow::Result<()> {
+        if self.render_rx.is_none() {
+            self.pending_input.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Err(err) = self.input_tx.send(event) {
+            if self.render_rx.is_none() {
+                self.pending_input.fetch_sub(1, Ordering::SeqCst);
+            }
+            *self.dead.lock() = true;
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    pub fn has_pending_input(&self) -> bool {
+        self.pending_input.load(Ordering::SeqCst) != 0
     }
 }
 
@@ -183,9 +204,7 @@ impl Pane for TermWizTerminalPane {
     }
 
     fn send_paste(&self, text: &str) -> anyhow::Result<()> {
-        let paste = InputEvent::Paste(text.to_string());
-        self.input_tx.send(paste)?;
-        Ok(())
+        self.enqueue(InputEvent::Paste(text.to_string()))
     }
 
     fn send_composed_text(&self, text: &str) -> anyhow::Result<()> {
@@ -194,7 +213,10 @@ impl Pane for TermWizTerminalPane {
     }
 
     fn reader(&self) -> anyhow::Result<Option<Box<dyn std::io::Read + Send>>> {
-        Ok(Some(Box::new(self.render_rx.try_clone()?)))
+        match &self.render_rx {
+            Some(pipe) => Ok(Some(Box::new(pipe.try_clone()?))),
+            None => Ok(None),
+        }
     }
 
     fn writer(&self) -> MappedMutexGuard<'_, dyn std::io::Write> {
@@ -205,7 +227,7 @@ impl Pane for TermWizTerminalPane {
     }
 
     fn resize(&self, size: TerminalSize) -> anyhow::Result<()> {
-        self.input_tx.send(InputEvent::Resized {
+        self.enqueue(InputEvent::Resized {
             rows: size.rows as usize,
             cols: size.cols as usize,
         })?;
@@ -220,11 +242,7 @@ impl Pane for TermWizTerminalPane {
             key,
             modifiers: modifiers.remove_positional_mods(),
         });
-        if let Err(e) = self.input_tx.send(event) {
-            *self.dead.lock() = true;
-            return Err(e.into());
-        }
-        Ok(())
+        self.enqueue(event)
     }
 
     fn key_up(&self, _key: KeyCode, _modifiers: KeyModifiers) -> anyhow::Result<()> {
@@ -252,11 +270,7 @@ impl Pane for TermWizTerminalPane {
             mouse_buttons,
             modifiers: event.modifiers,
         });
-        if let Err(e) = self.input_tx.send(event) {
-            *self.dead.lock() = true;
-            return Err(e.into());
-        }
-        Ok(())
+        self.enqueue(event)
     }
 
     fn set_config(&self, config: Arc<dyn TerminalConfiguration>) {
@@ -324,17 +338,43 @@ impl TermWizTerminal {
     }
 }
 
+// Dialogs have an in-process terminal model. Apply each flushed batch
+// before acknowledging the input that produced it. The standalone applet
+// still uses its mux reader and the reader's normal EOF lifecycle.
+enum Output {
+    Pipe(BufWriter<FileDescriptor>),
+    Dialog {
+        pane: Weak<TermWizTerminalPane>,
+        bytes: Vec<u8>,
+        handling: bool,
+    },
+}
+
 struct TermWizTerminalRenderTty {
-    render_tx: BufWriter<FileDescriptor>,
+    output: Output,
     screen_size: ScreenSize,
 }
 
 impl std::io::Write for TermWizTerminalRenderTty {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.render_tx.write(buf)
+        match &mut self.output {
+            Output::Pipe(tx) => tx.write(buf),
+            Output::Dialog { bytes, .. } => bytes.write(buf),
+        }
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        self.render_tx.flush()
+        match &mut self.output {
+            Output::Pipe(tx) => tx.flush(),
+            Output::Dialog { pane, bytes, .. } => {
+                if !bytes.is_empty() {
+                    let pane = pane.upgrade().ok_or(std::io::ErrorKind::BrokenPipe)?;
+                    pane.terminal.lock().advance_bytes(&bytes);
+                    bytes.clear();
+                    Mux::notify_from_any_thread(crate::MuxNotification::PaneOutput(pane.pane_id));
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -416,12 +456,26 @@ impl termwiz::terminal::Terminal for TermWizTerminal {
     }
 
     fn flush(&mut self) -> termwiz::Result<()> {
-        self.render_tx.render_tx.flush()?;
+        self.render_tx.flush()?;
         Ok(())
     }
 
     fn poll_input(&mut self, wait: Option<Duration>) -> termwiz::Result<Option<InputEvent>> {
+        // Returning to the event loop completes the previous operation.
+        // A terminal choice stays pending until its overlay is dismissed.
+        if matches!(self.render_tx.output, Output::Dialog { handling: true, .. }) {
+            self.render_tx.flush()?;
+            if let Output::Dialog { pane, handling, .. } = &mut self.render_tx.output {
+                *handling = false;
+                if let Some(pane) = pane.upgrade() {
+                    pane.pending_input.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
         self.do_input_poll(wait).map(|i| {
+            if let Output::Dialog { handling, .. } = &mut self.render_tx.output {
+                *handling = i.is_some();
+            }
             if let Some(InputEvent::Resized { cols, rows }) = i.as_ref() {
                 self.render_tx.screen_size.cols = *cols;
                 self.render_tx.screen_size.rows = *rows;
@@ -453,15 +507,35 @@ pub fn allocate(
     size: TerminalSize,
     config: Arc<dyn TerminalConfiguration + Send + Sync>,
 ) -> (TermWizTerminal, Arc<dyn Pane>) {
-    let render_pipe = Pipe::new().expect("Pipe creation not to fail");
+    let (tw_term, pane) = dialog(size, config);
+    let pane: Arc<dyn Pane> = pane;
+    let mux = Mux::get();
+    mux.add_pane(&pane).expect("to be able to add pane to mux");
+    (tw_term, pane)
+}
 
+fn dialog(
+    size: TerminalSize,
+    config: Arc<dyn TerminalConfiguration + Send + Sync>,
+) -> (TermWizTerminal, Arc<TermWizTerminalPane>) {
     let (input_tx, input_rx) = channel();
+    let pane = Arc::new(TermWizTerminalPane::new(
+        0,
+        size,
+        input_tx,
+        None,
+        Some(config),
+    ));
 
     let renderer = termwiz_funcs::new_wezterm_terminfo_renderer();
 
     let tw_term = TermWizTerminal {
         render_tx: TermWizTerminalRenderTty {
-            render_tx: BufWriter::new(render_pipe.write),
+            output: Output::Dialog {
+                pane: Arc::downgrade(&pane),
+                bytes: Vec::new(),
+                handling: false,
+            },
             screen_size: ScreenSize {
                 cols: size.cols as usize,
                 rows: size.rows as usize,
@@ -474,16 +548,39 @@ pub fn allocate(
         grab_mouse: true,
     };
 
-    let domain_id = 0;
-    let pane = TermWizTerminalPane::new(domain_id, size, input_tx, render_pipe.read, Some(config));
-
-    // Add the tab to the mux so that the output is processed
-    let pane: Arc<dyn Pane> = Arc::new(pane);
-
-    let mux = Mux::get();
-    mux.add_pane(&pane).expect("to be able to add pane to mux");
-
     (tw_term, pane)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use termwiz::terminal::Terminal as _;
+    #[test]
+    fn a_dialog_remains_busy_until_its_edit_is_applied() {
+        let (mut terminal, pane) =
+            dialog(TerminalSize::default(), Arc::new(config::TermConfig::new()));
+        assert!(!pane.has_pending_input());
+        pane.key_down(KeyCode::DownArrow, KeyModifiers::NONE)
+            .unwrap();
+        pane.send_paste("test").unwrap();
+        assert!(pane.has_pending_input());
+        assert!(matches!(
+            terminal.poll_input(Some(Duration::ZERO)).unwrap(),
+            Some(InputEvent::Key(_))
+        ));
+        assert!(pane.has_pending_input());
+        assert!(matches!(
+            terminal.poll_input(Some(Duration::ZERO)).unwrap(),
+            Some(InputEvent::Paste(_))
+        ));
+        assert!(pane.has_pending_input());
+        assert!(terminal.poll_input(Some(Duration::ZERO)).unwrap().is_none());
+        assert!(!pane.has_pending_input());
+        pane.key_down(KeyCode::Enter, KeyModifiers::NONE).unwrap();
+        assert!(terminal.poll_input(Some(Duration::ZERO)).unwrap().is_some());
+        drop(terminal);
+        assert!(pane.has_pending_input());
+    }
 }
 
 /// This function spawns a thread and constructs a GUI window with an
@@ -510,7 +607,7 @@ pub async fn run<
 
     let tw_term = TermWizTerminal {
         render_tx: TermWizTerminalRenderTty {
-            render_tx: BufWriter::new(render_pipe.write),
+            output: Output::Pipe(BufWriter::new(render_pipe.write)),
             screen_size: ScreenSize {
                 cols: size.cols as usize,
                 rows: size.rows as usize,
@@ -545,8 +642,13 @@ pub async fn run<
             }
         };
 
-        let pane =
-            TermWizTerminalPane::new(domain.domain_id(), size, input_tx, render_rx, term_config);
+        let pane = TermWizTerminalPane::new(
+            domain.domain_id(),
+            size,
+            input_tx,
+            Some(render_rx),
+            term_config,
+        );
         let pane: Arc<dyn Pane> = Arc::new(pane);
 
         let tab = Arc::new(Tab::new(&size));

@@ -33,6 +33,11 @@ pub fn default_dpi() -> f64 {
 
 mod egl;
 
+/// The generated source included in the window library. A renderer build
+/// can check this exact artifact even when the generator didn't change.
+#[cfg(target_os = "macos")]
+pub const EGL_BINDING_SOURCE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/egl_bindings.rs"));
+
 pub use bitmaps::{BitmapImage, Image};
 pub use connection::*;
 pub use glium;

@@ -1,14 +1,11 @@
 use crate::overlay::quickselect;
-use crate::scripting::guiwin::GuiWin;
 use config::configuration;
-use config::keyassignment::{InputSelector, InputSelectorEntry, KeyAssignment};
+use config::keyassignment::{InputSelector, InputSelectorEntry};
 use mux::termwiztermtab::TermWizTerminal;
-use mux_lua::MuxPane;
 use nucleo_matcher::pattern::Pattern;
 use nucleo_matcher::{Matcher, Utf32Str};
 use rayon::prelude::*;
 use std::cell::RefCell;
-use std::rc::Rc;
 use termwiz::cell::{AttributeChange, CellAttributes};
 use termwiz::color::ColorAttribute;
 use termwiz::input::{InputEvent, KeyCode, KeyEvent, Modifiers, MouseButtons, MouseEvent};
@@ -43,12 +40,9 @@ struct SelectorState {
     top_row: usize,
     filter_term: String,
     filtered_entries: Vec<InputSelectorEntry>,
-    pane: MuxPane,
-    window: GuiWin,
     filtering: bool,
     always_fuzzy: bool,
     args: InputSelector,
-    event_name: String,
     selection: String,
     labels: Vec<String>,
 }
@@ -204,27 +198,6 @@ impl SelectorState {
         term.render(&changes)
     }
 
-    fn trigger_event(&self, entry: Option<InputSelectorEntry>) {
-        let name = self.event_name.clone();
-        let window = self.window.clone();
-        let pane = self.pane.clone();
-
-        promise::spawn::spawn_into_main_thread(async move {
-            trampoline(name, window, pane, entry);
-            anyhow::Result::<()>::Ok(())
-        })
-        .detach();
-    }
-
-    fn launch(&self, active_idx: usize) -> bool {
-        if let Some(entry) = self.filtered_entries.get(active_idx).cloned() {
-            self.trigger_event(Some(entry));
-            true
-        } else {
-            false
-        }
-    }
-
     fn move_up(&mut self) {
         self.active_idx = self.active_idx.saturating_sub(1);
         if self.active_idx < self.top_row {
@@ -233,13 +206,16 @@ impl SelectorState {
     }
 
     fn move_down(&mut self) {
-        self.active_idx = (self.active_idx + 1).min(self.filtered_entries.len() - 1);
+        self.active_idx = (self.active_idx + 1).min(self.filtered_entries.len().saturating_sub(1));
         if self.active_idx > self.top_row + self.max_items {
             self.top_row = self.active_idx.saturating_sub(self.max_items);
         }
     }
 
-    fn run_loop(&mut self, term: &mut TermWizTerminal) -> anyhow::Result<()> {
+    fn run_loop(
+        &mut self,
+        term: &mut TermWizTerminal,
+    ) -> anyhow::Result<Option<InputSelectorEntry>> {
         while let Ok(Some(event)) = term.poll_input(None) {
             match event {
                 InputEvent::Key(KeyEvent {
@@ -252,8 +228,8 @@ impl SelectorState {
                         // by construction, we have pos as usize <= self.max_items
                         // for free
                         self.active_idx = self.top_row + pos as usize;
-                        if self.launch(self.active_idx) {
-                            break;
+                        if let Some(entry) = self.filtered_entries.get(self.active_idx) {
+                            return Ok(Some(entry.clone()));
                         }
                     }
                 }
@@ -308,8 +284,7 @@ impl SelectorState {
                     key: KeyCode::Escape,
                     ..
                 }) => {
-                    self.trigger_event(None);
-                    break;
+                    return Ok(None);
                 }
                 InputEvent::Key(KeyEvent {
                     key: KeyCode::Char(c),
@@ -355,87 +330,45 @@ impl SelectorState {
                         self.active_idx = self.top_row + y as usize - 1;
 
                         if mouse_buttons == MouseButtons::LEFT {
-                            if self.launch(self.active_idx) {
-                                break;
+                            if let Some(entry) = self.filtered_entries.get(self.active_idx) {
+                                return Ok(Some(entry.clone()));
                             }
                         }
                     }
                     if mouse_buttons != MouseButtons::NONE {
                         // Treat any other mouse button as cancel
-                        self.trigger_event(None);
-                        break;
+                        return Ok(None);
                     }
                 }
                 InputEvent::Key(KeyEvent {
                     key: KeyCode::Enter,
                     ..
                 }) => {
-                    if self.launch(self.active_idx) {
-                        break;
+                    if let Some(entry) = self.filtered_entries.get(self.active_idx) {
+                        return Ok(Some(entry.clone()));
                     }
                 }
                 _ => {}
             }
             self.render(term)?;
         }
-
-        Ok(())
+        anyhow::bail!("selector closed without a choice")
     }
-}
-
-fn trampoline(name: String, window: GuiWin, pane: MuxPane, entry: Option<InputSelectorEntry>) {
-    promise::spawn::spawn(async move {
-        config::with_lua_config_on_main_thread(move |lua| do_event(lua, name, window, pane, entry))
-            .await
-    })
-    .detach();
-}
-
-async fn do_event(
-    lua: Option<Rc<mlua::Lua>>,
-    name: String,
-    window: GuiWin,
-    pane: MuxPane,
-    entry: Option<InputSelectorEntry>,
-) -> anyhow::Result<()> {
-    if let Some(lua) = lua {
-        let id = entry.as_ref().map(|entry| entry.id.clone());
-        let label = entry.as_ref().map(|entry| entry.label.to_string());
-
-        let args = lua.pack_multi((window, pane, id, label))?;
-
-        if let Err(err) = config::lua::emit_event(&lua, (name.clone(), args)).await {
-            log::error!("while processing {} event: {:#}", name, err);
-        }
-    }
-
-    Ok(())
 }
 
 pub fn selector(
     mut term: TermWizTerminal,
     args: InputSelector,
-    window: GuiWin,
-    pane: MuxPane,
-) -> anyhow::Result<()> {
-    let event_name = match *args.action {
-        KeyAssignment::EmitEvent(ref id) => id.to_string(),
-        _ => {
-            anyhow::bail!("InputSelector requires action to be defined by wezterm.action_callback")
-        }
-    };
+) -> anyhow::Result<Option<InputSelectorEntry>> {
     let mut state = SelectorState {
         active_idx: 0,
         max_items: 0,
-        pane,
         top_row: 0,
         filter_term: String::new(),
         filtered_entries: vec![],
-        window,
         filtering: args.fuzzy,
         always_fuzzy: args.fuzzy,
         args,
-        event_name,
         selection: String::new(),
         labels: vec![],
     };
