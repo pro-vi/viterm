@@ -1291,6 +1291,35 @@ mod test {
         assert_eq!(f.kills_sent(), Vec::<PaneId>::new());
     }
 
+    /// The server keeps the split of a tab whose domain is detached, so the
+    /// size that a pane takes here while its neighbor is removed is not sent.
+    #[test]
+    fn detaching_sends_no_sizes_for_a_split_tab() {
+        let f = Fixture::new();
+        let domain = Arc::new(ClientDomain::new(ClientDomainConfig::Unix(
+            UnixDomain::default(),
+        )));
+        let registered: Arc<dyn Domain> = domain.clone();
+        f.mux.add_domain(&registered);
+        let (client, sent) = Client::dummy();
+        let id = domain.local_domain_id;
+        ClientDomain::finish_attach(id, client, pane_list(&[(1, &[10, 11])]), None).unwrap();
+        let tab_id = domain.inner().unwrap().remote_to_local_tab_id(1).unwrap();
+        let resizes = || {
+            f.kills_sent();
+            let pdus = sent.take();
+            pdus.iter()
+                .filter(|pdu| matches!(pdu, Pdu::Resize(_)))
+                .count()
+        };
+
+        f.mux.get_tab(tab_id).unwrap().resize(size(100));
+        assert!(resizes() > 0, "a size given while attached is sent");
+        domain.perform_detach();
+        assert_eq!(resizes(), 0);
+        assert!(f.mux.get_tab(tab_id).is_none());
+    }
+
     /// A list requested before the client learned of a tab (a spawn whose
     /// reply arrived before the list) does not show that tab, and must not
     /// remove it.

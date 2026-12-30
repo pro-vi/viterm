@@ -241,6 +241,16 @@ impl ClientPane {
         self.remote_pane_id
     }
 
+    /// Whether the domain has let go of its panes, which are then removed here
+    /// and stay as they are on the server.
+    fn domain_is_detached(&self) -> bool {
+        Mux::try_get()
+            .and_then(|mux| mux.get_domain(self.client.local_domain_id))
+            .map_or(false, |domain| {
+                domain.state() == mux::domain::DomainState::Detached
+            })
+    }
+
     /// The server's tab that holds this pane, which a resize or a zoom
     /// names. A pane the server moves keeps its wrapper, so a pane list
     /// sets it again.
@@ -396,6 +406,13 @@ impl Pane for ClientPane {
     }
 
     fn resize(&self, size: TerminalSize) -> anyhow::Result<()> {
+        // Detaching takes the panes out of a split tab one by one, and each
+        // time gives their space to those still in it. That is not a size
+        // for the server, where the split stays as it is.
+        if self.domain_is_detached() {
+            return Ok(());
+        }
+
         let render = self.renderable.lock();
         let mut inner = render.inner.borrow_mut();
 
@@ -498,7 +515,6 @@ impl Pane for ClientPane {
         }
         let client = Arc::clone(&self.client);
         let remote_pane_id = self.remote_pane_id;
-        let local_domain_id = self.client.local_domain_id;
 
         // We only want to ask the server to kill the pane if the user
         // explicitly requested it to die.
@@ -506,18 +522,7 @@ impl Pane for ClientPane {
         // in the domain, so we need to check here whether the domain is
         // in the detached state; if so then we must skip sending the
         // kill to the server.
-        let mut send_kill = true;
-
-        {
-            let mux = Mux::get();
-            if let Some(client_domain) = mux.get_domain(local_domain_id) {
-                if client_domain.state() == mux::domain::DomainState::Detached {
-                    send_kill = false;
-                }
-            }
-        }
-
-        if send_kill {
+        if !self.domain_is_detached() {
             promise::spawn::spawn(async move {
                 client
                     .client
