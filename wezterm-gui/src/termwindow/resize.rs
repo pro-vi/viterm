@@ -476,6 +476,13 @@ impl super::TermWindow {
     }
 
     pub fn set_window_size(&mut self, size: TerminalSize, window: &Window) -> anyhow::Result<()> {
+        if !self.window_state.can_resize() {
+            // Dimensions worked out for `size` would be drawn as if the window
+            // had them. It keeps its own, and only the font is reset.
+            self.adjust_font_scale(1.0, window);
+            return Ok(());
+        }
+
         let config = &self.config;
         let fontconfig = Rc::new(FontConfiguration::new(
             Some(config.clone()),
