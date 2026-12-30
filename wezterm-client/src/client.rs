@@ -1458,6 +1458,7 @@ impl Client {
         let is_local = reconnectable.is_local();
         let (sender, mut receiver) = unbounded();
         let client_id = ClientId::new();
+        let this_client = client_id.clone();
         let connection_epoch = ConnectionEpoch::new();
         let epoch = connection_epoch.clone();
 
@@ -1537,7 +1538,7 @@ impl Client {
 
             finish_requests(receiver);
 
-            async fn detach(local_domain_id: DomainId) -> anyhow::Result<()> {
+            async fn detach(local_domain_id: DomainId, client: ClientId) -> anyhow::Result<()> {
                 if let Some(mux) = Mux::try_get() {
                     let client_domain = mux
                         .get_domain(local_domain_id)
@@ -1548,13 +1549,13 @@ impl Client {
                             .ok_or_else(|| {
                                 anyhow!("domain {} is not a ClientDomain instance", local_domain_id)
                             })?;
-                    client_domain.perform_detach();
+                    client_domain.client_ended(&client);
                 }
                 Ok(())
             }
             if let Some(domain_id) = local_domain_id {
                 promise::spawn::spawn_into_main_thread(async move {
-                    detach(domain_id).await.ok();
+                    detach(domain_id, this_client).await.ok();
                 })
                 .detach();
             }

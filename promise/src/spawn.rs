@@ -78,8 +78,10 @@ where
     std::thread::spawn(move || {
         // Run the thread
         let res = f();
-        // Pass the result back
-        tx.send(res).unwrap();
+        // Pass the result back, unless the task was dropped meanwhile
+        if tx.send(res).is_err() {
+            return;
+        }
         // If someone polled the thread before we got here,
         // they will have populated the waker; extract it
         // and wake up the scheduler so that it will poll

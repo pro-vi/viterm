@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use codec::{ListPanesResponse, SpawnV2, SplitPane};
 use config::keyassignment::SpawnTabDomain;
 use config::{SshDomain, TlsDomainClient, UnixDomain};
+use mux::client::ClientId;
 use mux::connui::{ConnectionUI, ConnectionUIParams};
 use mux::domain::{alloc_domain_id, Domain, DomainId, DomainState, SplitSource};
 use mux::pane::{Pane, PaneId};
@@ -13,6 +14,7 @@ use mux::window::WindowId;
 use mux::{Mux, MuxNotification};
 use portable_pty::CommandBuilder;
 use promise::spawn::spawn_into_new_thread;
+use smol::channel::{bounded, Receiver, Sender};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use wezterm_term::TerminalSize;
@@ -554,6 +556,9 @@ impl ClientInner {
 pub struct ClientDomain {
     config: ClientDomainConfig,
     label: String,
+    /// Set by an attach, which holds the receiver until it is over. Dropping
+    /// the sender cancels it.
+    attaching: Mutex<Option<Sender<()>>>,
     inner: Mutex<Option<Arc<ClientInner>>>,
     local_domain_id: DomainId,
     resync_state: Mutex<ResyncState>,
@@ -793,6 +798,7 @@ impl ClientDomain {
         Self {
             config,
             label,
+            attaching: Mutex::new(None),
             inner: Mutex::new(None),
             local_domain_id,
             resync_state: Mutex::new(ResyncState::Idle),
@@ -822,6 +828,28 @@ impl ClientDomain {
 
     pub fn connect_automatically(&self) -> bool {
         self.config.connect_automatically()
+    }
+
+    /// Claim the one attach that this domain can have under way.
+    fn begin_attach(&self) -> anyhow::Result<Receiver<()>> {
+        let mut attaching = self.attaching.lock().unwrap();
+        if attaching.as_ref().map_or(false, |tx| !tx.is_closed()) {
+            bail!("domain {} is already being attached", self.config.name());
+        }
+        let (cancel, cancelled) = bounded(1);
+        attaching.replace(cancel);
+        Ok(cancelled)
+    }
+
+    /// The connection of a client has ended. The domain may have been
+    /// detached since, and attached again with another client, which stays.
+    pub(crate) fn client_ended(&self, client_id: &ClientId) {
+        if self
+            .inner()
+            .map_or(false, |inner| inner.client.client_id == *client_id)
+        {
+            self.perform_detach();
+        }
     }
 
     pub fn perform_detach(&self) {
@@ -1190,12 +1218,9 @@ impl ClientDomain {
                 if let Some(local_window_id) = primary_window_id {
                     // Verify that the workspace is consistent between the local and remote
                     // windows
-                    if Some(
-                        mux.get_window(local_window_id)
-                            .expect("primary window to be valid")
-                            .get_workspace(),
-                    ) == workspace.as_deref()
-                    {
+                    if mux.get_window(local_window_id).map_or(false, |window| {
+                        Some(window.get_workspace()) == workspace.as_deref()
+                    }) {
                         // Yes! We can use this window
                         log::debug!(
                             "adding remote window {} as tab to local window {}",
@@ -1368,6 +1393,14 @@ impl ClientDomain {
         let domain = domain
             .downcast_ref::<Self>()
             .ok_or_else(|| anyhow!("domain {} is not a ClientDomain", domain_id))?;
+        if let Some(window_id) = primary_window_id {
+            if mux.get_window(window_id).is_none() {
+                bail!(
+                    "window {window_id} was closed while domain {} was being attached to it",
+                    domain.config.name()
+                );
+            }
+        }
         let threshold = domain.config.local_echo_threshold_ms();
         let overlay_lag_indicator = domain.config.overlay_lag_indicator();
 
@@ -1615,6 +1648,7 @@ impl Domain for ClientDomain {
             // Already attached
             return Ok(());
         }
+        let cancelled = self.begin_attach()?;
 
         let domain_id = self.local_domain_id;
         let config = self.config.clone();
@@ -1626,7 +1660,7 @@ impl Domain for ClientDomain {
         });
         ui.title("wezterm: Connecting...");
 
-        ui.async_run_and_log_error({
+        let attach = ui.async_run_and_log_error({
             let ui = ui.clone();
             async move {
                 let mut cloned_ui = ui.clone();
@@ -1658,9 +1692,15 @@ impl Domain for ClientDomain {
                 ));
                 ClientDomain::finish_attach(domain_id, client, panes, window_id)
             }
-        })
-        .await
-        .map_err(|e| {
+        });
+        let cancel = async {
+            cancelled.recv().await.ok();
+            ui.close();
+            Err(anyhow!(
+                "the domain was detached while it was being attached"
+            ))
+        };
+        smol::future::or(cancel, attach).await.map_err(|e| {
             ui.output_str(&format!("Error during attach: {:#}\n", e));
             e
         })?;
@@ -1676,6 +1716,7 @@ impl Domain for ClientDomain {
     }
 
     fn detach(&self) -> anyhow::Result<()> {
+        self.attaching.lock().unwrap().take();
         self.perform_detach();
         Ok(())
     }
@@ -2253,6 +2294,49 @@ pub(crate) mod test {
         let pane = f.mux.get_pane(f.local_pane(20)).unwrap();
         let pane = pane.downcast_ref::<ClientPane>().unwrap();
         assert_eq!(pane.remote_tab_id(), 1);
+    }
+
+    mod attaching {
+        use super::*;
+
+        fn domain(f: &Fixture) -> Arc<ClientDomain> {
+            let domain = Arc::new(ClientDomain::new(ClientDomainConfig::Unix(
+                UnixDomain::default(),
+            )));
+            let registered: Arc<dyn Domain> = domain.clone();
+            f.mux.add_domain(&registered);
+            domain
+        }
+
+        #[test]
+        fn a_window_that_closed_meanwhile_is_an_error() {
+            let f = Fixture::new();
+            let domain = domain(&f);
+            let gone = *f.mux.new_empty_window(None, None);
+            f.mux.kill_window(gone);
+            let (client, _sent) = Client::dummy();
+            let id = domain.local_domain_id;
+            let result =
+                ClientDomain::finish_attach(id, client, pane_list(&[(1, &[10])]), Some(gone));
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("was closed"), "{}", error);
+            assert!(domain.state() == DomainState::Detached);
+        }
+
+        #[test]
+        fn a_connection_that_ends_leaves_a_later_one_attached() {
+            let f = Fixture::new();
+            let domain = domain(&f);
+            let (client, _sent) = Client::dummy();
+            let (current, earlier) = (client.client_id.clone(), ClientId::new());
+            let id = domain.local_domain_id;
+            ClientDomain::finish_attach(id, client, pane_list(&[(1, &[10])]), None).unwrap();
+
+            domain.client_ended(&earlier);
+            assert!(domain.state() == DomainState::Attached);
+            domain.client_ended(&current);
+            assert!(domain.state() == DomainState::Detached);
+        }
     }
 
     /// A tab whose panes the server no longer lists at all is dropped with
